@@ -1,0 +1,947 @@
+"""CJK font normalization, fake-space cleaning, and OOXML typography enforcement.
+
+Responsibilities:
+- Strip PDF subset font prefixes (e.g. ``ABCDEE+SimSun`` -> ``SimSun``) and map
+  embedded / PostScript / CID font names to standard Windows CJK & Latin fonts
+  (``SimSun``, ``SimHei``, ``KaiTi``, ``FangSong``, ``Microsoft YaHei``,
+  ``DengXian``, ``SimSun-ExtB``, ``SimSun-ExtG``, ``Calibri``, ``Arial``,
+  ``Times New Roman``, ``Consolas``).
+- Clean PDF char-by-char positioning fake spaces between CJK ideographs and CJK
+  punctuation while preserving Latin word spacing, CJK-Latin boundaries, fullwidth
+  paragraph indents, and tabular numeric columns.
+- Reset ``Normal`` style (and ``docDefaults``) and enforce explicit
+  ``w:rFonts/@w:ascii``, ``@w:hAnsi``, ``@w:eastAsia``, ``@w:cs`` across body
+  paragraphs, table cells, headers/footers, and DrawingML/VML textboxes
+  (``w:txbxContent``), with automatic ``SimSun-ExtB`` / ``SimSun-ExtG`` fallback
+  for Astral CJK Extension B–G rare characters (e.g. ``𠮷`` / ``𠀀``).
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from typing import Iterable
+
+from docx.document import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from lxml import etree
+
+DEFAULT_LATIN_FONT = "Calibri"
+DEFAULT_SERIF_LATIN_FONT = "Times New Roman"
+DEFAULT_MONO_LATIN_FONT = "Consolas"
+DEFAULT_CJK_FONT = "SimSun"
+DEFAULT_EXTB_FONT = "SimSun-ExtB"
+DEFAULT_EXTG_FONT = "SimSun-ExtG"
+
+# XML namespace helpers
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+# Subset prefix like "ABCDEE+SimSun" or "A1B2C3+MSYH"
+_SUBSET_PREFIX_RE = re.compile(r"^(?:[A-Za-z]{6}|[A-Z0-9]{6})\+")
+
+# Common PDF PostScript / CID encoding & weight suffixes stripped when looking up family
+_FONT_SUFFIX_RE = re.compile(
+    r"(?:[-,_ ]?(?:UniGB[-_]?UTF16[-_]?[HV]|UniGB[-_]?UCS2[-_]?[HV]|"
+    r"GBpc[-_]?EUC[-_]?[HV]|GBK[-_]?EUC[-_]?[HV]|Identity[-_]?[HV]|"
+    r"BoldItalic|BoldOblique|SemiBold|DemiBold|ExtraBold|ExtraLight|"
+    r"UltraLight|Regular|Medium|Normal|Light|Heavy|Black|Bold|Italic|"
+    r"Oblique|Condensed|Narrow|Book|Roman|Std|Pro|MT|PS|UI|SC|TC|CN|HK|TW))+$",
+    re.IGNORECASE,
+)
+
+# Canonical Windows CJK & Latin font mapping (normalized lowercase key -> Windows family)
+_CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
+    # (substrings / aliases, canonical CJK font, paired Latin font)
+    (
+        ("simsun-extg", "simsunextg", "宋体-extg"),
+        "SimSun-ExtG",
+        DEFAULT_SERIF_LATIN_FONT,
+    ),
+    (
+        ("simsun-extb", "simsunextb", "宋体-extb"),
+        "SimSun-ExtB",
+        DEFAULT_SERIF_LATIN_FONT,
+    ),
+    (
+        (
+            "fangsong",
+            "fangsong_gb2312",
+            "stfangsong",
+            "fzfangsong",
+            "仿宋",
+            "华文仿宋",
+            "方正仿宋",
+            "fs_gb2312",
+        ),
+        "FangSong",
+        DEFAULT_SERIF_LATIN_FONT,
+    ),
+    (
+        (
+            "kaiti",
+            "kaiti_gb2312",
+            "stkaiti",
+            "fzkai",
+            "biaukai",
+            "dfkai",
+            "楷体",
+            "华文楷体",
+            "方正楷体",
+            "kt_gb2312",
+        ),
+        "KaiTi",
+        DEFAULT_SERIF_LATIN_FONT,
+    ),
+    (
+        (
+            "dengxian",
+            "deng",
+            "等线",
+        ),
+        "DengXian",
+        DEFAULT_LATIN_FONT,
+    ),
+    (
+        (
+            "yahei",
+            "msyh",
+            "微软雅黑",
+            "pingfang",
+            "苹方",
+            "sourcehansans",
+            "notosanssc",
+            "notosanscjk",
+            "思源黑体",
+            "hiraginosans",
+            "hiraginokakugothic",
+            "youyuan",
+            "幼圆",
+        ),
+        "Microsoft YaHei",
+        DEFAULT_LATIN_FONT,
+    ),
+    (
+        (
+            "simhei",
+            "stheiti",
+            "heiti",
+            "fzhei",
+            "fzdbs",
+            "黑体",
+            "华文黑体",
+            "华文细黑",
+            "方正黑体",
+            "wenquanyi",
+            "droidsansfallback",
+            "adobefangsong"[:0],  # intentionally unused sentinel
+        ),
+        "SimHei",
+        "Arial",
+    ),
+    (
+        (
+            "simsun",
+            "nsimsun",
+            "stsong",
+            "stzhongsong",
+            "songti",
+            "song",
+            "fzshusong",
+            "fzsong",
+            "fzxbs",
+            "adobesong",
+            "sourcehanserif",
+            "notoserifsc",
+            "notoserifcjk",
+            "mingliu",
+            "pmingliu",
+            "宋体",
+            "新宋体",
+            "华文宋体",
+            "华文中宋",
+            "方正书宋",
+            "方正小标宋",
+            "思源宋体",
+            "e-bz",
+            "hya1gj",
+        ),
+        "SimSun",
+        DEFAULT_SERIF_LATIN_FONT,
+    ),
+]
+
+_LATIN_FONT_ALIASES: list[tuple[tuple[str, ...], str]] = [
+    (
+        (
+            "consolas",
+            "courier",
+            "cascadia",
+            "dejavusansmono",
+            "liberationmono",
+            "sourcecodepro",
+            "firacode",
+            "menlo",
+            "monaco",
+            "monospace",
+            "inconsolata",
+            "cmtt",
+        ),
+        "Consolas",
+    ),
+    (
+        (
+            "timesnewroman",
+            "times-roman",
+            "timesroman",
+            "times",
+            "nimbusrom",
+            "liberationserif",
+            "georgia",
+            "cambria",
+            "garamond",
+            "palatino",
+            "century",
+            "cmr",
+            "cmbx",
+            "cmti",
+            "serif",
+        ),
+        "Times New Roman",
+    ),
+    (
+        (
+            "calibri",
+            "carlito",
+            "segoeui",
+            "candara",
+            "aptos",
+        ),
+        "Calibri",
+    ),
+    (
+        (
+            "arial",
+            "helvetica",
+            "nimbussan",
+            "liberationsans",
+            "verdana",
+            "tahoma",
+            "dejavusans",
+            "roboto",
+            "opensans",
+            "inter",
+            "sans-serif",
+            "sans",
+        ),
+        "Arial",
+    ),
+]
+
+_KNOWN_WINDOWS_CJK_FONTS = {
+    "SimSun",
+    "SimHei",
+    "KaiTi",
+    "FangSong",
+    "Microsoft YaHei",
+    "DengXian",
+    "SimSun-ExtB",
+    "SimSun-ExtG",
+}
+
+_KNOWN_WINDOWS_LATIN_FONTS = {
+    "Calibri",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+}
+
+# Character class definitions for CJK detection & fake-space cleaning
+_CJK_IDEO_CLASS = r"\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\U00020000-\U000323AF"
+_CJK_LETTER_CLASS = _CJK_IDEO_CLASS + r"\u3040-\u31FF"
+_CJK_OPEN_PUNCT_CLASS = r"（【《「『“‘〈〔〖"
+_CJK_CLOSE_PUNCT_CLASS = r"，。、；：？！）】》」』”’〉〕〗"
+_CJK_ALL_PUNCT_CLASS = (
+    _CJK_OPEN_PUNCT_CLASS
+    + _CJK_CLOSE_PUNCT_CLASS
+    + r"—…·\u3001-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65"
+)
+# Only ASCII / NBSP / thin spaces of length 1-2 (never \t, \n, \u3000 indent, or 4+ column spaces)
+_FAKE_SPACE = r"[ \u00A0\u2002-\u200A]{1,2}"
+
+# 1. CJK ideograph/kana + 1-2 fake spaces + CJK ideograph/kana
+_RE_CJK_CJK_SPACE = re.compile(
+    rf"(?<=[{_CJK_LETTER_CLASS}]){_FAKE_SPACE}(?=[{_CJK_LETTER_CLASS}])"
+)
+# 1b. Repeated 3-space spaced-out single ideographs (e.g. "通   知   书") while preserving wide multi-char columns
+_RE_CJK_WIDE_SPACED_RUN = re.compile(
+    rf"(?<=[{_CJK_LETTER_CLASS}]) {{1,3}}(?=[{_CJK_LETTER_CLASS}] {{1,3}}[{_CJK_LETTER_CLASS}])"
+)
+# 2. CJK letter <-> CJK punctuation (either side)
+_RE_CJK_PUNCT_LEFT = re.compile(
+    rf"(?<=[{_CJK_LETTER_CLASS}]){_FAKE_SPACE}(?=[{_CJK_ALL_PUNCT_CLASS}])"
+)
+_RE_CJK_PUNCT_RIGHT = re.compile(
+    rf"(?<=[{_CJK_ALL_PUNCT_CLASS}]){_FAKE_SPACE}(?=[{_CJK_LETTER_CLASS}])"
+)
+# 3. CJK punctuation <-> CJK punctuation
+_RE_PUNCT_PUNCT = re.compile(
+    rf"(?<=[{_CJK_ALL_PUNCT_CLASS}]){_FAKE_SPACE}(?=[{_CJK_ALL_PUNCT_CLASS}])"
+)
+# 4. Opening CJK punct + space + ASCII alnum, or ASCII alnum + space + closing CJK punct
+_RE_OPEN_PUNCT_ASCII = re.compile(
+    rf"(?<=[{_CJK_OPEN_PUNCT_CLASS}]){_FAKE_SPACE}(?=[A-Za-z0-9])"
+)
+_RE_ASCII_CLOSE_PUNCT = re.compile(
+    rf"(?<=[A-Za-z0-9]){_FAKE_SPACE}(?=[{_CJK_CLOSE_PUNCT_CLASS}])"
+)
+
+_ASTRAL_CJK_RE = re.compile(r"([\U00020000-\U000323AF]+)")
+_CJK_PUNCT_SET = set(
+    "（【《「『“‘〈〔〖，。、；：？！）】》」』”’〉〕〗—…·"
+)
+
+
+def is_astral_cjk(ch: str) -> bool:
+    """Return True if ``ch`` is a CJK Extension B–G astral-plane ideograph (e.g. 𠮷, 𠀀)."""
+    if not ch:
+        return False
+    cp = ord(ch)
+    return 0x20000 <= cp <= 0x323AF
+
+
+def is_cjk_ideograph(ch: str) -> bool:
+    """Return True if ``ch`` is a CJK ideograph (BMP or Extensions A–G)."""
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x20000 <= cp <= 0x323AF
+    )
+
+
+def is_cjk_char(ch: str) -> bool:
+    """Return True for CJK ideographs, kana, fullwidth forms, and Chinese punctuation."""
+    if not ch:
+        return False
+    cp = ord(ch)
+    if (
+        0x3000 <= cp <= 0x303F
+        or 0x3040 <= cp <= 0x31FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFE10 <= cp <= 0xFE1F
+        or 0xFE30 <= cp <= 0xFE4F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x20000 <= cp <= 0x323AF
+    ):
+        return True
+    return ch in _CJK_PUNCT_SET
+
+
+def contains_cjk(text: str) -> bool:
+    """Return True if ``text`` contains any CJK character or Chinese punctuation."""
+    return any(is_cjk_char(ch) for ch in text)
+
+
+def contains_astral_cjk(text: str) -> bool:
+    """Return True if ``text`` contains any CJK Extension B–G astral ideograph."""
+    return any(is_astral_cjk(ch) for ch in text)
+
+
+def astral_cjk_font_for_text(text: str) -> str:
+    """Select ``SimSun-ExtG`` for Ext-G (>= U+30000) or ``SimSun-ExtB`` for Ext B–F."""
+    for ch in text:
+        if ord(ch) >= 0x30000:
+            return DEFAULT_EXTG_FONT
+    return DEFAULT_EXTB_FONT
+
+
+def strip_subset_prefix(font_name: str) -> str:
+    """Strip 6-char PDF subset font prefix such as ``ABCDEE+SimSun`` -> ``SimSun``."""
+    if not font_name:
+        return ""
+    cleaned = font_name.strip().strip("\"'")
+    while _SUBSET_PREFIX_RE.match(cleaned):
+        cleaned = _SUBSET_PREFIX_RE.sub("", cleaned, count=1).strip()
+    return cleaned
+
+
+def has_subset_prefix(font_name: str) -> bool:
+    """Return True if ``font_name`` carries a PDF subset prefix like ``ABCDEE+``."""
+    return bool(font_name and _SUBSET_PREFIX_RE.match(font_name.strip()))
+
+
+def _normalize_font_key(font_name: str) -> str:
+    base = strip_subset_prefix(font_name)
+    base = _FONT_SUFFIX_RE.sub("", base)
+    return re.sub(r"[\s_\-]+", "", base).lower()
+
+
+def _normalize_prefer_cjk(prefer_cjk: str) -> str:
+    if not prefer_cjk:
+        return DEFAULT_CJK_FONT
+    cleaned = strip_subset_prefix(prefer_cjk).strip()
+    if cleaned in _KNOWN_WINDOWS_CJK_FONTS:
+        return cleaned
+    key = _normalize_font_key(cleaned)
+    for aliases, canonical, _ in _CJK_FONT_ALIASES:
+        for alias in aliases:
+            if alias and alias.replace("-", "").replace("_", "") in key:
+                return canonical
+    return cleaned or DEFAULT_CJK_FONT
+
+
+def map_pdf_font(
+    font_name: str,
+    *,
+    prefer_cjk: str = "",
+    has_astral: bool = False,
+) -> tuple[str, str]:
+    """Map a raw PDF font name to ``(latin_font, cjk_font)`` installed on Windows.
+
+    Examples:
+        - ``"ABCDEE+SimSun"`` -> ``("Times New Roman", "SimSun")``
+        - ``"XYZABC+MicrosoftYaHei-Bold"`` -> ``("Calibri", "Microsoft YaHei")``
+        - ``"BCDEFG+TimesNewRomanPSMT"`` -> ``("Times New Roman", "SimSun")``
+        - ``"Consolas"`` -> ``("Consolas", "SimSun")``
+    """
+    fallback_cjk = _normalize_prefer_cjk(prefer_cjk)
+    cleaned = strip_subset_prefix(font_name)
+
+    if not cleaned:
+        latin_default = (
+            DEFAULT_SERIF_LATIN_FONT
+            if fallback_cjk in ("SimSun", "FangSong", "KaiTi")
+            else DEFAULT_LATIN_FONT
+        )
+        cjk_out = DEFAULT_EXTB_FONT if has_astral else fallback_cjk
+        return latin_default, cjk_out
+
+    # Exact Windows font name fast-path
+    if cleaned in _KNOWN_WINDOWS_CJK_FONTS:
+        latin = (
+            DEFAULT_SERIF_LATIN_FONT
+            if cleaned in ("SimSun", "FangSong", "KaiTi", "SimSun-ExtB", "SimSun-ExtG")
+            else ("Arial" if cleaned == "SimHei" else DEFAULT_LATIN_FONT)
+        )
+        return latin, (DEFAULT_EXTB_FONT if has_astral and cleaned == "SimSun" else cleaned)
+
+    if cleaned in _KNOWN_WINDOWS_LATIN_FONTS:
+        return cleaned, (DEFAULT_EXTB_FONT if has_astral else fallback_cjk)
+
+    low_raw = cleaned.lower()
+    norm_key = _normalize_font_key(cleaned)
+
+    # Check CJK font families first
+    for aliases, canonical_cjk, paired_latin in _CJK_FONT_ALIASES:
+        for alias in aliases:
+            if not alias:
+                continue
+            alias_norm = alias.replace("-", "").replace("_", "")
+            if alias in low_raw or alias_norm in norm_key:
+                cjk_out = (
+                    DEFAULT_EXTB_FONT
+                    if has_astral and canonical_cjk not in ("SimSun-ExtB", "SimSun-ExtG")
+                    else canonical_cjk
+                )
+                return paired_latin, cjk_out
+
+    # Check Latin font families
+    for aliases, canonical_latin in _LATIN_FONT_ALIASES:
+        for alias in aliases:
+            if alias in low_raw or alias.replace("-", "") in norm_key:
+                cjk_out = DEFAULT_EXTB_FONT if has_astral else fallback_cjk
+                return canonical_latin, cjk_out
+
+    # Fallback: preserve reasonable default pair
+    latin_default = (
+        DEFAULT_SERIF_LATIN_FONT
+        if fallback_cjk in ("SimSun", "FangSong", "KaiTi")
+        else DEFAULT_LATIN_FONT
+    )
+    return latin_default, (DEFAULT_EXTB_FONT if has_astral else fallback_cjk)
+
+
+def resolve_font_name(
+    font_name: str,
+    *,
+    is_cjk: bool = False,
+    prefer_cjk: str = "",
+) -> str:
+    """Resolve a single best Windows font family name for ``font_name``."""
+    latin, cjk = map_pdf_font(font_name, prefer_cjk=prefer_cjk)
+    return cjk if is_cjk else latin
+
+
+def clean_cjk_fake_spaces(text: str) -> str:
+    """Remove artificial char-by-char spacing between CJK characters & punctuation.
+
+    Preserves:
+    - Spaces between English/Latin words (``"Hello World"``)
+    - Reasonable single spaces at CJK-Latin boundaries (``"使用 Python 开发"``)
+    - Tabular numeric columns (``"12.50  34.80  99.00"``)
+    - Wide column separators (tabs or >= 4 consecutive spaces)
+    - Fullwidth ideographic paragraph indents (``"\\u3000\\u3000正文"``)
+    - Astral CJK characters (``𠮷``, ``𠀀``)
+    """
+    if not text or (" " not in text and "\u00a0" not in text and not any("\u2002" <= c <= "\u200a" for c in text)):
+        return text
+
+    result = text
+    for _ in range(3):
+        updated = _RE_CJK_CJK_SPACE.sub("", result)
+        updated = _RE_CJK_WIDE_SPACED_RUN.sub("", updated)
+        updated = _RE_CJK_PUNCT_LEFT.sub("", updated)
+        updated = _RE_CJK_PUNCT_RIGHT.sub("", updated)
+        updated = _RE_PUNCT_PUNCT.sub("", updated)
+        updated = _RE_OPEN_PUNCT_ASCII.sub("", updated)
+        updated = _RE_ASCII_CLOSE_PUNCT.sub("", updated)
+        if updated == result:
+            break
+        result = updated
+    return result
+
+
+def _ensure_rpr(r_elem: etree._Element) -> etree._Element:
+    rpr = r_elem.find(qn("w:rPr"))
+    if rpr is None:
+        rpr = OxmlElement("w:rPr")
+        r_elem.insert(0, rpr)
+    return rpr
+
+
+def set_run_fonts(
+    r_elem: etree._Element,
+    latin_font: str,
+    cjk_font: str,
+    cs_font: str | None = None,
+) -> None:
+    """Write explicit ``w:ascii``, ``w:hAnsi``, ``w:eastAsia``, ``w:cs`` onto a ``w:r``."""
+    rpr = _ensure_rpr(r_elem)
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        # Per OOXML CT_RPr order, w:rFonts must come immediately after w:rStyle (if any)
+        insert_idx = 0
+        for idx, child in enumerate(rpr):
+            if child.tag == qn("w:rStyle"):
+                insert_idx = idx + 1
+                break
+        rpr.insert(insert_idx, rfonts)
+
+    for theme_attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+        attr_q = qn(theme_attr)
+        if attr_q in rfonts.attrib:
+            del rfonts.attrib[attr_q]
+
+    rfonts.set(qn("w:ascii"), latin_font)
+    rfonts.set(qn("w:hAnsi"), latin_font)
+    rfonts.set(qn("w:eastAsia"), cjk_font)
+    rfonts.set(qn("w:cs"), cs_font or latin_font)
+
+
+def _set_rfonts_on_rpr(
+    rpr: etree._Element,
+    latin_font: str,
+    cjk_font: str,
+    cs_font: str | None = None,
+) -> None:
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        insert_idx = 0
+        for idx, child in enumerate(rpr):
+            if child.tag == qn("w:rStyle"):
+                insert_idx = idx + 1
+                break
+        rpr.insert(insert_idx, rfonts)
+
+    for theme_attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+        attr_q = qn(theme_attr)
+        if attr_q in rfonts.attrib:
+            del rfonts.attrib[attr_q]
+
+    rfonts.set(qn("w:ascii"), latin_font)
+    rfonts.set(qn("w:hAnsi"), latin_font)
+    rfonts.set(qn("w:eastAsia"), cjk_font)
+    rfonts.set(qn("w:cs"), cs_font or latin_font)
+
+
+def _reset_styles_cjk_defaults(doc: Document, latin_font: str, cjk_font: str) -> None:
+    """Reset Normal style, docDefaults, and Heading 1-3 styles with full 4-slot w:rFonts."""
+    styles_elem = doc.styles.element
+
+    # 1. docDefaults / rPrDefault / rPr
+    doc_defaults = styles_elem.find(qn("w:docDefaults"))
+    if doc_defaults is None:
+        doc_defaults = OxmlElement("w:docDefaults")
+        styles_elem.insert(0, doc_defaults)
+    rpr_default = doc_defaults.find(qn("w:rPrDefault"))
+    if rpr_default is None:
+        rpr_default = OxmlElement("w:rPrDefault")
+        doc_defaults.insert(0, rpr_default)
+    default_rpr = rpr_default.find(qn("w:rPr"))
+    if default_rpr is None:
+        default_rpr = OxmlElement("w:rPr")
+        rpr_default.append(default_rpr)
+    _set_rfonts_on_rpr(default_rpr, latin_font, cjk_font)
+
+    # 2. Normal style
+    try:
+        normal_style = doc.styles["Normal"]
+        normal_rpr = normal_style.element.find(qn("w:rPr"))
+        if normal_rpr is None:
+            normal_rpr = OxmlElement("w:rPr")
+            normal_style.element.append(normal_rpr)
+        _set_rfonts_on_rpr(normal_rpr, latin_font, cjk_font)
+    except KeyError:
+        pass
+
+    # 3. Heading 1-3 styles (ensure eastAsia is explicitly set so headings render cleanly)
+    heading_cjk = "SimHei" if cjk_font == "SimSun" else cjk_font
+    for h_name in ("Heading 1", "Heading 2", "Heading 3"):
+        try:
+            h_style = doc.styles[h_name]
+            h_rpr = h_style.element.find(qn("w:rPr"))
+            if h_rpr is None:
+                h_rpr = OxmlElement("w:rPr")
+                h_style.element.append(h_rpr)
+            _set_rfonts_on_rpr(h_rpr, latin_font, heading_cjk)
+        except KeyError:
+            continue
+
+
+def _ensure_xml_space_preserve(t_elem: etree._Element) -> None:
+    text = t_elem.text or ""
+    if text and (text[0].isspace() or text[-1].isspace()):
+        t_elem.set(XML_SPACE, "preserve")
+
+
+def _clean_paragraph_fake_spaces(p_elem: etree._Element) -> int:
+    """Clean intra-run and adjacent cross-run CJK fake spaces inside a single ``w:p``."""
+    cleaned_count = 0
+    # Only operate on direct runs (and runs directly inside w:hyperlink), never descending into nested txbxContent
+    text_runs: list[etree._Element] = []
+    for child in p_elem:
+        if child.tag == qn("w:r"):
+            text_runs.append(child)
+        elif child.tag == qn("w:hyperlink"):
+            for hchild in child:
+                if hchild.tag == qn("w:r"):
+                    text_runs.append(hchild)
+
+    # Pass 1: intra-run cleaning
+    for r_elem in text_runs:
+        for t_elem in r_elem.findall(qn("w:t")):
+            old = t_elem.text
+            if not old:
+                continue
+            new = clean_cjk_fake_spaces(old)
+            if new != old:
+                cleaned_count += max(1, len(old) - len(new))
+                t_elem.text = new
+                _ensure_xml_space_preserve(t_elem)
+
+    # Pass 2: cross-run boundary cleaning for adjacent sibling text runs inside the same container
+    def _clean_sibling_runs(container: etree._Element) -> int:
+        local_cleaned = 0
+        children = list(container)
+        prev_t: etree._Element | None = None
+        for node in children:
+            if node.tag != qn("w:r"):
+                prev_t = None
+                continue
+            # If run contains break/tab/drawing/pict/field, break adjacency
+            has_non_text = any(
+                c.tag
+                in (
+                    qn("w:br"),
+                    qn("w:tab"),
+                    qn("w:cr"),
+                    qn("w:drawing"),
+                    qn("w:pict"),
+                    qn("w:fldChar"),
+                    qn("w:instrText"),
+                )
+                or c.tag.endswith("}AlternateContent")
+                for c in node
+            )
+            t_nodes = node.findall(qn("w:t"))
+            if has_non_text or not t_nodes:
+                prev_t = None
+                continue
+
+            first_t = t_nodes[0]
+            last_t = t_nodes[-1]
+            if prev_t is not None and prev_t.text and first_t.text:
+                a = prev_t.text
+                b = first_t.text
+                # Case A: prev ends with 1-2 spaces after CJK, curr starts with CJK
+                m_tail = re.search(r"([ \u00A0\u2002-\u200A]{1,2})$", a)
+                if m_tail and len(a) > len(m_tail.group(1)):
+                    char_before = a[-len(m_tail.group(1)) - 1]
+                    char_after = b[0]
+                    if is_cjk_char(char_before) and is_cjk_char(char_after):
+                        prev_t.text = a[: -len(m_tail.group(1))]
+                        _ensure_xml_space_preserve(prev_t)
+                        local_cleaned += len(m_tail.group(1))
+                        a = prev_t.text
+
+                # Case B: prev ends with CJK, curr starts with 1-2 spaces before CJK
+                m_head = re.match(r"^([ \u00A0\u2002-\u200A]{1,2})", b)
+                if m_head and a and len(b) > len(m_head.group(1)):
+                    char_before = a[-1]
+                    char_after = b[len(m_head.group(1))]
+                    if is_cjk_char(char_before) and is_cjk_char(char_after):
+                        first_t.text = b[len(m_head.group(1)) :]
+                        _ensure_xml_space_preserve(first_t)
+                        local_cleaned += len(m_head.group(1))
+
+                # Case C: prev ends with CJK, current is a lone 1-2 space run? Handled below via lookahead
+            prev_t = last_t
+
+        # Case C: lone 1-2 space run sandwiched between two CJK runs
+        children = list(container)
+        for i in range(1, len(children) - 1):
+            mid = children[i]
+            if mid.tag != qn("w:r"):
+                continue
+            mid_ts = mid.findall(qn("w:t"))
+            if len(mid_ts) != 1 or len(list(mid)) > 2:
+                continue
+            mid_text = mid_ts[0].text or ""
+            if not re.fullmatch(r"[ \u00A0\u2002-\u200A]{1,2}", mid_text):
+                continue
+            left = children[i - 1]
+            right = children[i + 1]
+            if left.tag != qn("w:r") or right.tag != qn("w:r"):
+                continue
+            left_ts = left.findall(qn("w:t"))
+            right_ts = right.findall(qn("w:t"))
+            if not left_ts or not right_ts:
+                continue
+            lt = left_ts[-1].text or ""
+            rt = right_ts[0].text or ""
+            if lt and rt and is_cjk_char(lt[-1]) and is_cjk_char(rt[0]):
+                mid_ts[0].text = ""
+                local_cleaned += len(mid_text)
+
+        return local_cleaned
+
+    cleaned_count += _clean_sibling_runs(p_elem)
+    for hl in p_elem.findall(qn("w:hyperlink")):
+        cleaned_count += _clean_sibling_runs(hl)
+    return cleaned_count
+
+
+def _extract_existing_font_hint(r_elem: etree._Element) -> tuple[str, str]:
+    """Return ``(existing_latin, existing_cjk)`` raw font names from ``w:rPr/w:rFonts``."""
+    rpr = r_elem.find(qn("w:rPr"))
+    if rpr is None:
+        return "", ""
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        return "", ""
+    ea = rfonts.get(qn("w:eastAsia")) or ""
+    asc = rfonts.get(qn("w:ascii")) or ""
+    hansi = rfonts.get(qn("w:hAnsi")) or ""
+    cs = rfonts.get(qn("w:cs")) or ""
+    return asc or hansi or cs, ea or asc or hansi or cs
+
+
+def _split_astral_run(
+    r_elem: etree._Element,
+    latin_font: str,
+    bmp_cjk_font: str,
+) -> int:
+    """Split a simple text ``w:r`` containing mixed BMP and Astral CJK into styled sibling runs."""
+    parent = r_elem.getparent()
+    if parent is None:
+        return 0
+    # Only split runs whose non-rPr children are purely w:t elements
+    non_rpr = [c for c in r_elem if c.tag != qn("w:rPr")]
+    if not non_rpr or any(c.tag != qn("w:t") for c in non_rpr):
+        return 0
+    full_text = "".join(c.text or "" for c in non_rpr)
+    parts = [p for p in _ASTRAL_CJK_RE.split(full_text) if p]
+    if len(parts) <= 1:
+        return 0
+
+    base_rpr = r_elem.find(qn("w:rPr"))
+    insert_pos = list(parent).index(r_elem)
+    fixed = 0
+
+    for offset, segment in enumerate(parts):
+        new_r = OxmlElement("w:r")
+        if base_rpr is not None:
+            new_r.append(copy.deepcopy(base_rpr))
+        t_el = OxmlElement("w:t")
+        t_el.text = segment
+        _ensure_xml_space_preserve(t_el)
+        new_r.append(t_el)
+
+        seg_cjk = astral_cjk_font_for_text(segment) if contains_astral_cjk(segment) else bmp_cjk_font
+        set_run_fonts(new_r, latin_font, seg_cjk)
+        parent.insert(insert_pos + offset, new_r)
+        fixed += 1
+
+    parent.remove(r_elem)
+    return fixed
+
+
+def _iter_all_root_elements(doc: Document) -> Iterable[etree._Element]:
+    """Yield main body plus every unique header/footer XML root attached to sections."""
+    seen: set[int] = set()
+
+    body = doc.element.body
+    if body is not None:
+        seen.add(id(body))
+        yield body
+
+    for section in doc.sections:
+        for attr in (
+            "header",
+            "first_page_header",
+            "even_page_header",
+            "footer",
+            "first_page_footer",
+            "even_page_footer",
+        ):
+            hf = getattr(section, attr, None)
+            if hf is None:
+                continue
+            try:
+                if getattr(hf, "is_linked_to_previous", True):
+                    # Skip linked proxies pointing to an already-visited header/footer
+                    # except when it's section 0 or has its own distinct element.
+                    pass
+                elem = hf._element
+            except Exception:
+                continue
+            if elem is not None and id(elem) not in seen:
+                seen.add(id(elem))
+                yield elem
+
+
+def apply_cjk_typography_detailed(
+    doc: Document,
+    default_cjk_font: str = "",
+) -> tuple[list[str], int, int]:
+    """Apply full CJK typography enforcement and return ``(warnings, cjk_runs_fixed, fake_spaces_cleaned)``."""
+    warnings: list[str] = []
+    cjk_runs_fixed = 0
+    fake_spaces_cleaned = 0
+
+    preferred_cjk = _normalize_prefer_cjk(default_cjk_font)
+    default_latin = (
+        DEFAULT_SERIF_LATIN_FONT
+        if preferred_cjk in ("SimSun", "FangSong", "KaiTi")
+        else DEFAULT_LATIN_FONT
+    )
+
+    _reset_styles_cjk_defaults(doc, default_latin, preferred_cjk)
+
+    for root in _iter_all_root_elements(doc):
+        # 1. Clean fake spaces in EVERY w:p (body, tables, headers, footers, w:txbxContent)
+        for p_elem in root.iter(qn("w:p")):
+            fake_spaces_cleaned += _clean_paragraph_fake_spaces(p_elem)
+
+        # 2. Enforce 4-slot w:rFonts on every run containing CJK or subset/unmapped fonts.
+        # Snapshot list because astral splitting may replace a run with sibling runs.
+        all_runs = list(root.iter(qn("w:r")))
+        for r_elem in all_runs:
+            if r_elem.getparent() is None:
+                continue
+            t_nodes = r_elem.findall(qn("w:t"))
+            run_text = "".join(t.text or "" for t in t_nodes)
+
+            raw_latin, raw_cjk = _extract_existing_font_hint(r_elem)
+            has_cjk = contains_cjk(run_text)
+            has_astral = contains_astral_cjk(run_text)
+
+            if has_cjk:
+                hint = raw_cjk or raw_latin
+                mapped_latin, mapped_cjk = map_pdf_font(
+                    hint,
+                    prefer_cjk=preferred_cjk,
+                    has_astral=False,
+                )
+                # Preserve explicit Latin font when distinct & valid
+                if raw_latin and not contains_cjk(raw_latin):
+                    lat_only, _ = map_pdf_font(raw_latin, prefer_cjk=preferred_cjk)
+                    if lat_only in _KNOWN_WINDOWS_LATIN_FONTS:
+                        mapped_latin = lat_only
+
+                if has_astral:
+                    # Check if run is purely astral or mixed BMP + astral
+                    if all(is_astral_cjk(c) or c.isspace() for c in run_text):
+                        set_run_fonts(
+                            r_elem,
+                            mapped_latin,
+                            astral_cjk_font_for_text(run_text),
+                        )
+                        cjk_runs_fixed += 1
+                    else:
+                        split_cnt = _split_astral_run(r_elem, mapped_latin, mapped_cjk)
+                        if split_cnt > 0:
+                            cjk_runs_fixed += split_cnt
+                        else:
+                            set_run_fonts(
+                                r_elem,
+                                mapped_latin,
+                                astral_cjk_font_for_text(run_text),
+                            )
+                            cjk_runs_fixed += 1
+                else:
+                    set_run_fonts(r_elem, mapped_latin, mapped_cjk)
+                    cjk_runs_fixed += 1
+            elif has_subset_prefix(raw_latin) or has_subset_prefix(raw_cjk):
+                mapped_latin, mapped_cjk = map_pdf_font(
+                    raw_latin or raw_cjk,
+                    prefer_cjk=preferred_cjk,
+                )
+                set_run_fonts(r_elem, mapped_latin, mapped_cjk)
+
+    return warnings, cjk_runs_fixed, fake_spaces_cleaned
+
+
+def apply_cjk_typography(
+    doc: Document,
+    default_cjk_font: str = "",
+) -> list[str]:
+    """Reset Normal style and enforce CJK ``w:rFonts`` & fake-space cleaning across ``doc``.
+
+    Returns a list of non-fatal typography warnings (empty when all clean).
+    """
+    warnings, _, _ = apply_cjk_typography_detailed(doc, default_cjk_font=default_cjk_font)
+    return warnings
+
+
+__all__ = [
+    "DEFAULT_CJK_FONT",
+    "DEFAULT_EXTB_FONT",
+    "DEFAULT_EXTG_FONT",
+    "DEFAULT_LATIN_FONT",
+    "DEFAULT_MONO_LATIN_FONT",
+    "DEFAULT_SERIF_LATIN_FONT",
+    "apply_cjk_typography",
+    "apply_cjk_typography_detailed",
+    "astral_cjk_font_for_text",
+    "clean_cjk_fake_spaces",
+    "contains_astral_cjk",
+    "contains_cjk",
+    "has_subset_prefix",
+    "is_astral_cjk",
+    "is_cjk_char",
+    "is_cjk_ideograph",
+    "map_pdf_font",
+    "resolve_font_name",
+    "set_run_fonts",
+    "strip_subset_prefix",
+]
