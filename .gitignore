@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+artifacts/
+*.spec.bak
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+tests/benchmark/fixtures/
+tests/benchmark/reports/
+tests/e2e/captures/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+.DS_Store
+
+# Temporary & runtime files
+*.tmp
+~inkflow_*.tmp
+*.log
+*.docx
+!tests/**/expected/*.docx

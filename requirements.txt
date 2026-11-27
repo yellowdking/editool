@@ -1,0 +1,13 @@
+PySide6-Essentials==6.12.0
+pypdfium2>=5.15.2
+pymupdf==1.28.2
+pdf2docx==0.5.13
+pdfplumber==0.11.11
+python-docx==1.2.0
+lxml>=6.1.0
+Pillow>=13.0.0
+winrt-runtime
+winrt-Windows.Media.Ocr
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Storage.Streams
+winrt-Windows.Globalization
