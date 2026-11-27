@@ -1523,7 +1523,9 @@ def generate_t08_missing_tounicode(out_dir: Path) -> dict[str, Any]:
             f_kai = fitz.Font(fontfile=str(alt_path))
             break
     if f_kai is None:
-        f_kai = fitz.Font("china-s")
+        base_buf = bytes(fitz.Font("china-s").buffer)
+        # Pad 4 zero bytes when reusing built-in china-s so MuPDF allocates a distinct font xref
+        f_kai = fitz.Font(fontbuffer=base_buf + b"\x00\x00\x00\x00") if p1_font_path is None else fitz.Font("china-s")
 
     p = doc.new_page(width=595, height=842)
     part1_lines = [
@@ -1901,16 +1903,20 @@ def generate_t11_traps(out_dir: Path) -> dict[str, dict[str, Any]]:
     )
 
     # T11d: 30-inch x 24-inch oversized poster (2160 x 1728 pt > 22 in / 1584 pt Word hard limit!)
-    # Also inject ASCII control chars (\x07, \x0b, \x1f) into a raw PDF text operator to test OOXML XML sanitizer!
+    # Also inject 3 ASCII control chars (\x07, \x0b, \x1f) into a raw PDF text operator to test OOXML XML sanitizer!
+    # Keep total visible chars >= 150 so 3 control chars stay strictly < 3% (classified as NATIVE, not GARBLED!).
     f_d = "T11d_oversized_30in.pdf"
     doc_d = fitz.open()
     p_d = doc_d.new_page(width=2160, height=1728)  # 30in x 24in!
     t11d_h = "三十英寸超大海报页面尺寸钳位测试"
-    t11d_b = "本页原始尺寸为 30×24 英寸（2160×1728pt），超出 Word 22 英寸硬限，转换后必须等比缩放至 31680 twips 以内。"
+    t11d_b = (
+        "本页原始尺寸为 30×24 英寸（2160×1728pt），超出 Word 22 英寸硬限，转换后必须等比缩放至 31680 twips 以内。"
+        "同时本页在原生文本流中嵌入了三个非法控制字符，用于验证净化器能够在不触发误判乱码的前提下将其彻底清除并保留全部正常正文内容。"
+    )
     y = _write_paragraph(p_d, 100, 140, 1900, t11d_h, f_bold, 36)
     _write_paragraph(p_d, 100, y + 30, 1900, t11d_b, f_yahei, 24)
     # Inject raw control characters in an ASCII Helvetica text stream so sanitizer must strip them
-    p_d.insert_text((100, 420), "CTRL_TEST_SAFE_START", fontsize=18)
+    p_d.insert_text((100, 480), "CTRL_TEST_SAFE_START", fontsize=18)
     # Patch stream to include \x07, \x0b, \x1f control bytes inside the hex-encoded or literal PDF string
     contents_xrefs = p_d.get_contents()
     if contents_xrefs:
@@ -2228,4 +2234,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
