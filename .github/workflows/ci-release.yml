@@ -67,24 +67,33 @@ jobs:
       - name: Log Windows runner environment (Python, CJK fonts, WinRT OCR)
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Path "artifacts" -Force | Out-Null
           @'
           import os, sys
           from pathlib import Path
           from inkflow_pdf.engine.ocr import WinRTOCRBackend
-          print("Python:", sys.version)
+          py_ver = sys.version.split()[0]
           fdir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
           fonts = ["msyh.ttc", "msyhbd.ttc", "simsun.ttc", "simhei.ttf", "simfang.ttf", "simkai.ttf", "simsunb.ttf", "SimsunExtG.ttf", "mingliub.ttc", "segoeui.ttf"]
-          print("Fonts:", {f: (fdir / f).is_file() for f in fonts})
+          found_fonts = [f for f in fonts if (fdir / f).is_file()]
+          missing_fonts = [f for f in fonts if not (fdir / f).is_file()]
           b = WinRTOCRBackend()
           try:
-              print("WinRT OCR available:", b.is_available(), "languages:", b.available_languages())
+              ocr_avail = b.is_available()
+              ocr_langs = b.available_languages()
           finally:
               b.close()
+          print("Python:", sys.version)
+          print("Found fonts:", found_fonts)
+          print("Missing fonts:", missing_fonts)
+          print("WinRT OCR available:", ocr_avail, "languages:", ocr_langs)
+          summary = f"Python={py_ver} | FoundFonts={','.join(found_fonts) or 'none'} | MissingFonts={','.join(missing_fonts) or 'none'} | WinRTOCR={ocr_avail}({','.join(ocr_langs) or 'none'})"
+          print(f"::notice title=RunnerEnv::{summary}")
           '@ | .\.venv\Scripts\python.exe -
 
       - name: Run unit tests
         shell: pwsh
-        run: .\.venv\Scripts\pytest.exe tests/unit -v
+        run: .\.venv\Scripts\pytest.exe tests/unit -v --junitxml=artifacts/unit-junit.xml
 
       - name: Generate offline benchmark fixtures
         shell: pwsh
@@ -92,7 +101,7 @@ jobs:
 
       - name: Run offline benchmark verification suite
         shell: pwsh
-        run: .\.venv\Scripts\pytest.exe tests/benchmark -v
+        run: .\.venv\Scripts\pytest.exe tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
 
       - name: Run GUI smoke test & 12-scene dual-theme capture
         shell: pwsh
@@ -116,7 +125,45 @@ jobs:
 
       - name: Run E2E GUI & portable packaging verification
         shell: pwsh
-        run: .\.venv\Scripts\pytest.exe tests/e2e -v
+        run: .\.venv\Scripts\pytest.exe tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+
+      - name: Publish pytest failure annotations
+        if: failure()
+        shell: pwsh
+        run: |
+          @'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def _esc(val: str) -> str:
+              return (
+                  val.replace("%", "%25")
+                  .replace("\r", " ")
+                  .replace("\n", " | ")
+              )
+
+          art_dir = Path("artifacts")
+          for xml_file in sorted(art_dir.glob("*-junit.xml")):
+              suite = xml_file.stem.removesuffix("-junit")
+              try:
+                  root = ET.parse(xml_file).getroot()
+              except Exception as exc:
+                  print(f"::warning title={suite}-junit::Failed to parse {xml_file.name}: {exc}")
+                  continue
+              for tc in root.iter("testcase"):
+                  cls = tc.attrib.get("classname", "")
+                  name = tc.attrib.get("name", "unknown")
+                  test_id = f"{cls.split('.')[-1]}.{name}" if cls else name
+                  for tag in ("failure", "error"):
+                      node = tc.find(tag)
+                      if node is None:
+                          continue
+                      msg = (node.attrib.get("message") or "").strip()
+                      body = (node.text or "").strip()
+                      combined = f"{msg} -- {body}" if (msg and body and msg not in body) else (body or msg or tag)
+                      snippet = _esc(" ".join(combined.split()))[:400]
+                      print(f"::error title={suite}:{_esc(test_id)}::{snippet}")
+          '@ | .\.venv\Scripts\python.exe -
 
       - name: Upload Windows portable release assets
         uses: actions/upload-artifact@v4
