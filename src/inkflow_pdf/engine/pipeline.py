@@ -483,6 +483,12 @@ def run_conversion(
             if sanitize_report.errors:
                 all_warnings.extend(sanitize_report.errors)
 
+        skipped_non_body = int(getattr(stats, "skipped_non_body_pages", 0) or 0)
+        if skipped_non_body > 0:
+            skip_notice = f"专注正文模式已自动跳过 {skipped_non_body} 页封面/版权/致谢/空白等非正文页"
+            logger.info("%s (%s)", skip_notice, src_str)
+            all_warnings.append(skip_notice)
+
         failed_pages = sorted(int(p) for p in stats.page_errors.keys())
         if failed_pages and stats.converted_pages == 0:
             status = QueueItemStatus.FAILED
@@ -517,6 +523,7 @@ def run_conversion(
             converted_pages=stats.converted_pages,
             ocr_pages=stats.ocr_pages,
             fallback_image_pages=stats.fallback_pages,
+            skipped_non_body_pages=skipped_non_body,
             failed_pages=failed_pages,
             tables_detected=stats.tables_detected,
             tables_merged=stats.tables_merged,

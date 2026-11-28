@@ -640,6 +640,47 @@ def build_preflight_warnings(
     return warnings
 
 
+def _detect_looks_like_book(
+    page_count: int,
+    analyses: list[PageAnalysis],
+    toc_entries: list[Any],
+) -> bool:
+    """Heuristically detect whether a PDF looks like a multi-chapter / scanned book.
+
+    Zero extra image decoding: uses only page_count, sampled PageAnalysis geometry/types,
+    and the lightweight PDF outline already read by ``analyze_pdf``.
+    """
+    if page_count < 40 or not analyses:
+        return False
+
+    portrait_book_pages = sum(
+        1
+        for a in analyses
+        if a.width_pt > 0.0 and 1.15 <= (a.height_pt / a.width_pt) <= 1.75
+    )
+    portrait_ratio = portrait_book_pages / float(len(analyses))
+    if portrait_ratio < 0.65:
+        return False
+
+    non_blank = [a for a in analyses if a.page_type != PageType.BLANK]
+    scan_like = sum(
+        1
+        for a in non_blank
+        if a.page_type
+        in (PageType.SCANNED, PageType.HYBRID_OCR, PageType.GARBLED, PageType.VECTOR_TEXT)
+    )
+    scan_ratio = (scan_like / float(len(non_blank))) if non_blank else 0.0
+
+    top_level_toc = sum(
+        1
+        for entry in toc_entries
+        if isinstance(entry, (list, tuple)) and entry and entry[0] == 1
+    )
+    has_multi_chapter_toc = len(toc_entries) >= 5 or top_level_toc >= 4
+
+    return scan_ratio >= 0.50 or has_multi_chapter_toc
+
+
 def analyze_pdf(
     pdf_path: str | Path,
     password: str = "",
@@ -818,8 +859,10 @@ def analyze_pdf(
 
         # Check TOC presence
         try:
-            has_toc = bool(doc.get_toc(simple=True))
+            toc_entries = doc.get_toc(simple=True) or []
+            has_toc = bool(toc_entries)
         except Exception:
+            toc_entries = []
             has_toc = False
 
         # Aggregate counts
@@ -832,6 +875,7 @@ def analyze_pdf(
         rotated_pages = sum(1 for a in analyses if a.rotation != 0)
         oversized_pages = sum(1 for a in analyses if a.is_oversized)
         dense_vector_pages = sum(1 for a in analyses if a.is_dense_vector)
+        looks_like_book = _detect_looks_like_book(page_count, analyses, toc_entries)
 
         # Document-level classification
         non_blank = len(analyses) - blank_pages
@@ -879,6 +923,7 @@ def analyze_pdf(
             has_toc=has_toc,
             has_forms=has_forms,
             has_annotations=has_annotations,
+            looks_like_book=looks_like_book,
             recommended_preset=recommended_preset,
             recommended_mode=ConvertMode.FLOWING,
             warnings=warnings,
