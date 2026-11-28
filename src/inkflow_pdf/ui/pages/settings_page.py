@@ -211,43 +211,51 @@ class SettingsPage(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
-        host = QWidget(self._scroll)
-        outer_row = QHBoxLayout(host)
+        self._scroll_host = QWidget(self._scroll)
+        self._scroll_host.setObjectName("SettingsScrollHost")
+        self._scroll_host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._scroll_host.setAutoFillBackground(True)
+        outer_row = QHBoxLayout(self._scroll_host)
         outer_row.setContentsMargins(24, 18, 24, 24)
         outer_row.setSpacing(0)
 
-        col = QVBoxLayout()
+        self._cards_container = QWidget(self._scroll_host)
+        self._cards_container.setObjectName("SettingsCardsContainer")
+        self._cards_container.setMaximumWidth(860)
+        self._cards_container.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+
+        col = QVBoxLayout(self._cards_container)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(14)
 
-        self._build_appearance_card(col)
-        self._build_defaults_card(col)
-        self._build_performance_card(col)
-        self._build_ocr_card(col)
-        self._build_storage_about_card(col)
+        self._cards: list[CardFrame] = [
+            self._build_appearance_card(col, self._cards_container),
+            self._build_defaults_card(col, self._cards_container),
+            self._build_performance_card(col, self._cards_container),
+            self._build_ocr_card(col, self._cards_container),
+            self._build_storage_about_card(col, self._cards_container),
+        ]
         col.addStretch(1)
 
-        container = QWidget(host)
-        container.setMaximumWidth(860)
-        container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        container.setLayout(col)
-
-        outer_row.addWidget(container, 1)
+        outer_row.addWidget(self._cards_container, 1)
         outer_row.addStretch(0)
 
-        self._scroll.setWidget(host)
+        self._scroll.setWidget(self._scroll_host)
         root.addWidget(self._scroll, 1)
 
     # ------------------------------------------------------------------
     # Card Builders
     # ------------------------------------------------------------------
 
-    def _build_appearance_card(self, parent_layout: QVBoxLayout) -> None:
+    def _build_appearance_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
         card = CardFrame(
             "外观与主题",
             "在 Paper Monochrome 浅色与 Obsidian Graphite 深色之间自由切换，并同步 Windows 原生标题栏。",
-            parent=self,
+            parent=parent,
         )
         self._theme_segment = SegmentedControl(
             [
@@ -262,12 +270,13 @@ class SettingsPage(QWidget):
         self._theme_segment.current_changed.connect(self._on_theme_selected)
         card.add_widget(self._theme_segment)
         parent_layout.addWidget(card)
+        return card
 
-    def _build_defaults_card(self, parent_layout: QVBoxLayout) -> None:
+    def _build_defaults_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
         card = CardFrame(
             "默认输出与转换策略",
             "新导入工作台的任务默认沿用此处配置（单个文件的页码范围与密码仅在工作台内存独立管理）。",
-            parent=self,
+            parent=parent,
         )
         grid = QGridLayout()
         grid.setContentsMargins(0, 2, 0, 0)
@@ -372,12 +381,13 @@ class SettingsPage(QWidget):
 
         card.add_layout(grid)
         parent_layout.addWidget(card)
+        return card
 
-    def _build_performance_card(self, parent_layout: QVBoxLayout) -> None:
+    def _build_performance_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
         card = CardFrame(
             "性能与进程并发",
             "每个转换任务均运行在独立无头子进程中，单文件异常绝不拖垮主界面。",
-            parent=self,
+            parent=parent,
         )
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -409,12 +419,13 @@ class SettingsPage(QWidget):
         )
         card.add_widget(self._worker_mem_banner)
         parent_layout.addWidget(card)
+        return card
 
-    def _build_ocr_card(self, parent_layout: QVBoxLayout) -> None:
+    def _build_ocr_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
         card = CardFrame(
             "离线 OCR 状态",
             "直接调用 Windows 原生 WinRT OCR 引擎识别扫描件与乱码页，零额外模型体积、完全离线。",
-            parent=self,
+            parent=parent,
         )
 
         status_row = QHBoxLayout()
@@ -473,12 +484,13 @@ class SettingsPage(QWidget):
         card.add_widget(self._ocr_banner)
 
         parent_layout.addWidget(card)
+        return card
 
-    def _build_storage_about_card(self, parent_layout: QVBoxLayout) -> None:
+    def _build_storage_about_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
         card = CardFrame(
             "数据目录与关于",
             "支持标准系统本地目录与随身便携模式（portable.flag），单文件 EXE 亦可放进 U 盘随身携带配置。",
-            parent=self,
+            parent=parent,
         )
 
         # Running mode status badge & one-click portable toggle
@@ -594,6 +606,7 @@ class SettingsPage(QWidget):
         card.add_layout(about_row)
 
         parent_layout.addWidget(card)
+        return card
 
     # ------------------------------------------------------------------
     # State Sync & Persistence
