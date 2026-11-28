@@ -918,3 +918,4 @@ def test_exact_converter_rich_styles_column_split_and_smart_jpeg_compression(tmp
                     # 3000x2000 -> 1.5000 aspect ratio
                     ar_err = abs((w_px / h_px) - 1.5) / 1.5
                     assert ar_err < 0.002, f"Aspect ratio error {ar_err:.4%} >= 0.2%"
+
