@@ -1170,7 +1170,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.1.0 brand/version constants, lean manifests, icon_gen, and version_info."""
+    """Verify v1.1.1 brand/version constants, lean manifests, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1187,12 +1187,12 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.1.0"
+    assert inkflow_pdf.__version__ == "1.1.1"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.1.0"
+    assert pyproj["project"]["version"] == "1.1.1"
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
@@ -1212,10 +1212,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.1.0"
-    assert version_info.parse_version_quad(ver_str) == (1, 1, 0, 0)
+    assert ver_str == "1.1.1"
+    assert version_info.parse_version_quad(ver_str) == (1, 1, 1, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.1.0.0" in ver_content
+    assert "1.1.1.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1446,5 +1446,6 @@ def test_win32_job_object_kills_worker_when_parent_abruptly_killed(tmp_path: Pat
         if host_proc.poll() is None:
             host_proc.kill()
             host_proc.wait(timeout=2.0)
+
 
 
