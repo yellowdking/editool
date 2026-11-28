@@ -1,22 +1,32 @@
-"""Subprocess WorkerManager for InkFlow PDF.
+"""Subprocess WorkerManager for EdiTool.
 
 Architecture guarantees:
 - Launches Qt-free worker subprocesses with ``CREATE_NO_WINDOW`` on Windows
   (supports both frozen ``sys.executable --worker`` and dev invocation).
+- Preserves PyInstaller ``_PYI_*`` environment variables so ``--onefile``
+  ``--worker`` subprocesses reuse the parent's extracted ``%TEMP%\\_MEIxxxxxx``
+  directory with zero duplicate extraction overhead.
+- Four-layer zero-``%TEMP%\\_MEI*``-leak closure:
+  1) Post-spawn ``_pool_lock`` recheck of ``self._closed`` in ``_acquire_slot()``
+     (and ``READY`` handshake polling) eliminates lock-outside orphan worker races.
+  2) Responsive ``preflight()`` 0.1 s loop checks ``self._closed`` and
+     ``slot.cancel_requested`` to abort immediately on window close.
+  3) Deterministic pipe closure + ``join(timeout=0.2)`` I/O thread draining after
+     ``proc.wait()`` plus ``atexit.register(self.shutdown)``.
+  4) Kernel-level 64-bit Win32 anonymous Job Object
+     (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK``)
+     bound strictly to ``--worker`` child handles only (never the GUI process,
+     so ``os.startfile`` Word/Explorer processes survive app exit).
 - Dedicated background thread per worker continuously drains ``stderr`` into a
   2 MB rolling ``worker.log`` to eliminate Windows 4 KB pipe deadlocks.
 - Two-stage <= 2.0 s cancellation: sends cooperative ``cancel`` first; if not
   acknowledged within 1.5 s, executes ``proc.kill()`` followed strictly by
-  ``proc.wait(timeout=0.5)`` before removing ``~inkflow_*.tmp`` artifacts
-  (preventing ``WinError 32`` handle races), then recycles the worker.
-- Graceful worker recycling when a task exceeds 80 pages, worker RSS exceeds
-  450 MB, or 20 files have been processed on the same subprocess.
-- Crash isolation: unexpected worker exit marks only the affected task
-  ``FAILED (ERR_WORKER_CRASH)`` and self-heals on subsequent tasks.
+  ``proc.wait(timeout=0.5)`` before removing ``~inkflow_*.tmp`` artifacts.
 """
 
 from __future__ import annotations
 
+import atexit
 import collections
 import importlib.util
 import os
@@ -68,9 +78,184 @@ DEFAULT_RECYCLE_MAX_RSS_MB = 450.0
 DEFAULT_RECYCLE_MAX_FILES = 20
 DEFAULT_READY_TIMEOUT_SEC = 15.0
 
+# ---------------------------------------------------------------------------
+# Win32 64-bit Job Object Kernel Safety Net (worker handles ONLY)
+# ---------------------------------------------------------------------------
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JobObjectExtendedLimitInformation = 9
+    _HANDLE_FLAG_INHERIT = 0x00000001
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+def _create_worker_job_object() -> int | None:
+    """Create a non-inheritable anonymous Win32 Job Object with KILL_ON_JOB_CLOSE."""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetHandleInformation.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        kernel32.SetHandleInformation.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        h_job = kernel32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+
+        # Never allow worker subprocesses to inherit a handle to the Job Object,
+        # otherwise KILL_ON_JOB_CLOSE would not fire when parent dies abruptly.
+        kernel32.SetHandleInformation(h_job, _HANDLE_FLAG_INHERIT, 0)
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        )
+        ok = kernel32.SetInformationJobObject(
+            h_job,
+            _JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            # Fallback without BREAKAWAY_OK in restricted nested job containers
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                h_job,
+                _JobObjectExtendedLimitInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+        if not ok:
+            kernel32.CloseHandle(h_job)
+            return None
+        return int(h_job)
+    except Exception:
+        return None
+
+
+def _assign_proc_to_job(job_handle: int | None, proc: subprocess.Popen[str]) -> bool:
+    """Assign ONLY the spawned worker subprocess handle to ``job_handle``."""
+    if sys.platform != "win32" or not job_handle:
+        return False
+    try:
+        proc_handle = int(getattr(proc, "_handle", 0) or 0)
+        if not proc_handle:
+            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        return bool(
+            kernel32.AssignProcessToJobObject(
+                wintypes.HANDLE(job_handle),
+                wintypes.HANDLE(proc_handle),
+            )
+        )
+    except Exception:
+        return False
+
+
+def _close_job_object(job_handle: int | None) -> None:
+    """Close ``job_handle``, triggering kernel cleanup of any remaining job processes."""
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+    except Exception:
+        pass
+
+
+def is_pid_in_job(pid: int, job_handle: int | None) -> bool:
+    """Return True if ``pid`` belongs to ``job_handle`` (Win32 diagnostic/test helper)."""
+    if sys.platform != "win32" or not job_handle or pid <= 0:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.IsProcessInJob.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        kernel32.IsProcessInJob.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        h_proc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h_proc:
+            return False
+        try:
+            result = wintypes.BOOL(False)
+            if not kernel32.IsProcessInJob(
+                h_proc,
+                wintypes.HANDLE(job_handle),
+                ctypes.byref(result),
+            ):
+                return False
+            return bool(result.value)
+        finally:
+            kernel32.CloseHandle(h_proc)
+    except Exception:
+        return False
+
 
 def build_worker_command(frozen: bool | None = None) -> list[str]:
-    """Build the subprocess argv for launching the headless InkFlow worker."""
+    """Build the subprocess argv for launching the headless EdiTool worker."""
     is_frozen = getattr(sys, "frozen", False) if frozen is None else frozen
     if is_frozen:
         return [sys.executable, "--worker"]
@@ -93,6 +278,7 @@ class _WorkerSlot:
     files_processed: int = 0
     last_rss_mb: float = 0.0
     alive: bool = True
+    job_assigned: bool = False
     busy_task_id: str | None = None
     active_output_dir: Path | None = None
     pre_existing_temps: set[Path] = field(default_factory=set)
@@ -114,7 +300,7 @@ class _WorkerSlot:
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()
                 return True
-            except OSError:
+            except (OSError, ValueError):
                 return False
 
 
@@ -155,17 +341,31 @@ class WorkerManager:
         self._busy_slots: dict[str, _WorkerSlot] = {}
         self._next_slot_id = 1
         self._closed = False
+        self._job_handle: int | None = _create_worker_job_object()
 
         # Observability counters (useful for diagnostics & unit tests)
         self.spawn_count = 0
         self.recycle_count = 0
         self.crash_count = 0
 
+        atexit.register(self.shutdown)
+
     def __enter__(self) -> WorkerManager:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.shutdown()
+
+    @property
+    def has_job_object(self) -> bool:
+        """Return True if a Win32 Job Object is active for worker containment."""
+        return bool(self._job_handle)
+
+    def is_pid_in_job(self, pid: int) -> bool:
+        """Check whether ``pid`` is assigned to this manager's Win32 Job Object."""
+        with self._pool_lock:
+            job_h = self._job_handle
+        return is_pid_in_job(pid, job_h)
 
     def active_pids(self) -> list[int]:
         """Return PIDs of currently running worker subprocesses."""
@@ -179,6 +379,9 @@ class WorkerManager:
 
     def _spawn_slot(self) -> _WorkerSlot:
         cmd = self._worker_cmd if self._worker_cmd is not None else build_worker_command()
+        # IRON RULE: Preserve os.environ (especially _PYI_APPLICATION_HOME_DIR,
+        # _PYI_ARCHIVE_FILE, _PYI_PARENT_PROCESS_LEVEL) and NEVER set
+        # PYINSTALLER_RESET_ENVIRONMENT so --onefile --worker reuses parent _MEIPASS!
         env = os.environ.copy()
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -190,9 +393,12 @@ class WorkerManager:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         with self._pool_lock:
+            if self._closed:
+                raise RuntimeError("WorkerManager is shut down")
             slot_id = self._next_slot_id
             self._next_slot_id += 1
             self.spawn_count += 1
+            job_h = self._job_handle
 
         proc = subprocess.Popen(
             cmd,
@@ -207,8 +413,12 @@ class WorkerManager:
             creationflags=creationflags,
         )
 
+        # Bind strictly the worker child handle (never parent GUI!) to Job Object
+        job_assigned = _assign_proc_to_job(job_h, proc)
+
         ev_queue: queue.Queue[IPCMessage | None] = queue.Queue()
         stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
+        slot_ref: list[_WorkerSlot] = []
 
         def _drain_stdout() -> None:
             assert proc.stdout is not None
@@ -229,9 +439,10 @@ class WorkerManager:
                             f"[slot-{slot_id} pid={proc.pid} stdout] {line.rstrip()}"
                         )
             except Exception as exc:
-                self._log_writer.writeline(
-                    f"[slot-{slot_id} pid={proc.pid}] stdout reader stopped: {exc}"
-                )
+                if not slot_ref or slot_ref[0].alive:
+                    self._log_writer.writeline(
+                        f"[slot-{slot_id} pid={proc.pid}] stdout reader stopped: {exc}"
+                    )
             finally:
                 ev_queue.put(None)
 
@@ -258,8 +469,6 @@ class WorkerManager:
             name=f"inkflow-worker-err-{slot_id}",
             daemon=True,
         )
-        t_out.start()
-        t_err.start()
 
         slot = _WorkerSlot(
             slot_id=slot_id,
@@ -268,18 +477,28 @@ class WorkerManager:
             stderr_tail=stderr_tail,
             stdout_thread=t_out,
             stderr_thread=t_err,
+            job_assigned=job_assigned,
         )
+        slot_ref.append(slot)
+        t_out.start()
+        t_err.start()
 
-        # Wait for READY handshake
+        # Wait for READY handshake (aborting immediately if manager shuts down)
         deadline = time.monotonic() + self._ready_timeout_sec
         while True:
+            if self._closed:
+                self._terminate_slot(slot, force=True)
+                raise RuntimeError("WorkerManager is shut down")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._terminate_slot(slot, force=True)
                 raise RuntimeError("Worker subprocess timed out waiting for READY")
             try:
-                msg = slot.events.get(timeout=min(0.25, remaining))
+                msg = slot.events.get(timeout=min(0.1, remaining))
             except queue.Empty:
+                if self._closed:
+                    self._terminate_slot(slot, force=True)
+                    raise RuntimeError("WorkerManager is shut down")
                 if proc.poll() is not None:
                     self._terminate_slot(slot, force=True)
                     tail = "\n".join(slot.stderr_tail)
@@ -289,6 +508,8 @@ class WorkerManager:
                 continue
             if msg is None:
                 self._terminate_slot(slot, force=True)
+                if self._closed:
+                    raise RuntimeError("WorkerManager is shut down")
                 tail = "\n".join(slot.stderr_tail)
                 raise RuntimeError(
                     f"Worker closed stdout before READY (code={proc.poll()}): {tail}"
@@ -314,12 +535,22 @@ class WorkerManager:
             if slot is None:
                 slot = self._spawn_slot()
 
+            # Layer 1 race guard: re-verify _closed after lock-outside _spawn_slot()
+            closed_after_spawn = False
             with self._pool_lock:
-                slot.busy_task_id = task_key
-                slot.cancel_requested = False
-                slot.cancel_requested_at = None
-                slot.cancel_done_event.clear()
-                self._busy_slots[task_key] = slot
+                if self._closed:
+                    closed_after_spawn = True
+                else:
+                    slot.busy_task_id = task_key
+                    slot.cancel_requested = False
+                    slot.cancel_requested_at = None
+                    slot.cancel_done_event.clear()
+                    self._busy_slots[task_key] = slot
+
+            if closed_after_spawn:
+                self._terminate_slot(slot, force=True)
+                raise RuntimeError("WorkerManager is shut down")
+
             return slot
         except Exception:
             self._slot_sem.release()
@@ -344,20 +575,34 @@ class WorkerManager:
             if not should_kill:
                 self._idle_slots.append(slot)
             else:
-                if recycle and not crashed:
+                if recycle and not crashed and not self._closed:
                     self.recycle_count += 1
 
         if should_kill:
-            self._terminate_slot(slot, force=crashed)
+            self._terminate_slot(slot, force=(crashed or self._closed))
 
         self._slot_sem.release()
+
+    def _close_pipes_and_join_threads(self, slot: _WorkerSlot, join_timeout: float = 0.2) -> None:
+        proc = slot.proc
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+
+        cur = threading.current_thread()
+        for th in (slot.stdout_thread, slot.stderr_thread):
+            if th is not cur and th.is_alive():
+                th.join(timeout=join_timeout)
 
     def _terminate_slot(
         self,
         slot: _WorkerSlot,
         *,
         force: bool = False,
-        grace_sec: float = 0.8,
+        grace_sec: float = 0.3,
     ) -> None:
         slot.alive = False
         proc = slot.proc
@@ -374,7 +619,7 @@ class WorkerManager:
                 except OSError:
                     pass
                 try:
-                    proc.wait(timeout=self._kill_wait_sec)
+                    proc.wait(timeout=max(self._kill_wait_sec, 0.5))
                 except subprocess.TimeoutExpired:
                     pass
         else:
@@ -383,12 +628,7 @@ class WorkerManager:
             except subprocess.TimeoutExpired:
                 pass
 
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        self._close_pipes_and_join_threads(slot, join_timeout=0.2)
 
     def _snapshot_temps(self, output_path: str | Path) -> tuple[Path | None, set[Path]]:
         if not output_path:
@@ -442,11 +682,20 @@ class WorkerManager:
                 raise RuntimeError("Failed to send PING to worker")
             deadline = time.monotonic() + timeout
             while True:
+                if self._closed or slot.cancel_requested:
+                    self._terminate_slot(slot, force=True)
+                    raise RuntimeError("WorkerManager is shut down")
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     crashed = True
                     raise TimeoutError("Worker PING timed out")
-                msg = slot.events.get(timeout=rem)
+                try:
+                    msg = slot.events.get(timeout=min(0.1, rem))
+                except queue.Empty:
+                    if slot.proc.poll() is not None:
+                        crashed = True
+                        raise RuntimeError("Worker crashed during PING")
+                    continue
                 if msg is None:
                     crashed = True
                     raise RuntimeError("Worker crashed during PING")
@@ -484,9 +733,21 @@ class WorkerManager:
 
             deadline = time.monotonic() + timeout
             while True:
+                # Layer 2 guard: abort preflight immediately on shutdown or cancel
+                if self._closed or slot.cancel_requested:
+                    recycle = True
+                    self._terminate_slot(slot, force=True)
+                    return FilePreflight(
+                        file_path=path_str,
+                        doc_kind=DocKind.CORRUPTED,
+                        error_code=ErrorCode.ERR_CANCELLED,
+                        error_message=error_message_zh(ErrorCode.ERR_CANCELLED),
+                    )
+
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     crashed = True
+                    self._terminate_slot(slot, force=True)
                     return FilePreflight(
                         file_path=path_str,
                         doc_kind=DocKind.CORRUPTED,
@@ -494,14 +755,32 @@ class WorkerManager:
                         error_message="预检超时，已自动重启工作进程",
                     )
                 try:
-                    ev = slot.events.get(timeout=min(0.25, rem))
+                    ev = slot.events.get(timeout=min(0.1, rem))
                 except queue.Empty:
+                    if self._closed or slot.cancel_requested:
+                        recycle = True
+                        self._terminate_slot(slot, force=True)
+                        return FilePreflight(
+                            file_path=path_str,
+                            doc_kind=DocKind.CORRUPTED,
+                            error_code=ErrorCode.ERR_CANCELLED,
+                            error_message=error_message_zh(ErrorCode.ERR_CANCELLED),
+                        )
                     if slot.proc.poll() is not None:
                         crashed = True
                         return self._crash_preflight(path_str, slot)
                     continue
 
                 if ev is None:
+                    if self._closed or slot.cancel_requested:
+                        recycle = True
+                        self._terminate_slot(slot, force=True)
+                        return FilePreflight(
+                            file_path=path_str,
+                            doc_kind=DocKind.CORRUPTED,
+                            error_code=ErrorCode.ERR_CANCELLED,
+                            error_message=error_message_zh(ErrorCode.ERR_CANCELLED),
+                        )
                     crashed = True
                     return self._crash_preflight(path_str, slot)
 
@@ -575,7 +854,9 @@ class WorkerManager:
 
             while True:
                 # Two-stage cancel watchdog: if cancel was requested, enforce <= 1.5s grace
-                if slot.cancel_requested:
+                if slot.cancel_requested or self._closed:
+                    if not slot.cancel_requested:
+                        slot.cancel_requested = True
                     if slot.cancel_requested_at is None:
                         slot.cancel_requested_at = time.monotonic()
                     elapsed_cancel = time.monotonic() - slot.cancel_requested_at
@@ -612,7 +893,7 @@ class WorkerManager:
                         elapsed_sec=round(time.perf_counter() - start_ts, 3),
                     )
 
-                poll_step = 0.05 if slot.cancel_requested else 0.1
+                poll_step = 0.05 if (slot.cancel_requested or self._closed) else 0.1
                 try:
                     ev = slot.events.get(timeout=poll_step)
                 except queue.Empty:
@@ -621,7 +902,7 @@ class WorkerManager:
                         try:
                             ev = slot.events.get_nowait()
                         except queue.Empty:
-                            if slot.cancel_requested:
+                            if slot.cancel_requested or self._closed:
                                 recycle = True
                                 self._wait_and_cleanup(slot)
                                 return self._cancelled_report(
@@ -636,7 +917,7 @@ class WorkerManager:
                         continue
 
                 if ev is None:
-                    if slot.cancel_requested:
+                    if slot.cancel_requested or self._closed:
                         recycle = True
                         self._wait_and_cleanup(slot)
                         return self._cancelled_report(
@@ -722,12 +1003,7 @@ class WorkerManager:
             self._release_slot(task_key, slot, recycle=recycle, crashed=crashed)
 
     def cancel(self, task_id: str | None = None) -> bool:
-        """Request two-stage cancellation for a running task (or all running tasks).
-
-        Sends Stage 1 cooperative ``cancel`` IPC immediately; the running
-        ``convert()`` loop escalates to Stage 2 ``kill()`` + ``wait(0.5)`` +
-        ``.tmp`` cleanup if not acknowledged within ``cancel_grace_sec`` (1.5s).
-        """
+        """Request two-stage cancellation for a running task (or all running tasks)."""
         with self._pool_lock:
             if task_id is None:
                 targets = list(self._busy_slots.values())
@@ -751,32 +1027,59 @@ class WorkerManager:
         self.cancel(None)
 
     def shutdown(self, timeout: float = 2.0) -> None:
-        """Gracefully stop all idle and busy worker processes."""
+        """Deterministically stop all idle and busy worker processes and release handles."""
         with self._pool_lock:
+            already_closed = self._closed
             self._closed = True
             busy = list(self._busy_slots.values())
             idle = list(self._idle_slots)
             self._idle_slots.clear()
 
+        if already_closed and not busy and not idle:
+            with self._pool_lock:
+                job_h = self._job_handle
+                self._job_handle = None
+            _close_job_object(job_h)
+            try:
+                atexit.unregister(self.shutdown)
+            except Exception:
+                pass
+            return
+
+        now = time.monotonic()
         for slot in busy:
-            slot.cancel_requested = True
+            if not slot.cancel_requested:
+                slot.cancel_requested_at = now
+                slot.cancel_requested = True
             slot.send(make_cancel_request(task_id=slot.busy_task_id or ""))
+            slot.send(make_shutdown_request())
 
         for slot in idle:
-            self._terminate_slot(slot, force=False, grace_sec=min(0.8, timeout))
+            self._terminate_slot(slot, force=False, grace_sec=min(0.3, timeout))
 
         deadline = time.monotonic() + timeout
         for slot in busy:
             rem = max(0.0, deadline - time.monotonic())
             if not slot.cancel_done_event.wait(timeout=rem):
                 self._force_kill_and_cleanup(slot)
+            self._terminate_slot(slot, force=True)
+
+        with self._pool_lock:
+            job_h = self._job_handle
+            self._job_handle = None
+        _close_job_object(job_h)
+
+        try:
+            atexit.unregister(self.shutdown)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _force_kill_and_cleanup(self, slot: _WorkerSlot) -> None:
-        """Stage 2 forced termination: kill -> wait(0.5s) -> clean .tmp."""
+        """Stage 2 forced termination: kill -> wait(0.5s) -> clean .tmp -> drain pipes."""
         proc = slot.proc
         slot.alive = False
         if proc.poll() is None:
@@ -785,11 +1088,12 @@ class WorkerManager:
             except OSError:
                 pass
         try:
-            proc.wait(timeout=self._kill_wait_sec)
+            proc.wait(timeout=max(self._kill_wait_sec, 0.5))
         except subprocess.TimeoutExpired:
             pass
         # Only delete .tmp AFTER proc.wait() guarantees OS handle release!
         self._cleanup_task_temps(slot)
+        self._close_pipes_and_join_threads(slot, join_timeout=0.2)
 
     def _wait_and_cleanup(self, slot: _WorkerSlot) -> None:
         proc = slot.proc
@@ -803,6 +1107,7 @@ class WorkerManager:
             except (OSError, subprocess.TimeoutExpired):
                 pass
         self._cleanup_task_temps(slot)
+        self._close_pipes_and_join_threads(slot, join_timeout=0.2)
 
     @staticmethod
     def _cancelled_report(
@@ -875,4 +1180,5 @@ __all__ = [
     "DEFAULT_RECYCLE_MAX_RSS_MB",
     "WorkerManager",
     "build_worker_command",
+    "is_pid_in_job",
 ]

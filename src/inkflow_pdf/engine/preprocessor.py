@@ -36,6 +36,7 @@ import pymupdf
 
 from inkflow_pdf.core.models import (
     ConvertOptions,
+    ErrorCode,
     HeaderFooterMode,
     PageAnalysis,
     PageType,
@@ -56,8 +57,10 @@ from .ir import (
 )
 from .preflight import (
     DENSE_VECTOR_THRESHOLD,
+    FAST_TEXT_DICT_FLAGS,
     OVERSIZED_TARGET_PT,
     OVERSIZED_THRESHOLD_PT,
+    _MUPDF_FATAL_KEYWORDS,
     analyze_page,
 )
 
@@ -323,7 +326,7 @@ def _collect_watermark_candidates(
     for pno in range(len(doc)):
         page = doc.load_page(pno)
         try:
-            tdict = page.get_text("dict")
+            tdict = page.get_text("dict", flags=FAST_TEXT_DICT_FLAGS)
         except Exception:
             continue
 
@@ -1180,7 +1183,7 @@ def _detect_and_strip_headers_footers(
         all_line_bboxes: list[BBox] = []
 
         try:
-            tdict = page.get_text("dict")
+            tdict = page.get_text("dict", flags=FAST_TEXT_DICT_FLAGS)
         except Exception:
             tdict = {"blocks": []}
 
@@ -1433,7 +1436,7 @@ def _meltdown_dense_vectors(
         # so the inserted PNG doesn't double-paint text behind real selectable text!
         try:
             has_overlapping_text = False
-            for b in (page.get_text("dict", clip=vec_bbox).get("blocks") or []):
+            for b in (page.get_text("dict", clip=vec_bbox, flags=FAST_TEXT_DICT_FLAGS).get("blocks") or []):
                 if b.get("type") == 0 and b.get("lines"):
                     has_overlapping_text = True
                     break
@@ -1716,7 +1719,11 @@ def preprocess_pdf(
             selected_pages=list(sel_pages),
         )
 
-        # Build aligned PageAnalysis map from caller or run analyze_page on missing pages
+        # Incrementally reuse caller-provided page_analyses by 0-based source page_index,
+        # scanning ONLY selected_pages missing from src_analysis_map!
+        tail_chunk = raw_bytes[-4096:] if len(raw_bytes) > 4096 else raw_bytes
+        has_eof_marker = b"%%EOF" in tail_chunk
+
         src_analysis_map: dict[int, PageAnalysis] = {}
         if page_analyses:
             for pa in page_analyses:
@@ -1727,7 +1734,18 @@ def preprocess_pdf(
             _check_cancel(cancel_event)
             pa = src_analysis_map.get(src_idx)
             if pa is None:
-                pa = analyze_page(src_doc, src_idx)
+                pymupdf.TOOLS.reset_mupdf_warnings()
+                try:
+                    pa = analyze_page(src_doc, src_idx)
+                except Exception as exc:
+                    err = ValueError(f"第 {src_idx + 1} 页解析失败: {exc}")
+                    err.error_code = ErrorCode.ERR_INVALID_PDF  # type: ignore[attr-defined]
+                    raise err from exc
+                page_warn = (pymupdf.TOOLS.mupdf_warnings() or "").lower()
+                if not has_eof_marker and any(kw in page_warn for kw in _MUPDF_FATAL_KEYWORDS):
+                    err = ValueError("页面内容流损坏或截断")
+                    err.error_code = ErrorCode.ERR_INVALID_PDF  # type: ignore[attr-defined]
+                    raise err
             aligned_analyses.append(replace(pa, page_index=out_idx))
 
         # Step 1: Extract sidecar metadata (TOC, Links, Forms, Annotations)
