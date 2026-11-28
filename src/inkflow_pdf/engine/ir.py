@@ -181,6 +181,8 @@ class EnhancedCell:
     bold: bool = False
     font_size_pt: float = 10.0
     bg_color: str | None = None
+    color_hex: str | None = None
+    font_name: str = ""
     is_merged_continuation: bool = False
 
 
@@ -198,6 +200,8 @@ class EnhancedTable:
     has_borders: bool = True
     is_three_line: bool = False
     has_header_row: bool = False
+    header_rows: int = 1
+    has_inside_h: bool = False
     source: str = "pdfplumber"  # "pdfplumber" | "pymupdf" | "ocr_grid"
     continued_from_prev: bool = False
     merged_page_indices: list[int] = field(default_factory=list)
@@ -215,6 +219,10 @@ class TextSpan:
     underline: bool = False
     color_hex: str | None = None
     bbox: BBox | None = None
+    superscript: bool = False
+    subscript: bool = False
+    strikethrough: bool = False
+    bg_color_hex: str | None = None
 
 
 @dataclass
@@ -234,6 +242,7 @@ class ParagraphBlock:
     line_spacing: float = 1.15
     first_line_indent_pt: float = 0.0
     left_indent_pt: float = 0.0
+    hanging_indent_pt: float = 0.0
     color_hex: str | None = None
     block_type: str = "paragraph"
 
@@ -251,6 +260,8 @@ class TableBlock:
     has_borders: bool = True
     is_three_line: bool = False
     has_header_row: bool = False
+    header_rows: int = 1
+    has_inside_h: bool = False
     block_type: str = "table"
 
 

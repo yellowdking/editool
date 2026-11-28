@@ -57,7 +57,7 @@ from inkflow_pdf.engine.flowing_converter import FlowingCancelledError, convert_
 from inkflow_pdf.engine.ir import ConvertStats, SanitizeReport
 from inkflow_pdf.engine.ocr.base import NullOCRBackend, OCRBackend
 from inkflow_pdf.engine.ocr.winrt_ocr import get_default_ocr_backend
-from inkflow_pdf.engine.preflight import analyze_pdf
+from inkflow_pdf.engine.preflight import analyze_pdf, build_preflight_warnings
 from inkflow_pdf.engine.preprocessor import ConversionCancelledError, preprocess_pdf
 
 logger = logging.getLogger(__name__)
@@ -173,12 +173,18 @@ def run_preflight(
     pdf_path: str | Path,
     password: str = "",
     full_scan: bool = False,
+    header_only: bool = False,
 ) -> FilePreflight:
     """Run PDF preflight analysis safely, preserving original path across long/Unicode paths."""
     orig_str = str(pdf_path)
     try:
         effective_path = normalize_long_path(orig_str) if len(orig_str) >= 240 else orig_str
-        result = analyze_pdf(effective_path, password=password, full_scan=full_scan)
+        result = analyze_pdf(
+            effective_path,
+            password=password,
+            full_scan=full_scan,
+            header_only=header_only,
+        )
         result.file_path = orig_str
         if not result.file_name:
             result.file_name = Path(orig_str).name
@@ -286,25 +292,15 @@ def run_conversion(
             return _cancelled()
 
         # ------------------------------------------------------------------
-        # Stage 1: Preflight & Full-Document Validation (0% -> 8%)
+        # Stage 1: Fast Header/Password Validation (0% -> 8%, zero duplicate page rescan)
         # ------------------------------------------------------------------
         _emit_progress(0, 0, 2.0, "preflight", "正在检测 PDF 结构与页面类型…")
 
-        need_full_scan = not (page_analyses is not None and len(page_analyses) > 0)
-        preflight = run_preflight(src_str, password=password, full_scan=need_full_scan)
+        preflight = run_preflight(src_str, password=password, header_only=True)
         if not preflight.is_ok:
             return _fail(preflight.error_code, preflight.error_message, warnings=preflight.warnings)
 
-        # If caller supplied partial page_analyses that don't cover the full doc, complete full scan
-        if page_analyses is not None and len(page_analyses) == preflight.page_count:
-            effective_analyses = list(page_analyses)
-        elif preflight.is_full_scan and len(preflight.page_analyses) == preflight.page_count:
-            effective_analyses = list(preflight.page_analyses)
-        else:
-            preflight = run_preflight(src_str, password=password, full_scan=True)
-            if not preflight.is_ok:
-                return _fail(preflight.error_code, preflight.error_message, warnings=preflight.warnings)
-            effective_analyses = list(preflight.page_analyses)
+        effective_analyses = list(page_analyses) if page_analyses else None
 
         if _is_cancelled():
             return _cancelled(total_pages=preflight.page_count)
@@ -472,8 +468,13 @@ def run_conversion(
         san_headings = sanitize_report.headings_applied if sanitize_report else 0
         san_links = sanitize_report.hyperlinks_injected if sanitize_report else 0
 
+        rotated_cnt = sum(1 for g in pre.meta.page_geometries if g.was_rotated)
+        pf_warnings = preflight.warnings or build_preflight_warnings(
+            pre.page_analyses, rotated_override=rotated_cnt
+        )
+
         all_warnings: list[str] = []
-        all_warnings.extend(preflight.warnings)
+        all_warnings.extend(pf_warnings)
         all_warnings.extend(pre.meta.warnings)
         all_warnings.extend(stats.warnings)
         all_warnings.extend(cjk_warnings)
