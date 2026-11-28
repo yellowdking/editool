@@ -5,14 +5,15 @@ page dimensions, orientations, sections, positioned textboxes, tables, and image
 - Per-page ``w:sectPr`` sizing (clamped to <= 22 in / 31680 twips) & landscape flags.
 - Positioned textboxes strictly wrapped in Word 2016/WPS ``<mc:AlternateContent>``
   (DrawingML ``<mc:Choice Requires="wps">`` + lightweight VML ``<mc:Fallback>``)
-  with globally unique positive integer ``wp:docPr/@id``.
-- Strict prohibition against nesting tables or floating images inside textboxes:
-  tables are emitted as top-level fixed-layout ``w:tbl`` containers (``w:tblLayout
-  w:type="fixed"`` + ``w:tblpPr`` positioning), and images use normative
-  ``<wp:anchor>`` elements with CMYK/SMask normalized to sRGB PNG.
-- Full support for scanned/garbled/forced-OCR pages via ``OCRBackend`` (with
-  high-resolution page-image fallback when offline OCR is unavailable), plus
-  per-page cooperative ``cancel_event`` checks and ``on_progress`` reporting.
+  with globally unique positive integer ``wp:docPr/@id``, generous anti-wrap margin,
+  and automatic splitting of wide-gap same-line column segments (``gap > 2.0 * fs``).
+- Character-level rich styling: superscript/subscript (``w:vertAlign`` + base font-size
+  restoration), inline highlight/background shading (``w:shd``), and strikethrough
+  (``w:strike``), plus cell ``w:vAlign="center"``, ``color_hex``, multi-row headers,
+  and three-line vs horizontal-rule table borders.
+- Shared single ``pymupdf.Document`` handle + lazy shared ``pdfplumber`` pool (zero O(N²)
+  per-page PDF re-opening) and smart 240 DPI (``600..2200px``) aspect-locked image
+  downsampling with content-aware PNG/JPEG(quality=85) encoding.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import inspect
 import io
 import logging
 import re
+import statistics
 import threading
 import time
 from typing import Any, Callable
@@ -33,6 +35,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
 from lxml import etree
+import numpy as np
+import pdfplumber
 from PIL import Image
 import pymupdf
 
@@ -48,9 +52,8 @@ from inkflow_pdf.engine.cjk_fonts import (
     astral_cjk_font_for_text,
     clean_cjk_fake_spaces,
     contains_astral_cjk,
-    contains_cjk,
+    is_cjk_char,
     map_pdf_font,
-    set_run_fonts,
 )
 from inkflow_pdf.engine.ir import (
     BBox,
@@ -59,7 +62,6 @@ from inkflow_pdf.engine.ir import (
     EnhancedTable,
     PageGeometry,
     PreprocessedDoc,
-    RasterizedRegion,
     WORD_MAX_PAGE_PT,
     WORD_MAX_PAGE_TWIPS,
     WORD_MIN_PAGE_TWIPS,
@@ -68,10 +70,13 @@ from inkflow_pdf.engine.ocr.base import OCRBackend, OCRPageResult
 
 logger = logging.getLogger(__name__)
 
-# Unit conversions
+# Unit conversions & image encoding budgets
 PT_TO_EMU = 12700
 PT_TO_TWIPS = 20
 WORD_MAX_TABLE_COLS = 63
+SMART_IMAGE_DPI = 240.0
+SMART_IMAGE_MIN_MAX_PX = 600
+SMART_IMAGE_HARD_CAP_PX = 2200
 
 # OOXML namespaces
 NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -106,7 +111,7 @@ def _clamp_twips(val: int) -> int:
     return max(WORD_MIN_PAGE_TWIPS, min(WORD_MAX_PAGE_TWIPS, int(val)))
 
 
-def _rgb_int_to_hex(color_int: int) -> str | None:
+def _rgb_int_to_hex(color_int: int | None) -> str | None:
     """Convert PyMuPDF integer sRGB color (0xRRGGBB) to 6-char hex string."""
     if color_int is None:
         return None
@@ -116,6 +121,30 @@ def _rgb_int_to_hex(color_int: int) -> str | None:
     if r == 0 and g == 0 and b == 0:
         return None
     return f"{r:02X}{g:02X}{b:02X}"
+
+
+def _float_rgb_to_hex(rgb: Any, *, allow_dark: bool = False) -> str | None:
+    """Convert PyMuPDF float color tuple (0..1) to 6-char hex string for inline highlights."""
+    if not isinstance(rgb, (tuple, list)) or len(rgb) not in (1, 3):
+        return None
+    if len(rgb) == 1:
+        r = g = b = int(round(max(0.0, min(1.0, float(rgb[0]))) * 255.0))
+    else:
+        r = int(round(max(0.0, min(1.0, float(rgb[0]))) * 255.0))
+        g = int(round(max(0.0, min(1.0, float(rgb[1]))) * 255.0))
+        b = int(round(max(0.0, min(1.0, float(rgb[2]))) * 255.0))
+    if r >= 252 and g >= 252 and b >= 252:
+        return None
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    if not allow_dark and lum < 135.0:
+        return None
+    return f"{r:02X}{g:02X}{b:02X}"
+
+
+def _sp_get(sp: Any, key: str, default: Any = None) -> Any:
+    if isinstance(sp, dict):
+        return sp.get(key, default)
+    return getattr(sp, key, default)
 
 
 class _DocPrCounter:
@@ -128,6 +157,48 @@ class _DocPrCounter:
         val = self._value
         self._value += 1
         return val
+
+
+class _LazyExactPlumberPool:
+    """Lazily opens a single shared pdfplumber instance only on pages with table cues."""
+
+    def __init__(self, pdf_bytes: bytes, recycle_every: int = 12) -> None:
+        self._pdf_bytes = pdf_bytes
+        self._recycle_every = max(4, int(recycle_every))
+        self._doc: Any = None
+        self._failed = False
+        self._uses = 0
+
+    def get(self) -> Any | None:
+        if self._failed:
+            return None
+        if self._doc is not None and self._uses >= self._recycle_every:
+            self.close()
+        if self._doc is None:
+            try:
+                self._doc = pdfplumber.open(io.BytesIO(self._pdf_bytes))
+                self._uses = 0
+            except Exception as exc:
+                logger.debug("Exact lazy pdfplumber open failed: %s", exc)
+                self._failed = True
+                return None
+        self._uses += 1
+        return self._doc
+
+    def close(self) -> None:
+        if self._doc is not None:
+            try:
+                from inkflow_pdf.engine.table_enhancer import release_pdfplumber_caches
+
+                release_pdfplumber_caches(self._doc)
+            except Exception:
+                pass
+            try:
+                self._doc.close()
+            except Exception:
+                pass
+            self._doc = None
+            self._uses = 0
 
 
 def _emit_progress(
@@ -210,7 +281,6 @@ def _configure_section_geometry(
     elif qn("w:orient") in pg_sz.attrib:
         del pg_sz.attrib[qn("w:orient")]
 
-    # Keep reasonable margins so native headers/footers have room without crushing content
     eff_w_pt = w_twips / PT_TO_TWIPS
     eff_h_pt = h_twips / PT_TO_TWIPS
     max_mx = max(10.0, eff_w_pt * 0.2)
@@ -265,18 +335,19 @@ def _add_page_break_paragraph(doc: DocxDocument) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Word 2016/WPS <mc:AlternateContent> Positioned Textbox Builder
+# Word 2016/WPS <mc:AlternateContent> Positioned Textbox & Rich Run Builder
 # ---------------------------------------------------------------------------
 
 
 def _build_styled_paragraph_elem(
-    spans: list[dict[str, Any]],
+    spans: list[Any],
     *,
     prefer_cjk: str = "",
     alignment: str = "left",
     line_spacing_pt: float | None = None,
+    left_indent_pt: float = 0.0,
 ) -> etree._Element:
-    """Build a clean ``<w:p>`` element containing styled ``<w:r>`` runs (never tables/drawings)."""
+    """Build a clean ``<w:p>`` element containing rich styled ``<w:r>`` runs."""
     p_el = etree.Element(f"{{{NS_W}}}p")
     p_pr = etree.SubElement(p_el, f"{{{NS_W}}}pPr")
 
@@ -287,12 +358,16 @@ def _build_styled_paragraph_elem(
         spacing.set(f"{{{NS_W}}}line", str(max(120, int(round(line_spacing_pt * PT_TO_TWIPS)))))
         spacing.set(f"{{{NS_W}}}lineRule", "atLeast")
 
+    if left_indent_pt >= 1.5:
+        ind_el = etree.SubElement(p_pr, f"{{{NS_W}}}ind")
+        ind_el.set(f"{{{NS_W}}}left", str(_pt_to_twips(left_indent_pt)))
+
     if alignment in ("center", "right", "both", "justify"):
         jc = etree.SubElement(p_pr, f"{{{NS_W}}}jc")
         jc.set(f"{{{NS_W}}}val", "both" if alignment == "justify" else alignment)
 
     for sp in spans:
-        raw_txt = _clean_xml_text(str(sp.get("text", "")))
+        raw_txt = _clean_xml_text(str(_sp_get(sp, "text", "") or ""))
         txt = clean_cjk_fake_spaces(raw_txt)
         if not txt:
             continue
@@ -300,7 +375,7 @@ def _build_styled_paragraph_elem(
         r_el = etree.SubElement(p_el, f"{{{NS_W}}}r")
         r_pr = etree.SubElement(r_el, f"{{{NS_W}}}rPr")
 
-        font_hint = str(sp.get("font", "") or "")
+        font_hint = str(_sp_get(sp, "font", "") or _sp_get(sp, "font_name", "") or "")
         has_astral = contains_astral_cjk(txt)
         latin_font, cjk_font = map_pdf_font(
             font_hint,
@@ -316,28 +391,53 @@ def _build_styled_paragraph_elem(
         rfonts.set(f"{{{NS_W}}}eastAsia", cjk_font)
         rfonts.set(f"{{{NS_W}}}cs", latin_font)
 
-        if sp.get("bold"):
+        if _sp_get(sp, "bold", False):
             etree.SubElement(r_pr, f"{{{NS_W}}}b")
             etree.SubElement(r_pr, f"{{{NS_W}}}bCs")
-        if sp.get("italic"):
+        if _sp_get(sp, "italic", False):
             etree.SubElement(r_pr, f"{{{NS_W}}}i")
             etree.SubElement(r_pr, f"{{{NS_W}}}iCs")
+        if _sp_get(sp, "strikethrough", False) or _sp_get(sp, "strike", False):
+            etree.SubElement(r_pr, f"{{{NS_W}}}strike")
 
-        color_hex = sp.get("color_hex")
-        if color_hex and re.fullmatch(r"[0-9A-Fa-f]{6}", str(color_hex)):
-            col_el = etree.SubElement(r_pr, f"{{{NS_W}}}color")
-            col_el.set(f"{{{NS_W}}}val", str(color_hex).upper())
+        color_hex = _sp_get(sp, "color_hex", None)
+        if color_hex:
+            c_clean = str(color_hex).lstrip("#").upper()
+            if re.fullmatch(r"[0-9A-F]{6}", c_clean):
+                col_el = etree.SubElement(r_pr, f"{{{NS_W}}}color")
+                col_el.set(f"{{{NS_W}}}val", c_clean)
 
-        size_pt = float(sp.get("size_pt", 10.5) or 10.5)
+        is_sup = bool(_sp_get(sp, "superscript", False))
+        is_sub = bool(_sp_get(sp, "subscript", False)) and not is_sup
+        raw_sz = float(_sp_get(sp, "size_pt", None) or _sp_get(sp, "font_size_pt", 10.5) or 10.5)
+        if is_sup or is_sub:
+            # Compensate base font size so Word's superscript/subscript scaling doesn't double-shrink glyphs
+            base_sz = _sp_get(sp, "base_size_pt", None)
+            size_pt = float(base_sz) if base_sz else round(raw_sz / 0.65, 1)
+        else:
+            size_pt = raw_sz
         half_pt = max(10, min(288, int(round(size_pt * 2.0))))
         sz = etree.SubElement(r_pr, f"{{{NS_W}}}sz")
         sz.set(f"{{{NS_W}}}val", str(half_pt))
         sz_cs = etree.SubElement(r_pr, f"{{{NS_W}}}szCs")
         sz_cs.set(f"{{{NS_W}}}val", str(half_pt))
 
-        if sp.get("underline"):
+        if _sp_get(sp, "underline", False):
             u_el = etree.SubElement(r_pr, f"{{{NS_W}}}u")
             u_el.set(f"{{{NS_W}}}val", "single")
+
+        bg_hex = _sp_get(sp, "bg_color_hex", None) or _sp_get(sp, "highlight_hex", None)
+        if bg_hex:
+            bg_clean = str(bg_hex).lstrip("#").upper()
+            if re.fullmatch(r"[0-9A-F]{6}", bg_clean):
+                shd_el = etree.SubElement(r_pr, f"{{{NS_W}}}shd")
+                shd_el.set(f"{{{NS_W}}}val", "clear")
+                shd_el.set(f"{{{NS_W}}}color", "auto")
+                shd_el.set(f"{{{NS_W}}}fill", bg_clean)
+
+        if is_sup or is_sub:
+            va_el = etree.SubElement(r_pr, f"{{{NS_W}}}vertAlign")
+            va_el.set(f"{{{NS_W}}}val", "superscript" if is_sup else "subscript")
 
         t_el = etree.SubElement(r_el, f"{{{NS_W}}}t")
         t_el.text = txt
@@ -353,12 +453,13 @@ def build_alternate_content_textbox(
     y_pt: float,
     w_pt: float,
     h_pt: float,
-    paragraphs: list[list[dict[str, Any]]],
+    paragraphs: list[Any],
     docpr_id: int,
     z_order: int = 251658240,
     prefer_cjk: str = "",
     page_w_pt: float = 595.28,
     page_h_pt: float = 841.89,
+    max_w_pt: float | None = None,
 ) -> etree._Element:
     """Create a Word 2016 / WPS compliant ``<mc:AlternateContent>`` positioned textbox.
 
@@ -366,11 +467,14 @@ def build_alternate_content_textbox(
     ``<mc:Fallback>`` holds a lightweight VML ``w:pict/v:shape/v:textbox``.
     Strictly contains only ``w:p`` paragraphs — never nested tables or drawings.
     """
-    # Apply small width tolerance so Windows font metric substitution avoids unintended wrap
     safe_x = max(0.0, min(x_pt, max(0.0, page_w_pt - 8.0)))
     safe_y = max(0.0, min(y_pt, max(0.0, page_h_pt - 8.0)))
-    padded_w = max(12.0, w_pt + max(6.0, w_pt * 0.05))
-    safe_w = min(padded_w, max(12.0, page_w_pt - safe_x))
+    # Generous width headroom (+14% + 10pt) clamped to right neighbor/page edge to prevent wrap overlap
+    padded_w = max(14.0, w_pt + max(10.0, w_pt * 0.14))
+    avail_w = max(12.0, page_w_pt - safe_x)
+    if max_w_pt is not None and max_w_pt > 0.0:
+        avail_w = min(avail_w, max(w_pt + 2.0, max_w_pt))
+    safe_w = min(padded_w, avail_w)
     safe_h = max(10.0, min(h_pt + 4.0, max(10.0, page_h_pt - safe_y)))
 
     x_emu = _pt_to_emu(safe_x)
@@ -452,12 +556,29 @@ def build_alternate_content_textbox(
     txbx_content = etree.SubElement(txbx, f"{{{NS_W}}}txbxContent")
 
     fallback_lines: list[str] = []
-    for para_spans in paragraphs:
-        p_el = _build_styled_paragraph_elem(para_spans, prefer_cjk=prefer_cjk)
+    for para_entry in paragraphs:
+        if isinstance(para_entry, dict) and "spans" in para_entry:
+            para_spans = para_entry.get("spans") or []
+            p_indent = float(para_entry.get("left_indent_pt", 0.0) or 0.0)
+            p_ls = para_entry.get("line_spacing_pt")
+            p_align = str(para_entry.get("alignment", "left") or "left")
+        else:
+            para_spans = para_entry
+            p_indent = 0.0
+            p_ls = None
+            p_align = "left"
+
+        p_el = _build_styled_paragraph_elem(
+            para_spans,
+            prefer_cjk=prefer_cjk,
+            alignment=p_align,
+            line_spacing_pt=p_ls,
+            left_indent_pt=p_indent,
+        )
         if p_el.find(f"{{{NS_W}}}r") is not None:
             txbx_content.append(p_el)
             line_txt = "".join(
-                clean_cjk_fake_spaces(_clean_xml_text(str(s.get("text", ""))))
+                clean_cjk_fake_spaces(_clean_xml_text(str(_sp_get(s, "text", "") or "")))
                 for s in para_spans
             )
             if line_txt:
@@ -525,30 +646,114 @@ def build_alternate_content_textbox(
 
 
 # ---------------------------------------------------------------------------
-# Normative <wp:anchor> Positioned Image Builder + sRGB Normalization
+# Smart 240 DPI Aspect-Locked Image Downsampling & PNG/JPEG Encoding
 # ---------------------------------------------------------------------------
 
 
-def _normalize_image_to_srgb_png(img_bytes: bytes) -> tuple[bytes, int, int] | None:
-    """Decode image bytes via Pillow, convert CMYK/Alpha safely to sRGB PNG, return bytes + px size."""
+def _compute_aspect_locked_dims(orig_w: int, orig_h: int, max_dim_px: int) -> tuple[int, int]:
+    """Scale ``(orig_w, orig_h)`` to fit ``max_dim_px`` with aspect-ratio error < 0.2%."""
+    long_side = max(orig_w, orig_h)
+    if long_side <= max_dim_px:
+        return orig_w, orig_h
+
+    orig_ar = orig_w / float(max(1, orig_h))
+    scale = max_dim_px / float(long_side)
+    base_w = max(1, int(round(orig_w * scale)))
+    base_h = max(1, int(round(orig_h * scale)))
+
+    best_pair = (base_w, base_h)
+    best_err = abs((base_w / float(base_h)) - orig_ar) / orig_ar
+    if best_err < 0.0015:
+        return best_pair
+
+    for dw in (-1, 0, 1):
+        cw = max(1, min(max_dim_px, base_w + dw))
+        for dh in (-1, 0, 1):
+            ch = max(1, min(max_dim_px, base_h + dh))
+            err = abs((cw / float(ch)) - orig_ar) / orig_ar
+            if err < best_err:
+                best_err = err
+                best_pair = (cw, ch)
+    return best_pair
+
+
+def _encode_smart_image(
+    pil_im: Image.Image,
+    *,
+    disp_w_pt: float = 0.0,
+    disp_h_pt: float = 0.0,
+    had_alpha: bool = False,
+    force_jpeg: bool = False,
+) -> tuple[bytes, int, int] | None:
+    """Downsample to 240 DPI display cap (600..2200px) and encode as PNG or JPEG(quality=85)."""
+    w, h = pil_im.size
+    if w <= 0 or h <= 0:
+        return None
+
+    alpha_present = had_alpha or (
+        pil_im.mode in ("RGBA", "LA", "PA")
+        or (pil_im.mode == "P" and "transparency" in pil_im.info)
+    )
+    if alpha_present:
+        rgba = pil_im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        rgb_im = Image.alpha_composite(bg, rgba).convert("RGB")
+    elif pil_im.mode != "RGB":
+        rgb_im = pil_im.convert("RGB")
+    else:
+        rgb_im = pil_im
+
+    if disp_w_pt > 1.0 or disp_h_pt > 1.0:
+        disp_long_pt = max(disp_w_pt, disp_h_pt)
+        target_px = int(round(disp_long_pt * SMART_IMAGE_DPI / 72.0))
+        max_px = max(SMART_IMAGE_MIN_MAX_PX, min(SMART_IMAGE_HARD_CAP_PX, target_px))
+    else:
+        max_px = SMART_IMAGE_HARD_CAP_PX
+
+    new_w, new_h = _compute_aspect_locked_dims(w, h, max_px)
+    if (new_w, new_h) != (w, h):
+        # Fast integer box pre-reduction on huge 48MP images before Lanczos filter
+        reduce_factor = min(w // max(1, new_w), h // max(1, new_h)) // 2
+        if reduce_factor >= 2:
+            rgb_im = rgb_im.reduce(reduce_factor)
+        rgb_im = rgb_im.resize((new_w, new_h), resample=Image.Resampling.LANCZOS)
+
+    use_jpeg = False
+    if force_jpeg and not alpha_present:
+        use_jpeg = True
+    elif not alpha_present and (new_w * new_h) >= 160_000:
+        tw = min(128, new_w)
+        th = min(128, new_h)
+        thumb = np.asarray(
+            rgb_im.resize((tw, th), resample=Image.Resampling.NEAREST),
+            dtype=np.uint8,
+        )
+        flat_h = float(np.mean(np.all(thumb[:, 1:, :] == thumb[:, :-1, :], axis=2))) if tw > 1 else 1.0
+        flat_v = float(np.mean(np.all(thumb[1:, :, :] == thumb[:-1, :, :], axis=2))) if th > 1 else 1.0
+        flat_ratio = 0.5 * (flat_h + flat_v)
+        unique_colors = int(np.unique(thumb.reshape(-1, 3), axis=0).shape[0])
+        if flat_ratio < 0.55 or unique_colors > 1024:
+            use_jpeg = True
+
+    buf = io.BytesIO()
+    if use_jpeg:
+        rgb_im.save(buf, format="JPEG", quality=85, optimize=True)
+    else:
+        rgb_im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), new_w, new_h
+
+
+def _normalize_image_to_srgb_png(
+    img_bytes: bytes,
+    *,
+    disp_w_pt: float = 0.0,
+    disp_h_pt: float = 0.0,
+) -> tuple[bytes, int, int] | None:
+    """Decode image bytes via Pillow, downsample to 240 DPI cap, and encode cleanly as sRGB."""
     try:
         with Image.open(io.BytesIO(img_bytes)) as im:
             im.load()
-            w, h = im.size
-            if w <= 0 or h <= 0:
-                return None
-            # Composite alpha/transparency onto white background to prevent black SMask corners
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                rgba = im.convert("RGBA")
-                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                out_im = Image.alpha_composite(bg, rgba).convert("RGB")
-            elif im.mode != "RGB":
-                out_im = im.convert("RGB")
-            else:
-                out_im = im.copy()
-            buf = io.BytesIO()
-            out_im.save(buf, format="PNG", optimize=False)
-            return buf.getvalue(), w, h
+            return _encode_smart_image(im, disp_w_pt=disp_w_pt, disp_h_pt=disp_h_pt)
     except Exception:
         return None
 
@@ -557,14 +762,19 @@ def _extract_pixmap_srgb_png(
     pdf_doc: pymupdf.Document,
     xref: int,
     smask: int = 0,
+    *,
+    disp_w_pt: float = 0.0,
+    disp_h_pt: float = 0.0,
 ) -> tuple[bytes, int, int] | None:
-    """Extract PDF image xref via MuPDF Pixmap so CMYK / Decode / SMask render without inversion."""
+    """Extract PDF image xref via MuPDF Pixmap (CMYK/SMask safe) with smart 240 DPI encoding."""
     pix = None
     mask_pix = None
     combined = None
+    had_alpha = bool(smask and smask > 0)
     try:
         pix = pymupdf.Pixmap(pdf_doc, xref)
-        # Convert non-RGB (CMYK, Gray, Indexed, Lab) through MuPDF color management
+        if pix.alpha:
+            had_alpha = True
         if pix.colorspace is None or pix.colorspace.n != 3:
             rgb_pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
             pix = rgb_pix
@@ -575,27 +785,31 @@ def _extract_pixmap_srgb_png(
                 if mask_pix.width == pix.width and mask_pix.height == pix.height:
                     if mask_pix.colorspace is not None and mask_pix.colorspace.n != 1:
                         mask_pix = pymupdf.Pixmap(pymupdf.csGRAY, mask_pix)
-                    # Strip any existing alpha before attaching external SMask
                     if pix.alpha:
                         pix = pymupdf.Pixmap(pix, 0)
                     combined = pymupdf.Pixmap(pix, mask_pix)
                     pix = combined
+                    had_alpha = True
             except Exception:
                 pass
 
         mode = "RGBA" if pix.alpha else "RGB"
         pil_im = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
-        if pil_im.mode == "RGBA":
-            bg = Image.new("RGBA", pil_im.size, (255, 255, 255, 255))
-            pil_im = Image.alpha_composite(bg, pil_im).convert("RGB")
-        buf = io.BytesIO()
-        pil_im.save(buf, format="PNG")
-        return buf.getvalue(), pil_im.width, pil_im.height
+        return _encode_smart_image(
+            pil_im,
+            disp_w_pt=disp_w_pt,
+            disp_h_pt=disp_h_pt,
+            had_alpha=had_alpha,
+        )
     except Exception:
         try:
             raw = pdf_doc.extract_image(xref)
             if raw and raw.get("image"):
-                return _normalize_image_to_srgb_png(raw["image"])
+                return _normalize_image_to_srgb_png(
+                    raw["image"],
+                    disp_w_pt=disp_w_pt,
+                    disp_h_pt=disp_h_pt,
+                )
         except Exception:
             return None
         return None
@@ -686,7 +900,7 @@ def build_anchored_image_drawing(
 def _attach_anchored_image(
     doc: DocxDocument,
     anchor_p: etree._Element,
-    png_bytes: bytes,
+    img_bytes: bytes,
     *,
     x_pt: float,
     y_pt: float,
@@ -699,7 +913,7 @@ def _attach_anchored_image(
 ) -> bool:
     """Register image bytes on ``doc.part`` and append an anchored drawing run to ``anchor_p``."""
     try:
-        r_id, _ = doc.part.get_or_add_image(io.BytesIO(png_bytes))
+        r_id, _ = doc.part.get_or_add_image(io.BytesIO(img_bytes))
     except Exception as exc:
         logger.warning("Failed to add image to docx part: %s", exc)
         return False
@@ -729,23 +943,33 @@ def _attach_anchored_image(
 
 def _detect_page_tables_for_exact(
     pdf_bytes: bytes,
+    pdf_doc: pymupdf.Document,
+    plumber_pool: _LazyExactPlumberPool,
     page: pymupdf.Page,
     page_idx: int,
     options: ConvertOptions,
 ) -> list[EnhancedTable]:
-    """Detect structured tables on a page using table_enhancer (with PyMuPDF fallback)."""
+    """Detect structured tables reusing shared ``pdf_doc`` and lazy ``plumber_pool``."""
     if options.enhance_tables:
         try:
             from inkflow_pdf.engine.table_enhancer import detect_and_enhance_tables
 
-            tables = detect_and_enhance_tables(pdf_bytes, page_idx, options)
+            tables = detect_and_enhance_tables(
+                pdf_bytes,
+                page_idx,
+                options,
+                fitz_doc=pdf_doc,
+                plumber_factory=plumber_pool.get,
+            )
             if tables:
                 return tables
         except Exception as exc:
             logger.debug("table_enhancer fallback on page %d: %s", page_idx, exc)
 
-    # Lightweight PyMuPDF lattice fallback
+    # Lightweight PyMuPDF lattice fallback when enhance_tables=False
     found: list[EnhancedTable] = []
+    if not page.get_drawings():
+        return found
     try:
         finder = page.find_tables()
         raw_tables = getattr(finder, "tables", None) or []
@@ -802,17 +1026,14 @@ def _append_fixed_layout_table(
     coord_scale: float = 1.0,
     prefer_cjk: str = "",
 ) -> etree._Element | None:
-    """Emit a top-level ``w:tbl`` with ``w:tblLayout w:type="fixed"`` and exact positioning.
-
-    Always appended directly under ``w:body`` (never inside a textbox), strictly
-    clamped to <= 63 columns, with ``w:gridSpan`` / ``w:vMerge`` preserved and
-    every ``w:tc`` guaranteed to end with ``<w:p>``. Returns the trailing compact
-    anchor paragraph appended after the table, or ``None`` if the table is empty.
-    """
+    """Emit a top-level ``w:tbl`` with ``w:tblLayout w:type="fixed"`` and exact positioning."""
     n_rows = max(0, int(table.rows))
     n_cols = max(0, min(WORD_MAX_TABLE_COLS, int(table.cols)))
     if n_rows == 0 or n_cols == 0:
         return None
+
+    header_rows = max(1, min(n_rows, int(getattr(table, "header_rows", 1) or 1)))
+    has_inside_h = bool(getattr(table, "has_inside_h", False))
 
     bx0, by0, bx1, by1 = table.bbox
     sx0 = max(0.0, bx0 * coord_scale)
@@ -829,7 +1050,6 @@ def _append_fixed_layout_table(
     tbl_el = etree.Element(f"{{{NS_W}}}tbl")
     tbl_pr = etree.SubElement(tbl_el, f"{{{NS_W}}}tblPr")
 
-    # Independent page-anchored table positioning (valid ISO 29500-1 top-level container)
     tblp = etree.SubElement(tbl_pr, f"{{{NS_W}}}tblpPr")
     tblp.set(f"{{{NS_W}}}leftFromText", "0")
     tblp.set(f"{{{NS_W}}}rightFromText", "0")
@@ -844,23 +1064,38 @@ def _append_fixed_layout_table(
     tbl_w.set(f"{{{NS_W}}}w", str(total_twips))
     tbl_w.set(f"{{{NS_W}}}type", "dxa")
 
-    # Borders
+    # Borders: classic three-line vs horizontal-only modern report vs full lattice vs borderless
     borders = etree.SubElement(tbl_pr, f"{{{NS_W}}}tblBorders")
     if table.is_three_line:
-        for side, val, sz in (
-            ("top", "single", "12"),
-            ("bottom", "single", "12"),
-            ("left", "none", "0"),
-            ("right", "none", "0"),
-            ("insideH", "none", "0"),
-            ("insideV", "none", "0"),
+        for side, val, sz, col in (
+            ("top", "single", "12", "333333"),
+            ("bottom", "single", "12", "333333"),
+            ("left", "none", "0", "auto"),
+            ("right", "none", "0", "auto"),
+            ("insideH", "none", "0", "auto"),
+            ("insideV", "none", "0", "auto"),
         ):
             b_el = etree.SubElement(borders, f"{{{NS_W}}}{side}")
             b_el.set(f"{{{NS_W}}}val", val)
             if val != "none":
                 b_el.set(f"{{{NS_W}}}sz", sz)
                 b_el.set(f"{{{NS_W}}}space", "0")
-                b_el.set(f"{{{NS_W}}}color", "333333")
+                b_el.set(f"{{{NS_W}}}color", col)
+    elif has_inside_h:
+        for side, val, sz, col in (
+            ("top", "single", "8", "666666"),
+            ("bottom", "single", "8", "666666"),
+            ("left", "none", "0", "auto"),
+            ("right", "none", "0", "auto"),
+            ("insideH", "single", "4", "CCCCCC"),
+            ("insideV", "none", "0", "auto"),
+        ):
+            b_el = etree.SubElement(borders, f"{{{NS_W}}}{side}")
+            b_el.set(f"{{{NS_W}}}val", val)
+            if val != "none":
+                b_el.set(f"{{{NS_W}}}sz", sz)
+                b_el.set(f"{{{NS_W}}}space", "0")
+                b_el.set(f"{{{NS_W}}}color", col)
     elif table.has_borders:
         for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
             b_el = etree.SubElement(borders, f"{{{NS_W}}}{side}")
@@ -876,26 +1111,22 @@ def _append_fixed_layout_table(
     tbl_layout = etree.SubElement(tbl_pr, f"{{{NS_W}}}tblLayout")
     tbl_layout.set(f"{{{NS_W}}}type", "fixed")
 
-    # Cell padding
     cell_mar = etree.SubElement(tbl_pr, f"{{{NS_W}}}tblCellMar")
     for side, pad in (("top", "40"), ("bottom", "40"), ("left", "72"), ("right", "72")):
         m_el = etree.SubElement(cell_mar, f"{{{NS_W}}}{side}")
         m_el.set(f"{{{NS_W}}}w", pad)
         m_el.set(f"{{{NS_W}}}type", "dxa")
 
-    # Grid columns
     tbl_grid = etree.SubElement(tbl_el, f"{{{NS_W}}}tblGrid")
     for cw in col_twips:
         gc_el = etree.SubElement(tbl_grid, f"{{{NS_W}}}gridCol")
         gc_el.set(f"{{{NS_W}}}w", str(cw))
 
-    # Index cells by (row, col)
     cell_map: dict[tuple[int, int], EnhancedCell] = {}
     for cell in table.cells:
         if 0 <= cell.row < n_rows and 0 <= cell.col < n_cols:
             cell_map[(cell.row, cell.col)] = cell
 
-    # Track active vertical merges: col -> remaining rows
     vmerge_covered: set[tuple[int, int]] = set()
     vmerge_starts: dict[tuple[int, int], int] = {}
     for (r_i, c_i), cell in cell_map.items():
@@ -909,7 +1140,7 @@ def _append_fixed_layout_table(
 
     for r_i in range(n_rows):
         tr_el = etree.SubElement(tbl_el, f"{{{NS_W}}}tr")
-        if r_i == 0 and table.has_header_row:
+        if r_i < header_rows and (table.has_header_row or table.is_three_line):
             tr_pr = etree.SubElement(tr_el, f"{{{NS_W}}}trPr")
             etree.SubElement(tr_pr, f"{{{NS_W}}}tblHeader")
 
@@ -923,7 +1154,6 @@ def _append_fixed_layout_table(
             if cell is not None and not is_v_cont:
                 cspan = max(1, min(n_cols - c_i, int(cell.col_span)))
             elif is_v_cont:
-                # Match horizontal span of vMerge origin if present
                 for rr in range(r_i - 1, -1, -1):
                     if (rr, c_i) in vmerge_starts:
                         cspan = min(n_cols - c_i, vmerge_starts[(rr, c_i)])
@@ -944,8 +1174,8 @@ def _append_fixed_layout_table(
             elif is_v_cont:
                 etree.SubElement(tc_pr, f"{{{NS_W}}}vMerge")
 
-            # Three-line table header bottom rule
-            if table.is_three_line and r_i == 0:
+            # Header bottom separator rule under the last header row
+            if (table.is_three_line or has_inside_h) and r_i == header_rows - 1:
                 tc_b = etree.SubElement(tc_pr, f"{{{NS_W}}}tcBorders")
                 bot = etree.SubElement(tc_b, f"{{{NS_W}}}bottom")
                 bot.set(f"{{{NS_W}}}val", "single")
@@ -955,19 +1185,26 @@ def _append_fixed_layout_table(
 
             if cell is not None and cell.bg_color:
                 bg_hex = str(cell.bg_color).lstrip("#").upper()
-                if re.fullmatch(r"[0-9A-Fa-f]{6}", bg_hex):
+                if re.fullmatch(r"[0-9A-F]{6}", bg_hex):
                     shd = etree.SubElement(tc_pr, f"{{{NS_W}}}shd")
                     shd.set(f"{{{NS_W}}}val", "clear")
                     shd.set(f"{{{NS_W}}}color", "auto")
                     shd.set(f"{{{NS_W}}}fill", bg_hex)
 
+            valign = etree.SubElement(tc_pr, f"{{{NS_W}}}vAlign")
+            valign.set(f"{{{NS_W}}}val", "center")
+
             cell_text = "" if is_v_cont else (cell.text if cell is not None else "")
+            cell_color = getattr(cell, "color_hex", None) if cell is not None else None
+            cell_font = str(getattr(cell, "font_name", "") or "") if cell is not None else ""
             lines = cell_text.splitlines() if cell_text else [""]
             for line_str in lines:
-                span_dict = {
+                span_dict: dict[str, Any] = {
                     "text": line_str,
-                    "size_pt": cell.font_size_pt if cell is not None else 9.5,
-                    "bold": bool(cell.bold) if cell is not None else (r_i == 0),
+                    "font": cell_font,
+                    "size_pt": (cell.font_size_pt * coord_scale) if cell is not None else 9.5,
+                    "bold": bool(cell.bold) if cell is not None else (r_i < header_rows),
+                    "color_hex": cell_color,
                 }
                 p_el = _build_styled_paragraph_elem(
                     [span_dict],
@@ -976,27 +1213,291 @@ def _append_fixed_layout_table(
                 )
                 tc_el.append(p_el)
 
-            # Guarantee last child of w:tc is ALWAYS <w:p>
             if len(tc_el) == 0 or tc_el[-1].tag != f"{{{NS_W}}}p":
                 etree.SubElement(tc_el, f"{{{NS_W}}}p")
 
             c_i += cspan
 
     body = doc.element.body
-    # Insert before trailing body sectPr if present
     sect_pr = body.find(f"{{{NS_W}}}sectPr")
     if sect_pr is not None:
         body.insert(list(body).index(sect_pr), tbl_el)
     else:
         body.append(tbl_el)
 
-    # Always follow table with a compact anchor paragraph so adjacent tables never fuse
     return _add_zero_height_anchor_paragraph(doc)
 
 
 # ---------------------------------------------------------------------------
-# Page Content Filtering, Column-Aware Reading Order & OCR Helper
+# Rich Style Annotation/Drawing Cues & Column-Safe Text Segment Clustering
 # ---------------------------------------------------------------------------
+
+
+def _extract_page_style_cues(
+    page: pymupdf.Page,
+    table_bboxes: list[BBox],
+) -> tuple[list[tuple[BBox, str]], list[BBox], list[BBox], list[tuple[float, float, float]]]:
+    """Collect inline highlight color rects, strikeout rects, underline rects, and thin horiz rules."""
+    rect = page.rect
+    page_area = max(1.0, float(rect.width * rect.height))
+    highlight_rects: list[tuple[BBox, str]] = []
+    strike_rects: list[BBox] = []
+    underline_rects: list[BBox] = []
+    horiz_rules: list[tuple[float, float, float]] = []
+
+    # 1. PDF markup annotations (/Highlight, /StrikeOut, /Underline)
+    try:
+        for annot in page.annots() or ():
+            subtype = annot.type[1] if annot.type and len(annot.type) > 1 else ""
+            if subtype not in ("Highlight", "StrikeOut", "Underline"):
+                continue
+            ar = pymupdf.Rect(annot.rect) & rect if getattr(annot, "rect", None) else pymupdf.Rect()
+            if ar.is_empty:
+                continue
+            ab: BBox = (float(ar.x0), float(ar.y0), float(ar.x1), float(ar.y1))
+            if subtype == "Highlight":
+                colors = getattr(annot, "colors", None) or {}
+                raw_col = colors.get("stroke") or colors.get("fill")
+                hex_col = _float_rgb_to_hex(raw_col, allow_dark=False) or "FFF59D"
+                highlight_rects.append((ab, hex_col))
+            elif subtype == "StrikeOut":
+                strike_rects.append(ab)
+            elif subtype == "Underline":
+                underline_rects.append(ab)
+    except Exception:
+        pass
+
+    # 2. Vector drawings outside tables (inline light background fills + underline/strikeout lines)
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:
+        drawings = []
+
+    for d in drawings:
+        dr_raw = d.get("rect")
+        if dr_raw is None:
+            continue
+        r_raw = pymupdf.Rect(dr_raw)
+        dx0 = max(float(rect.x0), float(r_raw.x0))
+        dy0 = max(float(rect.y0), float(r_raw.y0))
+        dx1 = min(float(rect.x1), float(r_raw.x1))
+        dy1 = min(float(rect.y1), float(r_raw.y1))
+        if dx1 < dx0 or dy1 < dy0 or (dx1 - dx0 < 0.5 and dy1 - dy0 < 0.5):
+            continue
+        db: BBox = (dx0, dy0, dx1, dy1)
+        if table_bboxes and _bbox_center_in_any(db, table_bboxes, pad=1.0):
+            continue
+
+        dw = dx1 - dx0
+        dh = dy1 - dy0
+        fill_col = d.get("fill")
+        stroke_col = d.get("color")
+
+        # Extract explicit horizontal line segments ("l", p1, p2) including zero-height strokes
+        for item in d.get("items") or ():
+            if item and item[0] == "l" and len(item) >= 3:
+                pt1, pt2 = item[1], item[2]
+                px0 = max(float(rect.x0), min(float(pt1.x), float(pt2.x)))
+                px1 = min(float(rect.x1), max(float(pt1.x), float(pt2.x)))
+                py_mid = (float(pt1.y) + float(pt2.y)) * 0.5
+                if abs(float(pt1.y) - float(pt2.y)) <= 1.5 and (px1 - px0) >= 4.0:
+                    if not (table_bboxes and _bbox_center_in_any((px0, py_mid, px1, py_mid), table_bboxes, pad=1.0)):
+                        horiz_rules.append((px0, py_mid, px1))
+
+        # Thin horizontal line or filled thin bar -> candidate strikeout / underline
+        if dw >= 4.0 and dh <= 2.8 and (stroke_col is not None or fill_col is not None):
+            horiz_rules.append((dx0, (dy0 + dy1) * 0.5, dx1))
+            continue
+
+        # Inline background color box behind text
+        if fill_col is not None and dw >= 4.0 and 4.0 <= dh <= 36.0 and (dw * dh) < page_area * 0.22:
+            hex_fill = _float_rgb_to_hex(fill_col, allow_dark=False)
+            if hex_fill:
+                highlight_rects.append((db, hex_fill))
+
+    return highlight_rects, strike_rects, underline_rects, horiz_rules
+
+
+def _match_span_decorations(
+    sb: BBox,
+    highlight_rects: list[tuple[BBox, str]],
+    strike_rects: list[BBox],
+    underline_rects: list[BBox],
+    horiz_rules: list[tuple[float, float, float]],
+) -> tuple[str | None, bool, bool]:
+    """Return ``(bg_color_hex, strikethrough, underline)`` for a span bbox."""
+    sx0, sy0, sx1, sy1 = sb
+    sw = max(1.0, sx1 - sx0)
+    sh = max(1.0, sy1 - sy0)
+    scy = (sy0 + sy1) * 0.5
+
+    bg_hex: str | None = None
+    for hb, hcol in highlight_rects:
+        ix = min(sx1, hb[2]) - max(sx0, hb[0])
+        iy = min(sy1, hb[3]) - max(sy0, hb[1])
+        if ix > sw * 0.45 and iy > sh * 0.40:
+            bg_hex = hcol
+            break
+
+    is_strike = False
+    for stb in strike_rects:
+        if min(sx1, stb[2]) - max(sx0, stb[0]) >= sw * 0.40 and stb[1] - 2.0 <= scy <= stb[3] + 2.0:
+            is_strike = True
+            break
+
+    is_under = False
+    for ulb in underline_rects:
+        if min(sx1, ulb[2]) - max(sx0, ulb[0]) >= sw * 0.40 and sy0 <= ulb[3] + 3.0 and sy1 >= ulb[1] - 3.0:
+            is_under = True
+            break
+
+    if horiz_rules and sh >= 3.0:
+        min_ov = max(2.5, sw * 0.45)
+        for lx0, ly, lx1 in horiz_rules:
+            if min(sx1, lx1) - max(sx0, lx0) < min_ov:
+                continue
+            rel_y = (ly - sy0) / sh
+            if 0.28 <= rel_y <= 0.74:
+                is_strike = True
+            elif 0.78 <= rel_y <= 1.20:
+                is_under = True
+
+    return bg_hex, is_strike, is_under
+
+
+def _extract_segments_from_pdf_line(
+    line: dict[str, Any],
+    *,
+    coord_scale: float,
+    highlight_rects: list[tuple[BBox, str]],
+    strike_rects: list[BBox],
+    underline_rects: list[BBox],
+    horiz_rules: list[tuple[float, float, float]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Convert one PyMuPDF ``line`` into 1+ horizontal span segments (splitting gaps > 2.0*fs)."""
+    raw_items: list[dict[str, Any]] = []
+    for sp in line.get("spans", []):
+        raw_t = _clean_xml_text(str(sp.get("text", "")))
+        if not raw_t:
+            continue
+        sb_raw = sp.get("bbox")
+        if not sb_raw or len(sb_raw) != 4:
+            continue
+        sb: BBox = (float(sb_raw[0]), float(sb_raw[1]), float(sb_raw[2]), float(sb_raw[3]))
+        flags = int(sp.get("flags", 0) or 0)
+        font_name = str(sp.get("font", "") or "")
+        raw_fs = max(4.0, float(sp.get("size", 10.5) or 10.5))
+        is_bold = bool(flags & 16) or ("bold" in font_name.lower())
+        is_italic = bool(flags & 2) or ("italic" in font_name.lower() or "oblique" in font_name.lower())
+        color_hex = _rgb_int_to_hex(sp.get("color"))
+        bg_hex, is_strike, is_under = _match_span_decorations(
+            sb, highlight_rects, strike_rects, underline_rects, horiz_rules
+        )
+        raw_items.append(
+            {
+                "text": raw_t,
+                "bbox": sb,
+                "flags": flags,
+                "raw_fs": raw_fs,
+                "size_pt": max(5.0, raw_fs * coord_scale),
+                "font": font_name,
+                "bold": is_bold,
+                "italic": is_italic,
+                "color_hex": color_hex,
+                "bg_color_hex": bg_hex,
+                "strikethrough": is_strike,
+                "underline": is_under,
+                "superscript": False,
+                "subscript": False,
+                "base_size_pt": None,
+            }
+        )
+
+    if not raw_items:
+        return [], False
+
+    raw_items.sort(key=lambda s: s["bbox"][0])
+
+    # Detect superscript / subscript relative to dominant baseline spans on this line
+    non_empty = [s for s in raw_items if s["text"].strip()]
+    if len(non_empty) >= 2:
+        max_fs = max(s["raw_fs"] for s in non_empty)
+        ref_spans = [s for s in non_empty if s["raw_fs"] >= max_fs * 0.82 and not (s["flags"] & 1)]
+        if not ref_spans:
+            ref_spans = [s for s in non_empty if s["raw_fs"] >= max_fs * 0.82]
+        if ref_spans:
+            base_raw_fs = statistics.mean(s["raw_fs"] for s in ref_spans)
+            ref_y0 = statistics.mean(s["bbox"][1] for s in ref_spans)
+            ref_y1 = statistics.mean(s["bbox"][3] for s in ref_spans)
+            ref_h = max(4.0, ref_y1 - ref_y0)
+            ref_cy = (ref_y0 + ref_y1) * 0.5
+
+            for s in non_empty:
+                if s in ref_spans:
+                    continue
+                is_flag_sup = bool(s["flags"] & 1)
+                if s["raw_fs"] <= base_raw_fs * 0.78 or (is_flag_sup and s["raw_fs"] <= base_raw_fs * 0.92):
+                    sy0, sy1 = s["bbox"][1], s["bbox"][3]
+                    scy = (sy0 + sy1) * 0.5
+                    if (ref_cy - scy) >= ref_h * 0.10 or (ref_y1 - sy1) >= ref_h * 0.18:
+                        s["superscript"] = True
+                        s["base_size_pt"] = max(5.0, base_raw_fs * coord_scale)
+                    elif (scy - ref_cy) >= ref_h * 0.10 or (sy1 - ref_y1) >= ref_h * 0.08:
+                        s["subscript"] = True
+                        s["base_size_pt"] = max(5.0, base_raw_fs * coord_scale)
+                    elif is_flag_sup:
+                        s["superscript"] = True
+                        s["base_size_pt"] = max(5.0, base_raw_fs * coord_scale)
+
+    # Split horizontal wide gaps (> 2.0 * font_size) into independent segments
+    seg_groups: list[list[dict[str, Any]]] = [[raw_items[0]]]
+    for cur in raw_items[1:]:
+        prev = seg_groups[-1][-1]
+        gap = cur["bbox"][0] - prev["bbox"][2]
+        ref_fs = max(prev["raw_fs"], cur["raw_fs"])
+        if gap > 2.0 * ref_fs:
+            seg_groups.append([cur])
+        else:
+            # Prevent Latin/numeric kerning glue without introducing CJK fake spaces
+            prev_txt = prev["text"]
+            cur_txt = cur["text"]
+            if (
+                prev_txt
+                and cur_txt
+                and not prev_txt[-1].isspace()
+                and not cur_txt[0].isspace()
+                and not (
+                    prev["superscript"]
+                    or prev["subscript"]
+                    or cur["superscript"]
+                    or cur["subscript"]
+                )
+            ):
+                if not is_cjk_char(prev_txt[-1]) and not is_cjk_char(cur_txt[0]):
+                    if gap > 0.24 * ref_fs:
+                        cur = dict(cur)
+                        cur["text"] = " " + cur_txt
+            seg_groups[-1].append(cur)
+
+    segments_out: list[dict[str, Any]] = []
+    for grp in seg_groups:
+        if not any(s["text"].strip() for s in grp):
+            continue
+        gx0 = min(s["bbox"][0] for s in grp)
+        gy0 = min(s["bbox"][1] for s in grp)
+        gx1 = max(s["bbox"][2] for s in grp)
+        gy1 = max(s["bbox"][3] for s in grp)
+        max_s_fs = max(s["raw_fs"] for s in grp)
+        segments_out.append(
+            {
+                "bbox": (gx0, gy0, gx1, gy1),
+                "raw_fs": max_s_fs,
+                "spans": grp,
+            }
+        )
+
+    was_split = len(segments_out) > 1
+    return segments_out, was_split
 
 
 def _bbox_center_in_any(bbox: BBox, regions: list[BBox], pad: float = 2.0) -> bool:
@@ -1026,7 +1527,7 @@ def _sort_blocks_reading_order(
 ) -> list[dict[str, Any]]:
     """Sort positioned text blocks in natural reading order (supporting 2-column pages)."""
     if len(blocks) <= 2:
-        return sorted(blocks, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+        return sorted(blocks, key=lambda b: (round(b["bbox"][1] / 3.0), round(b["bbox"][0], 1)))
 
     mid_x = page_w_pt * 0.5
     full_span: list[dict[str, Any]] = []
@@ -1043,23 +1544,27 @@ def _sort_blocks_reading_order(
         else:
             right_col.append(b)
 
-    # Detect genuine two-column band (at least 2 blocks in both left & right with vertical overlap)
+    # Detect genuine two-column band (at least 2 blocks in both left & right with vertical overlap,
+    # excluding side-by-side single-line key/value rows that share identical row baselines)
     if len(left_col) >= 2 and len(right_col) >= 2:
         left_y0 = min(b["bbox"][1] for b in left_col)
         left_y1 = max(b["bbox"][3] for b in left_col)
         right_y0 = min(b["bbox"][1] for b in right_col)
         right_y1 = max(b["bbox"][3] for b in right_col)
         overlap = min(left_y1, right_y1) - max(left_y0, right_y0)
-        if overlap > 40.0:
+        has_multi_line_prose = any(len(b.get("lines", ())) >= 2 for b in (left_col + right_col)) or (
+            len(left_col) + len(right_col) >= 6
+        )
+        if overlap > 40.0 and has_multi_line_prose:
             col_top = min(left_y0, right_y0)
             col_bot = max(left_y1, right_y1)
             top_full = sorted(
                 [b for b in full_span if b["bbox"][3] <= col_top + 12.0],
-                key=lambda b: (b["bbox"][1], b["bbox"][0]),
+                key=lambda b: (round(b["bbox"][1] / 3.0), b["bbox"][0]),
             )
             bot_full = sorted(
                 [b for b in full_span if b["bbox"][1] >= col_bot - 12.0],
-                key=lambda b: (b["bbox"][1], b["bbox"][0]),
+                key=lambda b: (round(b["bbox"][1] / 3.0), b["bbox"][0]),
             )
             mid_full = [b for b in full_span if b not in top_full and b not in bot_full]
             left_sorted = sorted(left_col, key=lambda b: (b["bbox"][1], b["bbox"][0]))
@@ -1067,7 +1572,25 @@ def _sort_blocks_reading_order(
             mid_sorted = sorted(mid_full, key=lambda b: (b["bbox"][1], b["bbox"][0]))
             return top_full + left_sorted + right_sorted + mid_sorted + bot_full
 
-    return sorted(blocks, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+    return sorted(blocks, key=lambda b: (round(b["bbox"][1] / 3.0), round(b["bbox"][0], 1)))
+
+
+def _compute_neighbor_max_width(
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    obstacle_bboxes: list[BBox],
+    page_w_pt: float,
+) -> float:
+    """Compute maximum safe width for a textbox before colliding with any right-hand neighbor."""
+    right_limit = page_w_pt - 4.0
+    for ox0, oy0, ox1, oy1 in obstacle_bboxes:
+        if ox0 <= bx1 - 2.0:
+            continue
+        if min(by1, oy1) - max(by0, oy0) > 2.0:
+            right_limit = min(right_limit, ox0 - 2.0)
+    return max(bx1 - bx0 + 2.0, right_limit - bx0)
 
 
 def _invoke_ocr_backend(
@@ -1095,10 +1618,7 @@ def _should_use_ocr(
     if options.ocr_mode == OCRMode.FORCE:
         return True, False
     if options.ocr_mode == OCRMode.OFF:
-        if pa is not None and pa.page_type in (PageType.SCANNED, PageType.GARBLED, PageType.VECTOR_TEXT):
-            return False, False
         return False, False
-    # OCRMode.AUTO
     if pa is None:
         return False, False
     if pa.page_type in (PageType.SCANNED, PageType.GARBLED, PageType.VECTOR_TEXT):
@@ -1112,7 +1632,6 @@ def _should_use_ocr(
 
 def _render_page_rgb(page: pymupdf.Page, dpi: int) -> Image.Image:
     safe_dpi = max(120, min(300, int(dpi)))
-    # Clamp rendered pixel dimensions so giant pages don't OOM
     rect = page.rect
     max_side_pt = max(rect.width, rect.height, 1.0)
     est_px = max_side_pt * (safe_dpi / 72.0)
@@ -1134,12 +1653,19 @@ def _embed_page_image_fallback(
     page_idx: int,
 ) -> bool:
     img = _render_page_rgb(page, dpi=dpi)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    encoded = _encode_smart_image(
+        img,
+        disp_w_pt=eff_w_pt,
+        disp_h_pt=eff_h_pt,
+        force_jpeg=True,
+    )
+    if encoded is None:
+        return False
+    img_bytes, _, _ = encoded
     return _attach_anchored_image(
         doc,
         anchor_p,
-        buf.getvalue(),
+        img_bytes,
         x_pt=0.0,
         y_pt=0.0,
         w_pt=eff_w_pt,
@@ -1171,6 +1697,7 @@ def convert_exact(
     ocr_unavailable_warned = False
 
     pdf_doc = pymupdf.open(stream=pre.pdf_bytes, filetype="pdf")
+    plumber_pool = _LazyExactPlumberPool(pre.pdf_bytes, recycle_every=12)
     try:
         total_pages = len(pdf_doc)
         stats.total_pages = total_pages
@@ -1178,7 +1705,6 @@ def convert_exact(
             stats.elapsed_sec = round(time.perf_counter() - t0, 3)
             return doc, stats
 
-        # Map page analyses by position or page_index
         analyses_by_idx: dict[int, PageAnalysis] = {}
         for pos, pa in enumerate(pre.page_analyses or []):
             analyses_by_idx[pos] = pa
@@ -1199,7 +1725,6 @@ def convert_exact(
             raw_w_pt = float(geom.width_pt) if geom is not None and geom.width_pt > 0 else float(page.rect.width)
             raw_h_pt = float(geom.height_pt) if geom is not None and geom.height_pt > 0 else float(page.rect.height)
 
-            # Enforce <= 22 in (1584 pt) with proportional coordinate scaling if oversized
             coord_scale = 1.0
             if raw_w_pt > WORD_MAX_PAGE_PT or raw_h_pt > WORD_MAX_PAGE_PT:
                 coord_scale = min(
@@ -1211,7 +1736,6 @@ def convert_exact(
             eff_w_twips = _clamp_twips(int(round(eff_w_pt * PT_TO_TWIPS)))
             eff_h_twips = _clamp_twips(int(round(eff_h_pt * PT_TO_TWIPS)))
             eff_land = eff_w_twips > eff_h_twips
-            sec_sig = (eff_w_twips, eff_h_twips, eff_land)
 
             if page_idx == 0:
                 prev_section_sig = _configure_section_geometry(
@@ -1261,13 +1785,18 @@ def convert_exact(
                         rgb_img = _render_page_rgb(page, dpi=options.dpi_ocr)
                         work_img = rgb_img
                         try:
-                            from inkflow_pdf.engine.ocr.layout_rebuilder import deskew_image
+                            from inkflow_pdf.engine.ocr.layout_rebuilder import (
+                                _canonical_body_font_size,
+                                _snap_body_font_size,
+                                deskew_image,
+                            )
 
                             deskewed_arr, angle = deskew_image(rgb_img)
                             if abs(angle) >= 0.5 and hasattr(deskewed_arr, "shape"):
                                 work_img = Image.fromarray(deskewed_arr)
                         except Exception:
-                            pass
+                            _canonical_body_font_size = lambda x: x  # noqa: E731
+                            _snap_body_font_size = lambda r, m, c: r  # noqa: E731
 
                         ocr_res = _invoke_ocr_backend(ocr, work_img, options.ocr_lang)
                         if ocr_res.warnings:
@@ -1279,7 +1808,7 @@ def convert_exact(
                             sx = eff_w_pt / float(img_w)
                             sy = eff_h_pt / float(img_h)
 
-                            ocr_blocks: list[dict[str, Any]] = []
+                            raw_ocr_items: list[tuple[BBox, str, float]] = []
                             for line in ocr_res.lines:
                                 txt = clean_cjk_fake_spaces(_clean_xml_text(line.text.strip()))
                                 if not txt:
@@ -1290,17 +1819,33 @@ def convert_exact(
                                 ly1 = min(eff_h_pt, line.bbox[3] * sy)
                                 h_pt = max(8.0, ly1 - ly0)
                                 est_fs = max(7.0, min(48.0, round(h_pt * 0.78, 1)))
+                                raw_ocr_items.append(((lx0, ly0, lx1, ly1), txt, est_fs))
+
+                            med_ocr_fs = (
+                                statistics.median(it[2] for it in raw_ocr_items)
+                                if raw_ocr_items
+                                else 10.5
+                            )
+                            canon_ocr_fs = _canonical_body_font_size(med_ocr_fs)
+
+                            ocr_blocks: list[dict[str, Any]] = []
+                            for lbbox, txt, est_fs in raw_ocr_items:
+                                smoothed_fs = _snap_body_font_size(est_fs, med_ocr_fs, canon_ocr_fs)
                                 ocr_blocks.append(
                                     {
-                                        "bbox": (lx0, ly0, lx1, ly1),
-                                        "lines": [[{"text": txt, "size_pt": est_fs}]],
+                                        "bbox": lbbox,
+                                        "lines": [[{"text": txt, "size_pt": smoothed_fs}]],
                                     }
                                 )
 
+                            ocr_obstacles = [b["bbox"] for b in ocr_blocks]
                             for b_i, blk in enumerate(
                                 _sort_blocks_reading_order(ocr_blocks, eff_w_pt)
                             ):
                                 bx0, by0, bx1, by1 = blk["bbox"]
+                                max_w = _compute_neighbor_max_width(
+                                    bx0, by0, bx1, by1, ocr_obstacles, eff_w_pt
+                                )
                                 tb = build_alternate_content_textbox(
                                     x_pt=bx0,
                                     y_pt=by0,
@@ -1312,6 +1857,7 @@ def convert_exact(
                                     prefer_cjk=options.cjk_font,
                                     page_w_pt=eff_w_pt,
                                     page_h_pt=eff_h_pt,
+                                    max_w_pt=max_w,
                                 )
                                 run_el = OxmlElement("w:r")
                                 run_el.append(tb)
@@ -1320,7 +1866,6 @@ def convert_exact(
                             stats.ocr_pages += 1
                             stats.converted_pages += 1
                         else:
-                            # OCR returned empty -> preserve visual fidelity via high-res page image
                             if _embed_page_image_fallback(
                                 doc,
                                 anchor_p,
@@ -1376,19 +1921,23 @@ def convert_exact(
                 raster_bboxes: list[BBox] = []
                 if options.keep_images:
                     for reg in pre.meta.rasterized_regions.get(page_idx, []):
-                        norm = _normalize_image_to_srgb_png(reg.png_bytes)
+                        rx0, ry0, rx1, ry1 = reg.bbox
+                        rw_pt = (rx1 - rx0) * coord_scale
+                        rh_pt = (ry1 - ry0) * coord_scale
+                        norm = _normalize_image_to_srgb_png(
+                            reg.png_bytes, disp_w_pt=rw_pt, disp_h_pt=rh_pt
+                        )
                         if norm is None:
                             continue
-                        png_b, _, _ = norm
-                        rx0, ry0, rx1, ry1 = reg.bbox
+                        img_b, _, _ = norm
                         ok = _attach_anchored_image(
                             doc,
                             anchor_p,
-                            png_b,
+                            img_b,
                             x_pt=rx0 * coord_scale,
                             y_pt=ry0 * coord_scale,
-                            w_pt=(rx1 - rx0) * coord_scale,
-                            h_pt=(ry1 - ry0) * coord_scale,
+                            w_pt=rw_pt,
+                            h_pt=rh_pt,
                             docpr_counter=docpr_counter,
                             behind_doc=True,
                             z_order=251656192,
@@ -1398,22 +1947,51 @@ def convert_exact(
                             stats.images_embedded += 1
                             raster_bboxes.append(reg.bbox)
 
-                # 3b. Extract and position PDF images (CMYK/SMask normalized to sRGB PNG)
+                # 3b. Extract and position PDF images (smart 240 DPI downsampling + sRGB PNG/JPEG)
                 if options.keep_images and not is_hybrid_reuse:
                     smask_by_xref: dict[int, int] = {}
+                    image_placements: list[tuple[int, pymupdf.Rect]] = []
+                    seen_xref_lookup: set[int] = set()
                     for img_tuple in page.get_images(full=True):
+                        if not img_tuple:
+                            continue
+                        xref_i = int(img_tuple[0] or 0)
                         if len(img_tuple) >= 2:
-                            smask_by_xref[int(img_tuple[0])] = int(img_tuple[1])
+                            smask_by_xref[xref_i] = int(img_tuple[1] or 0)
+                        if xref_i <= 0:
+                            continue
+                        w_px = int(img_tuple[2] or 0) if len(img_tuple) > 2 else 0
+                        h_px = int(img_tuple[3] or 0) if len(img_tuple) > 3 else 0
+                        if w_px * h_px > 2_000_000:
+                            try:
+                                ir_fast = page.get_image_bbox(img_tuple)
+                                if not ir_fast.is_infinite and not ir_fast.is_empty:
+                                    image_placements.append((xref_i, pymupdf.Rect(ir_fast)))
+                                    continue
+                            except Exception:
+                                pass
+                        if xref_i not in seen_xref_lookup:
+                            seen_xref_lookup.add(xref_i)
+                            try:
+                                for ir in page.get_image_rects(xref_i):
+                                    image_placements.append((xref_i, pymupdf.Rect(ir)))
+                            except Exception:
+                                pass
+
+                    if not image_placements:
+                        # Fallback for inline BI..EI images without XObject xref (no stream hashing!)
+                        try:
+                            for info in page.get_image_info(hashes=False, xrefs=False) or ():
+                                ib = info.get("bbox")
+                                if ib and len(ib) == 4:
+                                    image_placements.append((0, pymupdf.Rect(ib)))
+                        except Exception:
+                            pass
 
                     seen_img_keys: set[tuple[int, int, int, int, int]] = set()
                     page_area = max(1.0, page.rect.width * page.rect.height)
-                    for info in page.get_image_info(xrefs=True):
-                        xref = int(info.get("xref", 0) or 0)
-                        ib = info.get("bbox")
-                        if not ib or len(ib) != 4:
-                            continue
-                        ix0, iy0, ix1, iy1 = [float(v) for v in ib]
-                        # Clip to visible page rect
+                    for xref, ir_rect in image_placements:
+                        ix0, iy0, ix1, iy1 = float(ir_rect.x0), float(ir_rect.y0), float(ir_rect.x1), float(ir_rect.y1)
                         cx0 = max(page.rect.x0, ix0)
                         cy0 = max(page.rect.y0, iy0)
                         cx1 = min(page.rect.x1, ix1)
@@ -1421,7 +1999,6 @@ def convert_exact(
                         iw, ih = cx1 - cx0, cy1 - cy0
                         if iw < 4.0 or ih < 4.0:
                             continue
-                        # Skip images already covered by a rasterized dense-vector region
                         if any(_bbox_mostly_covered((cx0, cy0, cx1, cy1), rb) for rb in raster_bboxes):
                             continue
                         key = (xref, int(round(cx0)), int(round(cy0)), int(round(cx1)), int(round(cy1)))
@@ -1429,10 +2006,16 @@ def convert_exact(
                             continue
                         seen_img_keys.add(key)
 
+                        disp_w_pt = iw * coord_scale
+                        disp_h_pt = ih * coord_scale
                         extracted: tuple[bytes, int, int] | None = None
                         if xref > 0:
                             extracted = _extract_pixmap_srgb_png(
-                                pdf_doc, xref, smask=smask_by_xref.get(xref, 0)
+                                pdf_doc,
+                                xref,
+                                smask=smask_by_xref.get(xref, 0),
+                                disp_w_pt=disp_w_pt,
+                                disp_h_pt=disp_h_pt,
                             )
                         if extracted is None:
                             try:
@@ -1444,24 +2027,26 @@ def convert_exact(
                                     colorspace=pymupdf.csRGB,
                                 )
                                 pil_c = Image.frombytes("RGB", (cpix.width, cpix.height), cpix.samples)
-                                b_io = io.BytesIO()
-                                pil_c.save(b_io, format="PNG")
-                                extracted = (b_io.getvalue(), pil_c.width, pil_c.height)
+                                extracted = _encode_smart_image(
+                                    pil_c,
+                                    disp_w_pt=disp_w_pt,
+                                    disp_h_pt=disp_h_pt,
+                                )
                             except Exception:
                                 extracted = None
                         if extracted is None:
                             continue
 
-                        png_bytes, _, _ = extracted
+                        img_bytes, _, _ = extracted
                         behind = (iw * ih) / page_area > 0.65
                         ok = _attach_anchored_image(
                             doc,
                             anchor_p,
-                            png_bytes,
+                            img_bytes,
                             x_pt=(cx0 - page.rect.x0) * coord_scale,
                             y_pt=(cy0 - page.rect.y0) * coord_scale,
-                            w_pt=iw * coord_scale,
-                            h_pt=ih * coord_scale,
+                            w_pt=disp_w_pt,
+                            h_pt=disp_h_pt,
                             docpr_counter=docpr_counter,
                             behind_doc=behind,
                             z_order=251657216,
@@ -1470,24 +2055,33 @@ def convert_exact(
                         if ok:
                             stats.images_embedded += 1
 
-                # 3c. Detect tables on this page (sorted top-to-bottom for reading-order interleaving)
+                # 3c. Detect tables on this page reusing shared pdf_doc & lazy plumber_pool
                 page_tables = sorted(
-                    _detect_page_tables_for_exact(pre.pdf_bytes, page, page_idx, options),
+                    _detect_page_tables_for_exact(
+                        pre.pdf_bytes, pdf_doc, plumber_pool, page, page_idx, options
+                    ),
                     key=lambda t: (t.bbox[1], t.bbox[0]),
                 )
                 valid_tables = [t for t in page_tables if t.rows > 0 and t.cols > 0]
                 table_bboxes: list[BBox] = [t.bbox for t in valid_tables]
 
-                # 3d. Extract native text blocks strictly clipped to page.rect (zero outside-crop leakage)
+                # 3d. Extract native text blocks strictly clipped to page.rect (without decoding bitmaps!)
                 hf_exclude_bboxes: list[BBox] = []
                 if options.hf_mode in (HeaderFooterMode.NATIVE, HeaderFooterMode.IGNORE):
                     hf_exclude_bboxes.extend(hf_spec.header_bboxes_by_page.get(page_idx, []))
                     hf_exclude_bboxes.extend(hf_spec.footer_bboxes_by_page.get(page_idx, []))
 
+                highlight_rects, strike_rects, underline_rects, horiz_rules = _extract_page_style_cues(
+                    page, table_bboxes
+                )
+
                 text_flags = (
-                    pymupdf.TEXT_PRESERVE_WHITESPACE
-                    | pymupdf.TEXT_PRESERVE_LIGATURES
-                    | pymupdf.TEXT_MEDIABOX_CLIP
+                    (
+                        pymupdf.TEXT_PRESERVE_WHITESPACE
+                        | pymupdf.TEXT_PRESERVE_LIGATURES
+                        | pymupdf.TEXT_MEDIABOX_CLIP
+                    )
+                    & ~pymupdf.TEXT_PRESERVE_IMAGES
                 )
                 text_dict = page.get_text("dict", clip=page.rect, flags=text_flags)
                 raw_blocks = text_dict.get("blocks", [])
@@ -1496,52 +2090,121 @@ def convert_exact(
                 for blk in raw_blocks:
                     if blk.get("type", 0) != 0:
                         continue
-                    lines_out: list[list[dict[str, Any]]] = []
-                    lx0_min, ly0_min = float("inf"), float("inf")
-                    lx1_max, ly1_max = 0.0, 0.0
 
+                    # Coalesce vertically overlapping lines on the same visual row first so raised
+                    # superscripts / lowered subscripts split into separate PyMuPDF line dicts
+                    # reunite with their baseline host spans before rich-style & gap analysis!
+                    filtered_lines: list[dict[str, Any]] = []
                     for line in blk.get("lines", []):
                         lb = line.get("bbox")
                         if not lb or len(lb) != 4:
                             continue
                         lb_tuple: BBox = (float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3]))
-                        # Filter out text inside emitted Word tables or stripped headers/footers
                         if table_bboxes and _bbox_center_in_any(lb_tuple, table_bboxes, pad=1.5):
                             continue
                         if hf_exclude_bboxes and _bbox_center_in_any(lb_tuple, hf_exclude_bboxes, pad=2.0):
                             continue
+                        filtered_lines.append({"bbox": lb_tuple, "spans": list(line.get("spans", []))})
 
-                        line_spans: list[dict[str, Any]] = []
-                        for sp in line.get("spans", []):
-                            raw_t = _clean_xml_text(str(sp.get("text", "")))
-                            if not raw_t:
-                                continue
-                            flags = int(sp.get("flags", 0) or 0)
-                            font_name = str(sp.get("font", "") or "")
-                            is_bold = bool(flags & 16) or ("bold" in font_name.lower())
-                            is_italic = bool(flags & 2) or (
-                                "italic" in font_name.lower() or "oblique" in font_name.lower()
+                    filtered_lines.sort(key=lambda it: ((it["bbox"][1] + it["bbox"][3]) * 0.5, it["bbox"][0]))
+                    visual_lines: list[dict[str, Any]] = []
+                    for fl in filtered_lines:
+                        if not visual_lines:
+                            visual_lines.append(fl)
+                            continue
+                        prev_vl = visual_lines[-1]
+                        pa_b = prev_vl["bbox"]
+                        cb_b = fl["bbox"]
+                        ov_y = min(pa_b[3], cb_b[3]) - max(pa_b[1], cb_b[1])
+                        min_lh = max(1.0, min(pa_b[3] - pa_b[1], cb_b[3] - cb_b[1]))
+                        max_lh = max(1.0, max(pa_b[3] - pa_b[1], cb_b[3] - cb_b[1]))
+                        cy_diff = abs(((pa_b[1] + pa_b[3]) - (cb_b[1] + cb_b[3])) * 0.5)
+                        if ov_y >= min_lh * 0.40 or cy_diff <= max_lh * 0.42:
+                            prev_vl["spans"].extend(fl["spans"])
+                            prev_vl["bbox"] = (
+                                min(pa_b[0], cb_b[0]),
+                                min(pa_b[1], cb_b[1]),
+                                max(pa_b[2], cb_b[2]),
+                                max(pa_b[3], cb_b[3]),
                             )
-                            size_pt = max(5.0, float(sp.get("size", 10.5) or 10.5) * coord_scale)
-                            color_hex = _rgb_int_to_hex(sp.get("color"))
-                            line_spans.append(
+                        else:
+                            visual_lines.append(fl)
+
+                    blk_segments: list[tuple[dict[str, Any], bool]] = []
+                    for vline in visual_lines:
+                        segs, was_split = _extract_segments_from_pdf_line(
+                            vline,
+                            coord_scale=coord_scale,
+                            highlight_rects=highlight_rects,
+                            strike_rects=strike_rects,
+                            underline_rects=underline_rects,
+                            horiz_rules=horiz_rules,
+                        )
+                        for seg in segs:
+                            blk_segments.append((seg, was_split))
+
+                    if not blk_segments:
+                        continue
+
+                    # Check if this PyMuPDF block contains side-by-side column segments on the same Y band
+                    has_horiz_split = any(ws for _, ws in blk_segments)
+                    if not has_horiz_split and len(blk_segments) >= 2:
+                        for idx_s in range(len(blk_segments) - 1):
+                            sa = blk_segments[idx_s][0]["bbox"]
+                            sb = blk_segments[idx_s + 1][0]["bbox"]
+                            ov_y = min(sa[3], sb[3]) - max(sa[1], sb[1])
+                            min_sh = max(1.0, min(sa[3] - sa[1], sb[3] - sb[1]))
+                            xgap = max(sb[0] - sa[2], sa[0] - sb[2])
+                            ref_fs = max(blk_segments[idx_s][0]["raw_fs"], blk_segments[idx_s + 1][0]["raw_fs"])
+                            if ov_y >= min_sh * 0.50 and xgap > 2.0 * ref_fs:
+                                has_horiz_split = True
+                                break
+
+                    if has_horiz_split:
+                        # Emit each horizontally separated segment as its own independent positioned textbox
+                        for seg, _ in blk_segments:
+                            sx0, sy0, sx1, sy1 = seg["bbox"]
+                            if sx1 <= sx0 or sy1 <= sy0:
+                                continue
+                            positioned_blocks.append(
                                 {
-                                    "text": raw_t,
-                                    "font": font_name,
-                                    "size_pt": size_pt,
-                                    "bold": is_bold,
-                                    "italic": is_italic,
-                                    "color_hex": color_hex,
+                                    "bbox": (
+                                        (sx0 - page.rect.x0) * coord_scale,
+                                        (sy0 - page.rect.y0) * coord_scale,
+                                        (sx1 - page.rect.x0) * coord_scale,
+                                        (sy1 - page.rect.y0) * coord_scale,
+                                    ),
+                                    "lines": [seg["spans"]],
                                 }
                             )
-                        if line_spans and any(s["text"].strip() for s in line_spans):
-                            lines_out.append(line_spans)
-                            lx0_min = min(lx0_min, lb_tuple[0])
-                            ly0_min = min(ly0_min, lb_tuple[1])
-                            lx1_max = max(lx1_max, lb_tuple[2])
-                            ly1_max = max(ly1_max, lb_tuple[3])
+                    else:
+                        segs_only = [s for s, _ in blk_segments]
+                        lx0_min = min(s["bbox"][0] for s in segs_only)
+                        ly0_min = min(s["bbox"][1] for s in segs_only)
+                        lx1_max = max(s["bbox"][2] for s in segs_only)
+                        ly1_max = max(s["bbox"][3] for s in segs_only)
+                        if lx1_max <= lx0_min or ly1_max <= ly0_min:
+                            continue
 
-                    if lines_out and lx1_max > lx0_min and ly1_max > ly0_min:
+                        line_entries: list[Any] = []
+                        for idx_l, s in enumerate(segs_only):
+                            indent_pt = max(0.0, (s["bbox"][0] - lx0_min) * coord_scale)
+                            ls_pt: float | None = None
+                            if idx_l + 1 < len(segs_only):
+                                step_pt = (segs_only[idx_l + 1]["bbox"][1] - s["bbox"][1]) * coord_scale
+                                if 6.0 <= step_pt <= s["raw_fs"] * coord_scale * 2.4:
+                                    ls_pt = step_pt
+                            if indent_pt >= 3.0 or ls_pt is not None:
+                                line_entries.append(
+                                    {
+                                        "spans": s["spans"],
+                                        "left_indent_pt": indent_pt if indent_pt <= 60.0 else 0.0,
+                                        "line_spacing_pt": ls_pt,
+                                    }
+                                )
+                            else:
+                                line_entries.append(s["spans"])
+
                         positioned_blocks.append(
                             {
                                 "bbox": (
@@ -1550,14 +2213,25 @@ def convert_exact(
                                     (lx1_max - page.rect.x0) * coord_scale,
                                     (ly1_max - page.rect.y0) * coord_scale,
                                 ),
-                                "lines": lines_out,
+                                "lines": line_entries,
                             }
                         )
 
                 ordered_blocks = _sort_blocks_reading_order(positioned_blocks, eff_w_pt)
+                scaled_table_bboxes: list[BBox] = [
+                    (
+                        (tb[0] - page.rect.x0) * coord_scale,
+                        (tb[1] - page.rect.y0) * coord_scale,
+                        (tb[2] - page.rect.x0) * coord_scale,
+                        (tb[3] - page.rect.y0) * coord_scale,
+                    )
+                    for tb in table_bboxes
+                ]
+                all_obstacles: list[BBox] = [b["bbox"] for b in ordered_blocks] + scaled_table_bboxes
 
                 def _emit_tb_into(target_p: etree._Element, blk: dict[str, Any], idx_z: int) -> None:
                     bx0, by0, bx1, by1 = blk["bbox"]
+                    max_w = _compute_neighbor_max_width(bx0, by0, bx1, by1, all_obstacles, eff_w_pt)
                     alt_tb = build_alternate_content_textbox(
                         x_pt=bx0,
                         y_pt=by0,
@@ -1569,13 +2243,13 @@ def convert_exact(
                         prefer_cjk=options.cjk_font,
                         page_w_pt=eff_w_pt,
                         page_h_pt=eff_h_pt,
+                        max_w_pt=max_w,
                     )
                     run_el = OxmlElement("w:r")
                     run_el.append(alt_tb)
                     target_p.append(run_el)
 
                 # 3e. Interleave textboxes and top-level fixed-layout tables in Y reading order
-                # so both exact page visual coordinates AND XML text extraction order align 1:1.
                 if not valid_tables:
                     for b_i, blk in enumerate(ordered_blocks):
                         _emit_tb_into(anchor_p, blk, b_i)
@@ -1628,6 +2302,7 @@ def convert_exact(
                     pass
 
             if (page_idx + 1) % 20 == 0:
+                pymupdf.TOOLS.store_shrink(100)
                 gc.collect()
 
             _emit_progress(
@@ -1639,6 +2314,7 @@ def convert_exact(
             )
 
     finally:
+        plumber_pool.close()
         pdf_doc.close()
 
     stats.watermarks_removed = pre.meta.watermark_removed_count
