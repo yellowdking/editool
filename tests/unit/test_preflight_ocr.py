@@ -750,6 +750,7 @@ def test_null_ocr_backend_contract() -> None:
     assert not null_ocr.is_available()
     assert null_ocr.available_languages() == []
     assert "语言" in null_ocr.unavailable_reason()
+
     img = Image.new("RGB", (320, 200), (255, 255, 255))
     res = null_ocr.recognize(img)
     assert res.is_empty
@@ -1186,4 +1187,319 @@ def test_pipeline_incremental_page_analyses_zero_rescan(
     )
     assert rep4.is_success and rep4.converted_pages == 2
     assert scanned_indices == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# 5. V1.2 OCR Image Enhancement, Logo Filtering, Quote Balancing, TOC & Guardrails
+# ---------------------------------------------------------------------------
+
+
+def test_image_enhance_blank_detection_and_cross4_gating() -> None:
+    """Verify blank scan interception (zero false positives on sparse pages) and cross4 auto-gating."""
+    from inkflow_pdf.engine.ocr.image_enhance import (
+        enhance_scan_for_ocr,
+        is_effectively_blank_image,
+    )
+
+    # 1. Pure white 1-bit/RGB blank scan -> True
+    white_pil = Image.new("RGB", (1200, 1800), (255, 255, 255))
+    assert is_effectively_blank_image(white_pil) is True
+    assert is_effectively_blank_image(np.asarray(white_pil)) is True
+
+    # 2. Off-white scan with tiny isolated dust specks -> True
+    dusty = np.full((900, 600, 3), 248, dtype=np.uint8)
+    for dy, dx in ((100, 120), (350, 410), (700, 220), (500, 500)):
+        dusty[dy, dx] = 40
+    assert is_effectively_blank_image(dusty) is True
+
+    # 3. Sparse short text page (just 2 Chinese characters on a full page) -> False
+    sparse_pil = Image.new("RGB", (1200, 1600), (255, 255, 255))
+    sdraw = ImageDraw.Draw(sparse_pil)
+    sdraw.text((480, 320), "附 录", fill=(0, 0, 0), font=_load_pil_cjk_font(48))
+    assert is_effectively_blank_image(sparse_pil) is False
+
+    # 4. Light-background thin-stroke scan -> PIL->PIL and ndarray->ndarray + cross4 reinforcement
+    scan_arr = np.full((240, 240, 3), 255, dtype=np.uint8)
+    # Draw thin 1px strokes with ink_ratio ~ 0.03
+    for y in range(20, 220, 20):
+        scan_arr[y, 20:220] = 0
+    for x in range(20, 220, 40):
+        scan_arr[20:220, x] = 0
+    enh_arr = enhance_scan_for_ocr(scan_arr, alpha=0.40)
+    assert isinstance(enh_arr, np.ndarray)
+    assert enh_arr.shape == scan_arr.shape
+    # Neighboring pixel directly above a 1px horizontal line (y=19, x=50) should be darkened by ~40% (255 * 0.60 = 153)
+    assert 140 <= int(enh_arr[19, 50, 0]) <= 165
+    # PIL in -> PIL out
+    enh_pil = enhance_scan_for_ocr(Image.fromarray(scan_arr, mode="RGB"), alpha=0.40)
+    assert isinstance(enh_pil, Image.Image)
+
+    # 5. Gray-background divider page (p90=210) -> gently whitened before cross4
+    gray_div = np.full((240, 240, 3), 210, dtype=np.uint8)
+    for y in range(40, 200, 20):
+        gray_div[y, 30:210] = 20
+    enh_div = enhance_scan_for_ocr(gray_div)
+    assert int(np.percentile(enh_div[:, :, 0], 90)) >= 250
+
+    # 6. Auto-gating skips colorful cover images and dark/inverted pages untouched
+    color_cover = np.zeros((200, 200, 3), dtype=np.uint8)
+    color_cover[:, :, 0] = 220
+    color_cover[:, :, 1] = 60
+    color_cover[:, :, 2] = 40
+    assert np.array_equal(enhance_scan_for_ocr(color_cover), color_cover)
+
+    dark_page = np.full((200, 200, 3), 40, dtype=np.uint8)
+    dark_page[80:100, 40:160] = 240
+    assert np.array_equal(enhance_scan_for_ocr(dark_page), dark_page)
+
+
+def test_graphic_logo_word_filter_and_cjk_quote_balancing() -> None:
+    """Verify graphic logo false-OCR stripping without harming normal CJK text, plus quote balancing."""
+    from inkflow_pdf.engine.ocr.image_enhance import (
+        is_graphic_logo_word,
+        normalize_cjk_quotes,
+        normalize_ocr_cjk_punctuation,
+    )
+
+    assert normalize_ocr_cjk_punctuation is normalize_cjk_quotes
+
+    # 1. Synthetic publisher line: oversized closed circular emblem on left + thin Chinese text on right
+    canvas = Image.new("RGB", (600, 140), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    # Circular dense emblem at (60, 30, 114, 84) -> 54x54 px
+    draw.ellipse([62, 32, 112, 82], fill=(20, 20, 20))
+    draw.ellipse([74, 44, 100, 70], fill=(255, 255, 255))
+    draw.rectangle([82, 40, 92, 74], fill=(20, 20, 20))
+
+    pub_font = _load_pil_cjk_font(34)
+    chars = list("示例出版社")
+    words = [OCRWord("仞", (60.0, 30.0, 114.0, 84.0))]
+    for idx, ch in enumerate(chars):
+        cx0 = 130 + idx * 40
+        draw.text((cx0, 40), ch, fill=(20, 20, 20), font=pub_font)
+        words.append(OCRWord(ch, (float(cx0), 40.0, float(cx0 + 36), 76.0)))
+
+    gray_arr = np.asarray(canvas.convert("L"), dtype=np.uint8)
+    assert is_graphic_logo_word(words[0], words, gray_arr) is True
+    for normal_w in words[1:]:
+        assert is_graphic_logo_word(normal_w, words, gray_arr) is False
+
+    # End-to-end via rebuild_ocr_page
+    ocr_res = OCRPageResult(
+        lines=[OCRLine(text="仞示例出版社", bbox=(60.0, 30.0, 330.0, 84.0), words=words)],
+        image_width=600,
+        image_height=140,
+    )
+    geom = PageGeometry(page_index=0, width_pt=400.0, height_pt=120.0)
+    page_ir = rebuild_ocr_page(ocr_res, geom, img_rgb=canvas)
+    paras = [b for b in page_ir.blocks if isinstance(b, ParagraphBlock)]
+    assert len(paras) == 1
+    assert paras[0].text == "示例出版社"
+
+    # 2. Normal uniform-size CJK heading must NOT drop dense leading/trailing chars ("第", "献")
+    norm_canvas = Image.new("RGB", (500, 100), (255, 255, 255))
+    ndraw = ImageDraw.Draw(norm_canvas)
+    nfnt = _load_pil_cjk_font(36)
+    norm_chars = list("第一章导论文献")
+    norm_words = []
+    for idx, ch in enumerate(norm_chars):
+        nx0 = 40 + idx * 42
+        ndraw.text((nx0, 28), ch, fill=(0, 0, 0), font=nfnt)
+        norm_words.append(OCRWord(ch, (float(nx0), 28.0, float(nx0 + 38), 66.0)))
+    norm_gray = np.asarray(norm_canvas.convert("L"), dtype=np.uint8)
+    assert is_graphic_logo_word(norm_words[0], norm_words, norm_gray) is False
+    assert is_graphic_logo_word(norm_words[-1], norm_words, norm_gray) is False
+
+    # 3. CJK quote balancing vs English / code preservation
+    assert normalize_cjk_quotes('论对“政治感"的渴望') == "论对“政治感”的渴望"
+    assert normalize_cjk_quotes('所谓"政治感”并非如此') == "所谓“政治感”并非如此"
+    assert normalize_cjk_quotes('他提出"残酷的乐观主义"这一概念。') == "他提出“残酷的乐观主义”这一概念。"
+    assert normalize_cjk_quotes('“情感"与“结构"相互交织') == "“情感”与“结构”相互交织"
+    # Pure English, apostrophes, and code/formula literals must remain untouched
+    assert normalize_cjk_quotes('Berlant\'s "Cruel Optimism" (2011)') == 'Berlant\'s "Cruel Optimism" (2011)'
+    assert normalize_cjk_quotes('x = "hello"; print("world")') == 'x = "hello"; print("world")'
+    assert normalize_cjk_quotes('运行 print("ok") 测试，参数 key="val"。') == '运行 print("ok") 测试，参数 key="val"。'
+
+
+def test_cjk_fonts_chapter_prefix_and_toc_tab_exemptions() -> None:
+    """Verify clean_cjk_fake_spaces & apply_cjk_typography preserve chapter spaces and TOC tabs."""
+    from docx import Document as DocxDocument
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    from inkflow_pdf.engine.cjk_fonts import apply_cjk_typography, clean_cjk_fake_spaces
+
+    # TOC tab lines & explicit preserve_toc_spaces=True preserve chapter/ordinal single spaces
+    assert clean_cjk_fake_spaces("第一章 残酷的乐观主义\t031") == "第一章 残酷的乐观主义\t031"
+    assert clean_cjk_fake_spaces("第六章 美好生活之后的僵局\t253") == "第六章 美好生活之后的僵局\t253"
+    assert clean_cjk_fake_spaces("第1节 导论\t012") == "第1节 导论\t012"
+    assert clean_cjk_fake_spaces("附 录\t390") == "附 录\t390"
+    assert clean_cjk_fake_spaces("一、 概论\t005") == "一、 概论\t005"
+    assert clean_cjk_fake_spaces("Chapter 1 Title") == "Chapter 1 Title"
+    assert clean_cjk_fake_spaces("第一章 残酷的乐观主义", preserve_toc_spaces=True) == "第一章 残酷的乐观主义"
+    assert clean_cjk_fake_spaces("第1节 导论", preserve_toc_spaces=True) == "第1节 导论"
+    assert clean_cjk_fake_spaces("附 录", preserve_toc_spaces=True) == "附 录"
+    assert clean_cjk_fake_spaces("一、 概论", preserve_toc_spaces=True) == "一、 概论"
+
+    # Regular non-TOC body/heading lines still clean CJK fake spaces (protects T09 fake_space_rate < 0.01)
+    assert clean_cjk_fake_spaces("第一章 项目申报总览") == "第一章项目申报总览"
+    assert clean_cjk_fake_spaces("中 文 报 告") == "中文报告"
+    assert clean_cjk_fake_spaces("中 文 ， 测 试 。 （ 附 录 ）") == "中文，测试。（附录）"
+    assert clean_cjk_fake_spaces("\u3000\u3000第 一 条 ： 规 范") == "\u3000\u3000第一条：规范"
+
+    # OOXML paragraph with <w:tabs> or <w:tab/> must be untouched by apply_cjk_typography
+    doc = DocxDocument()
+    p_toc = doc.add_paragraph()
+    ppr = p_toc._p.get_or_add_pPr()
+    tabs = OxmlElement("w:tabs")
+    tab = OxmlElement("w:tab")
+    tab.set(qn("w:val"), "right")
+    tab.set(qn("w:leader"), "dot")
+    tab.set(qn("w:pos"), "5840")
+    tabs.append(tab)
+    ppr.append(tabs)
+    p_toc.add_run("第一章 残酷的乐观主义\t031")
+
+    p_tab_only = doc.add_paragraph("第六章 美好生活之后的僵局\t253")
+    p_fake = doc.add_paragraph("正 文 假 空 格")
+
+    apply_cjk_typography(doc)
+    assert p_toc.text == "第一章 残酷的乐观主义\t031"
+    assert p_tab_only.text == "第六章 美好生活之后的僵局\t253"
+    assert p_fake.text == "正文假空格"
+
+
+def test_layout_rebuilder_bidirectional_toc_y_center_margin_nums_and_photo_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Y-center clustering, left/right TOC tab-stops & subtitles, margin-num stripping, photo guard, and zero cv2."""
+    import inkflow_pdf.engine.ocr.image_enhance as ie_mod
+    import inkflow_pdf.engine.ocr.layout_rebuilder as lr_mod
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    ie_reloaded = importlib.reload(ie_mod)
+    lr_reloaded = importlib.reload(lr_mod)
+    try:
+        with pytest.raises(ImportError):
+            import cv2  # noqa: F401
+
+        geom = PageGeometry(
+            page_index=7,
+            width_pt=400.0,
+            height_pt=600.0,
+            margin_left_pt=54.0,
+            margin_right_pt=54.0,
+        )
+
+        # 1. Left-page-number TOC with slightly lower/shorter page numbers (reproducing real p.8 Y-offset bug)
+        left_toc_lines = [
+            OCRLine("目录", (180, 120, 260, 165)),
+            # Note: page numbers intentionally have y0 + 5px higher than chapter text to test Y-center clustering!
+            OCRLine("致谢", (540, 260, 620, 300)),
+            OCRLine("I", (390, 265, 420, 296)),
+            OCRLine("第一章", (540, 340, 660, 380)),
+            OCRLine("残酷的乐观主义", (700, 340, 990, 380)),
+            OCRLine("031", (380, 345, 434, 376)),
+            OCRLine("第二章", (540, 420, 660, 460)),
+            OCRLine("直觉主义者", (700, 420, 900, 460)),
+            OCRLine("069", (380, 425, 434, 456)),
+            # Indented subtitle line below chapter 2 (no page number)
+            OCRLine("历史与情感性事件", (700, 480, 1020, 518)),
+            OCRLine("第六章", (540, 560, 660, 600)),
+            OCRLine('论对“政治感"的渴望', (700, 560, 1060, 600)),
+            OCRLine("253", (380, 565, 434, 596)),
+        ]
+        left_toc_res = OCRPageResult(lines=left_toc_lines, image_width=1600, image_height=2400)
+        left_toc_ir = lr_reloaded.rebuild_ocr_page(left_toc_res, geom)
+        assert getattr(left_toc_ir, "page_role", "") == "toc"
+        paras = [b for b in left_toc_ir.blocks if isinstance(b, ParagraphBlock)]
+        assert paras[0].text == "目录" and paras[0].heading_level == 1
+
+        toc_entries = [p for p in paras if getattr(p, "is_toc_entry", False)]
+        toc_subs = [p for p in paras if getattr(p, "is_toc_subtitle", False)]
+        assert [p.text for p in toc_entries] == [
+            "致谢\tI",
+            "第一章 残酷的乐观主义\t031",
+            "第二章 直觉主义者\t069",
+            "第六章 论对“政治感”的渴望\t253",
+        ]
+        for entry in toc_entries:
+            assert entry.heading_level == 0
+            assert entry.tab_stop_right_pt == pytest.approx(292.0, abs=0.5)
+            assert entry.tab_leader == "dot"
+            assert entry.tab_stops == [(entry.tab_stop_right_pt, "right", "dot")]
+        assert len(toc_subs) == 1
+        assert toc_subs[0].text == "历史与情感性事件"
+        assert toc_subs[0].left_indent_pt > 10.0
+
+        # 2. Right-page-number TOC (dot leaders + English/Chinese mix)
+        right_toc_lines = [
+            OCRLine("Contents", (600, 120, 960, 170)),
+            OCRLine("Chapter 1 Introduction ........ 001", (220, 280, 1340, 320)),
+            OCRLine("第一章 概论", (220, 360, 540, 400)),
+            OCRLine("015", (1260, 364, 1340, 396)),
+            OCRLine("第二章 方法论", (220, 440, 580, 480)),
+            OCRLine("048", (1260, 444, 1340, 476)),
+        ]
+        right_toc_res = OCRPageResult(lines=right_toc_lines, image_width=1600, image_height=2400)
+        right_toc_ir = lr_reloaded.rebuild_ocr_page(right_toc_res, geom)
+        r_entries = [
+            b for b in right_toc_ir.blocks if isinstance(b, ParagraphBlock) and getattr(b, "is_toc_entry", False)
+        ]
+        assert [p.text for p in r_entries] == [
+            "Chapter 1 Introduction\t001",
+            "第一章 概论\t015",
+            "第二章 方法论\t048",
+        ]
+
+        # 3. Outer margin page numbers (边码) stripped from normal body page
+        body_lines = [
+            OCRLine("当你渴望实现的事物成为阻碍时，乐观主", (180, 300, 1320, 342)),
+            OCRLine("1", (1390, 306, 1412, 334)),
+            OCRLine("义便出现了。它可能涉及食物或某种爱。", (180, 360, 1320, 402)),
+            OCRLine("这些事物可以在相遇中得到激发。", (180, 420, 1320, 462)),
+            OCRLine("2", (1390, 426, 1412, 454)),
+            OCRLine("但乐观主义感觉起来可能并不轻松。", (180, 480, 1320, 522)),
+            OCRLine("另一段正常的结尾文本内容用于确认版心宽度。", (180, 540, 1320, 582)),
+        ]
+        body_res = OCRPageResult(lines=body_lines, image_width=1600, image_height=2400)
+        body_ir = lr_reloaded.rebuild_ocr_page(body_res, geom)
+        full_body = "\n".join(b.text for b in body_ir.blocks if isinstance(b, ParagraphBlock))
+        assert "乐观主义便出现了" in full_body
+        assert "1" not in full_body
+        assert "2" not in full_body
+
+        # 4. Anti-photo false-table guard: textured grayscale movie-still frame with sparse text -> 0 tables!
+        rng = np.random.default_rng(42)
+        photo_img = np.full((600, 900, 3), 255, dtype=np.uint8)
+        # Fill framed photo ROI [100:360, 120:780] with rich mid-gray photographic texture + crisp frame borders
+        tex = rng.integers(65, 195, size=(260, 660), dtype=np.uint8)
+        photo_img[100:360, 120:780] = np.stack([tex, tex, tex], axis=-1)
+        # Draw crisp black grid lines across the photo (simulating framed movie still / cardboard sign)
+        for y in (100, 230, 358):
+            photo_img[y : y + 3, 120:780] = 0
+        for x in (120, 450, 777):
+            photo_img[100:360, x : x + 3] = 0
+
+        photo_words = [
+            OCRWord("CAMERA", (160, 140, 320, 180)),
+            OCRWord("PLAYERS", (490, 140, 680, 180)),
+        ]
+        photo_ocr = OCRPageResult(
+            lines=[OCRLine("CAMERA PLAYERS", (160, 140, 680, 180), words=photo_words)],
+            image_width=900,
+            image_height=600,
+        )
+        photo_ir = lr_reloaded.rebuild_ocr_page(
+            photo_ocr,
+            PageGeometry(page_index=0, width_pt=595.0, height_pt=400.0),
+            img_rgb=photo_img,
+        )
+        assert not any(isinstance(b, TableBlock) for b in photo_ir.blocks)
+        assert ie_reloaded.is_effectively_blank_image(photo_img) is False
+    finally:
+        monkeypatch.undo()
+        importlib.reload(ie_mod)
+        importlib.reload(lr_mod)
+
 

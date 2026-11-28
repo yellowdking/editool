@@ -78,6 +78,11 @@ from inkflow_pdf.engine.ir import (
     WORD_MAX_PAGE_TWIPS,
     WORD_MIN_PAGE_TWIPS,
 )
+from inkflow_pdf.engine.book_filter import (
+    BookPageRole,
+    filter_and_refine_ocr_pages,
+    should_skip_page_before_ocr,
+)
 from inkflow_pdf.engine.ocr.base import (
     DEFAULT_OCR_UNAVAILABLE_GUIDE,
     OCRBackend,
@@ -566,14 +571,16 @@ def _render_page_rgb(
     dpi: int,
     pdf_bytes: bytes | None = None,
     page_index: int = 0,
+    max_px: int = 3600,
 ) -> Image.Image:
     """Render page upright to RGB PIL Image via PyMuPDF (with pypdfium2 fallback)."""
-    clamped_dpi = max(140, min(260, int(dpi or 220)))
-    # Clamp zoom so gigantic pages don't allocate huge bitmaps
+    clamped_dpi = max(140, min(320, int(dpi or 300)))
+    # Clamp zoom so gigantic pages don't allocate huge bitmaps or exceed OCR dimension guardrails
+    cap_px = max(1000, min(3600, int(max_px or 3600)))
     max_side_pt = max(float(fitz_page.rect.width), float(fitz_page.rect.height), 1.0)
     est_px = max_side_pt * (clamped_dpi / 72.0)
-    if est_px > 3200.0:
-        clamped_dpi = max(100, int(clamped_dpi * (3200.0 / est_px)))
+    if est_px > float(cap_px):
+        clamped_dpi = max(100, int(clamped_dpi * (float(cap_px) / est_px)))
 
     try:
         pix = fitz_page.get_pixmap(dpi=clamped_dpi, alpha=False)
@@ -1797,6 +1804,7 @@ def _extract_native_images(
     return blocks
 
 
+
 def _enhanced_to_table_block(et: EnhancedTable) -> TableBlock:
     """Wrap an EnhancedTable into a TableBlock (preserving EnhancedCell spans & metadata)."""
     tb = TableBlock(
@@ -2017,6 +2025,85 @@ def _invoke_ocr(ocr: OCRBackend, image: Any, lang_hint: str) -> OCRPageResult:
     raise AttributeError(f"OCR backend {type(ocr).__name__} lacks recognize()")
 
 
+def _is_blank_scan_image(img_rgb: Any) -> bool:
+    """Safe wrapper calling image_enhance.is_effectively_blank_image with defensive fallback."""
+    if img_rgb is None:
+        return False
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import is_effectively_blank_image
+
+        return bool(is_effectively_blank_image(img_rgb))
+    except Exception:
+        from inkflow_pdf.engine.book_filter import _is_effectively_blank_fallback
+
+        return bool(_is_effectively_blank_fallback(img_rgb))
+
+
+def _enhance_scan_image(img_rgb: Any) -> Any:
+    """Safe wrapper calling image_enhance.enhance_scan_for_ocr with defensive fallback."""
+    if img_rgb is None:
+        return img_rgb
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import enhance_scan_for_ocr
+
+        return enhance_scan_for_ocr(img_rgb)
+    except Exception:
+        return img_rgb
+
+
+def _ocr_long_edge_guardrail(ocr: OCRBackend | None) -> int:
+    """Return dynamic long-edge pixel cap: min(ocr.max_image_dimension, 3600)."""
+    raw_dim = 0
+    if ocr is not None:
+        raw_dim = int(
+            getattr(ocr, "max_image_dimension", 0)
+            or getattr(ocr, "_max_dim", 0)
+            or 0
+        )
+    if raw_dim <= 0:
+        return 3600
+    return max(1200, min(raw_dim, 3600))
+
+
+def _make_image_fallback_from_pil(
+    pil_img: Image.Image,
+    page_index: int,
+    geom: PageGeometry,
+    warning_msg: str,
+    *,
+    skew_angle: float = 0.0,
+    extra_warnings: Sequence[str] = (),
+) -> PageIR:
+    """Encode an already-rendered PIL RGB page image into a compact fallback PageIR."""
+    img_bytes, mime, w_px, h_px = _pil_to_safe_rgb_bytes(
+        pil_img,
+        force_jpeg=True,
+        display_w_pt=geom.width_pt,
+        display_h_pt=geom.height_pt,
+    )
+    ib = ImageBlock(
+        bbox=(0.0, 0.0, geom.width_pt, geom.height_pt),
+        image_bytes=img_bytes,
+        mime_type=mime,
+        width_pt=geom.width_pt,
+        height_pt=geom.height_pt,
+        width_px=w_px,
+        height_px=h_px,
+        alt_text=f"Page {page_index + 1}",
+    )
+    warns = list(extra_warnings)
+    if warning_msg:
+        warns.append(warning_msg)
+    return PageIR(
+        page_index=page_index,
+        geometry=geom,
+        blocks=[ib],
+        source_kind="image_fallback",
+        skew_angle_deg=skew_angle,
+        warnings=warns,
+    )
+
+
 def _process_ocr_page_to_ir(
     fitz_page: pymupdf.Page,
     page_index: int,
@@ -2025,53 +2112,117 @@ def _process_ocr_page_to_ir(
     options: ConvertOptions,
     ocr: OCRBackend | None,
     pdf_bytes: bytes,
+    *,
+    total_pages: int = 1,
+    median_w: float = 0.0,
+    median_h: float = 0.0,
+    toc_titles: Sequence[str] = (),
 ) -> tuple[PageIR, bool]:
-    """Run deskew + offline OCR -> rebuild_ocr_page. Returns (PageIR, used_ocr)."""
-    dpi = max(180, min(260, int(options.dpi_ocr or 220)))
+    """Run Pass-A blank/cover gate + deskew + enhance + offline OCR -> rebuild_ocr_page.
 
-    if ocr is None or not ocr.is_available():
-        reason = (
-            ocr.unavailable_reason()
-            if ocr is not None and ocr.unavailable_reason()
-            else DEFAULT_OCR_UNAVAILABLE_GUIDE
+    Returns ``(PageIR, used_ocr)``. Blank scanned pages always return
+    ``source_kind="blank_scan"`` with zero embedded blank JPEG (regardless of ``body_only``).
+    """
+    dpi = max(180, min(320, int(getattr(options, "dpi_ocr", 300) or 300)))
+    max_px = _ocr_long_edge_guardrail(ocr)
+
+    # Zero-cost geometry & bookmark Pass A pre-check (skips giant dust jackets without rendering!)
+    if getattr(options, "body_only", False):
+        skip_fast, role_fast = should_skip_page_before_ocr(
+            page_index=page_index,
+            total_pages=total_pages,
+            geom=geom,
+            median_w=median_w,
+            median_h=median_h,
+            img_rgb=None,
+            toc_titles=toc_titles,
+            options=options,
         )
-        warn = f"第 {page_index + 1} 页跳过 OCR（{reason}），已嵌入高清页面图像。"
-        return _make_image_fallback_ir(fitz_page, page_index, geom, options.dpi_raster, pdf_bytes, warn), False
-
-    pil_img = _render_page_rgb(fitz_page, dpi=dpi, pdf_bytes=pdf_bytes, page_index=page_index)
-    try:
-        deskewed_rgb, skew_angle = deskew_image(pil_img, min_angle_deg=0.5, max_angle_deg=15.0)
-        ocr_result = _invoke_ocr(ocr, deskewed_rgb, options.ocr_lang)
-        if abs(skew_angle) >= 0.5 and abs(ocr_result.angle_deg) < 0.5:
-            # Image is already deskewed; record angle in PageIR only (not double-derotating coords)
-            pass
-
-        if ocr_result.is_empty:
-            warn = f"第 {page_index + 1} 页离线 OCR 未识别到有效文字，已嵌入高清页面图像保留内容。"
-            img_bytes, mime, w_px, h_px = _pil_to_safe_rgb_bytes(
-                pil_img,
-                force_jpeg=True,
-                display_w_pt=geom.width_pt,
-                display_h_pt=geom.height_pt,
-            )
-            ib = ImageBlock(
-                bbox=(0.0, 0.0, geom.width_pt, geom.height_pt),
-                image_bytes=img_bytes,
-                mime_type=mime,
-                width_pt=geom.width_pt,
-                height_pt=geom.height_pt,
-                width_px=w_px,
-                height_px=h_px,
-                alt_text=f"Page {page_index + 1}",
-            )
+        if skip_fast:
             return (
                 PageIR(
                     page_index=page_index,
                     geometry=geom,
-                    blocks=[ib],
-                    source_kind="image_fallback",
-                    skew_angle_deg=skew_angle,
-                    warnings=list(ocr_result.warnings) + [warn],
+                    blocks=[],
+                    source_kind="skipped_pre_ocr",
+                    page_role=role_fast.value,
+                    book_role=role_fast.value,
+                ),
+                False,
+            )
+
+    ocr_available = ocr is not None and ocr.is_available()
+    render_dpi = dpi if ocr_available else max(140, min(260, int(options.dpi_raster or 200)))
+    pil_img = _render_page_rgb(
+        fitz_page,
+        dpi=render_dpi,
+        pdf_bytes=pdf_bytes,
+        page_index=page_index,
+        max_px=max_px,
+    )
+    try:
+        # Global blank scan interception (regardless of body_only: never embed blank white JPEG!)
+        if _is_blank_scan_image(pil_img):
+            return (
+                PageIR(
+                    page_index=page_index,
+                    geometry=geom,
+                    blocks=[],
+                    source_kind="blank_scan",
+                    page_role=BookPageRole.BLANK.value,
+                    book_role=BookPageRole.BLANK.value,
+                ),
+                False,
+            )
+
+        # Pass A visual cover / back-cover interception under body_only=True
+        if getattr(options, "body_only", False):
+            skip_vis, role_vis = should_skip_page_before_ocr(
+                page_index=page_index,
+                total_pages=total_pages,
+                geom=geom,
+                median_w=median_w,
+                median_h=median_h,
+                img_rgb=pil_img,
+                toc_titles=toc_titles,
+                options=options,
+            )
+            if skip_vis:
+                return (
+                    PageIR(
+                        page_index=page_index,
+                        geometry=geom,
+                        blocks=[],
+                        source_kind="skipped_pre_ocr",
+                        page_role=role_vis.value,
+                        book_role=role_vis.value,
+                    ),
+                    False,
+                )
+
+        if not ocr_available:
+            reason = (
+                ocr.unavailable_reason()
+                if ocr is not None and ocr.unavailable_reason()
+                else DEFAULT_OCR_UNAVAILABLE_GUIDE
+            )
+            warn = f"第 {page_index + 1} 页跳过 OCR（{reason}），已嵌入高清页面图像。"
+            return _make_image_fallback_from_pil(pil_img, page_index, geom, warn), False
+
+        deskewed_rgb, skew_angle = deskew_image(pil_img, min_angle_deg=0.5, max_angle_deg=15.0)
+        enhanced_rgb = _enhance_scan_image(deskewed_rgb)
+        ocr_result = _invoke_ocr(ocr, enhanced_rgb, options.ocr_lang)
+
+        if ocr_result.is_empty:
+            warn = f"第 {page_index + 1} 页离线 OCR 未识别到有效文字，已嵌入高清页面图像保留内容。"
+            return (
+                _make_image_fallback_from_pil(
+                    pil_img,
+                    page_index,
+                    geom,
+                    warn,
+                    skew_angle=skew_angle,
+                    extra_warnings=ocr_result.warnings,
                 ),
                 False,
             )
@@ -2211,12 +2362,99 @@ def _alignment_to_wd(align: str) -> Any:
     return mapping.get(align, WD_ALIGN_PARAGRAPH.LEFT)
 
 
+def _compute_printable_width_pt(geom: PageGeometry | None) -> float:
+    """Return usable page content width in PDF points matching _apply_section_geometry."""
+    if geom is None:
+        return 451.0
+    max_mx = max(12.0, min(geom.width_pt * 0.20, 72.0))
+    ml = max(12.0, min(geom.margin_left_pt, max_mx))
+    mr = max(12.0, min(geom.margin_right_pt, max_mx))
+    return max(144.0, float(geom.width_pt) - ml - mr)
+
+
+def _apply_paragraph_tab_stops(
+    p: Any,
+    tab_stops: Sequence[tuple[float, str, str]],
+    printable_w_pt: float,
+) -> None:
+    """Inject OOXML ``<w:tabs><w:tab .../></w:tabs>`` into ``pPr`` in valid CT_PPr schema order."""
+    if not tab_stops:
+        return
+    pPr = p._p.get_or_add_pPr()
+    old_tabs = pPr.find(qn("w:tabs"))
+    if old_tabs is not None:
+        pPr.remove(old_tabs)
+
+    tabs_el = OxmlElement("w:tabs")
+    valid_aligns = {"left", "center", "right", "decimal", "bar", "clear"}
+    valid_leaders = {"dot", "hyphen", "underscore", "heavy", "middleDot", "none"}
+
+    for raw_pos, raw_align, raw_leader in tab_stops:
+        pos_pt = float(raw_pos or 0.0)
+        if pos_pt <= 0.0:
+            pos_pt = printable_w_pt
+        pos_pt = max(12.0, min(printable_w_pt, pos_pt))
+        pos_twips = max(240, int(round(pos_pt * 20.0)))
+
+        align_val = str(raw_align or "right").lower()
+        if align_val not in valid_aligns:
+            align_val = "right"
+        leader_val = str(raw_leader or "dot").lower()
+        if leader_val not in valid_leaders:
+            leader_val = "dot"
+
+        tab_el = OxmlElement("w:tab")
+        tab_el.set(qn("w:val"), align_val)
+        if leader_val != "none":
+            tab_el.set(qn("w:leader"), leader_val)
+        tab_el.set(qn("w:pos"), str(pos_twips))
+        tabs_el.append(tab_el)
+
+    if len(tabs_el) == 0:
+        return
+
+    # ECMA-376 CT_PPr order: w:tabs comes before w:spacing, w:ind, w:jc, w:outlineLvl, w:rPr, w:sectPr
+    after_tags = {
+        qn("w:suppressAutoHyphens"),
+        qn("w:kinsoku"),
+        qn("w:wordWrap"),
+        qn("w:overflowPunct"),
+        qn("w:topLinePunct"),
+        qn("w:autoSpaceDE"),
+        qn("w:autoSpaceDN"),
+        qn("w:bidi"),
+        qn("w:adjustRightInd"),
+        qn("w:snapToGrid"),
+        qn("w:spacing"),
+        qn("w:ind"),
+        qn("w:contextualSpacing"),
+        qn("w:mirrorIndents"),
+        qn("w:suppressOverlap"),
+        qn("w:jc"),
+        qn("w:textDirection"),
+        qn("w:textAlignment"),
+        qn("w:textboxTightWrap"),
+        qn("w:outlineLvl"),
+        qn("w:divId"),
+        qn("w:cnfStyle"),
+        qn("w:rPr"),
+        qn("w:sectPr"),
+        qn("w:pPrChange"),
+    }
+    for idx, child in enumerate(pPr):
+        if child.tag in after_tags:
+            pPr.insert(idx, tabs_el)
+            return
+    pPr.append(tabs_el)
+
+
 def _write_paragraph_to_doc(
     doc: Document,
     block: ParagraphBlock,
     options: ConvertOptions,
     *,
     page_break_before: bool = False,
+    geom: PageGeometry | None = None,
 ) -> None:
     if block.heading_level in (1, 2, 3):
         p = doc.add_heading("", level=block.heading_level)
@@ -2234,10 +2472,27 @@ def _write_paragraph_to_doc(
     if block.line_spacing > 0:
         pf.line_spacing = max(1.0, min(2.5, block.line_spacing))
 
+    # TOC & explicit paragraph tab stops (<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="..."/></w:tabs>)
+    printable_w_pt = _compute_printable_width_pt(geom)
+    raw_tabs: list[tuple[float, str, str]] = list(getattr(block, "tab_stops", None) or [])
+    if not raw_tabs:
+        right_pt = float(getattr(block, "tab_stop_right_pt", 0.0) or 0.0)
+        leader = str(getattr(block, "tab_leader", "") or "")
+        if right_pt > 0.0:
+            raw_tabs.append((right_pt, "right", leader or "dot"))
+        elif getattr(block, "is_toc_entry", False):
+            raw_tabs.append((printable_w_pt, "right", leader or "dot"))
+    if raw_tabs:
+        _apply_paragraph_tab_stops(p, raw_tabs, printable_w_pt)
+
     hanging_pt = float(getattr(block, "hanging_indent_pt", 0.0) or 0.0)
+    eff_left_indent = float(block.left_indent_pt or 0.0)
+    if getattr(block, "is_toc_subtitle", False) and eff_left_indent <= 0.0:
+        eff_left_indent = round(max(18.0, float(block.font_size_pt or 10.5) * 2.2), 1)
+
     if hanging_pt > 0 and block.alignment in ("left", "justify"):
         hang_clamped = min(72.0, hanging_pt)
-        left_clamped = max(hang_clamped, min(144.0, block.left_indent_pt))
+        left_clamped = max(hang_clamped, min(144.0, eff_left_indent))
         pPr = p._p.get_or_add_pPr()
         ind = pPr.find(qn("w:ind"))
         if ind is None:
@@ -2251,8 +2506,8 @@ def _write_paragraph_to_doc(
     else:
         if block.first_line_indent_pt > 0 and block.alignment in ("left", "justify"):
             pf.first_line_indent = Pt(min(72.0, block.first_line_indent_pt))
-        if block.left_indent_pt > 0:
-            pf.left_indent = Pt(min(144.0, block.left_indent_pt))
+        if eff_left_indent > 0:
+            pf.left_indent = Pt(min(144.0, eff_left_indent))
 
     spans = block.spans or [
         TextSpan(
@@ -2709,7 +2964,13 @@ def _write_page_ir_to_doc(
 
     for block in page_ir.blocks:
         if isinstance(block, ParagraphBlock):
-            _write_paragraph_to_doc(doc, block, options, page_break_before=pending_pb)
+            _write_paragraph_to_doc(
+                doc,
+                block,
+                options,
+                page_break_before=pending_pb,
+                geom=page_ir.geometry,
+            )
             pending_pb = False
             emitted_any = True
         elif isinstance(block, TableBlock):
@@ -2937,129 +3198,393 @@ def convert_flowing(
                 )
                 stats.tables_merged = merged_cnt
 
-        # Phase 2: Sequential per-page conversion writing into ONE single Document
-        prev_geom: PageGeometry | None = None
-        prev_emitted = False
+        # Compute document-wide median page dimensions & TOC bookmarks for Pass A/B filtering
+        all_w: list[float] = []
+        all_h: list[float] = []
+        if pre.meta.page_geometries:
+            for g in pre.meta.page_geometries:
+                if g.width_pt > 1.0 and g.height_pt > 1.0:
+                    all_w.append(float(g.width_pt))
+                    all_h.append(float(g.height_pt))
+        else:
+            for idx in range(total_pages):
+                r = fitz_doc.load_page(idx).rect
+                all_w.append(float(r.width))
+                all_h.append(float(r.height))
+        median_w = float(statistics.median(all_w)) if all_w else 595.28
+        median_h = float(statistics.median(all_h)) if all_h else 841.89
 
-        for pno in range(total_pages):
-            _check_cancel()
-            fitz_page = fitz_doc.load_page(pno)
-            geom = _get_page_geometry(pre, pno, fitz_page)
-            analysis = _get_page_analysis(pre, pno)
-            page_tables = tables_by_page.get(pno, [])
+        toc_titles_by_page: dict[int, list[str]] = {}
+        for toc_item in getattr(pre.meta, "toc", None) or []:
+            t_str = str(getattr(toc_item, "title", "") or "").strip()
+            t_pidx = int(getattr(toc_item, "page_index", -1))
+            if t_str and t_pidx >= 0:
+                toc_titles_by_page.setdefault(t_pidx, []).append(t_str)
 
-            # Configure section geometry (first page uses sections[0]; geometry change adds section break)
-            need_pb = False
-            if pno == 0:
-                _apply_section_geometry(doc.sections[0], geom)
-            else:
-                assert prev_geom is not None
-                if _needs_new_section(prev_geom, geom):
-                    new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
-                    _apply_section_geometry(new_sec, geom)
-                    need_pb = False
-                else:
-                    # Skip hard page break if page starts immediately with a merged table continuation
-                    starts_with_cont = (
-                        bool(page_tables)
-                        and page_tables[0].continued_from_prev
-                        and (page_text_bounds.get(pno, (None, None))[0] is None or (page_text_bounds[pno][0] or 0) > page_tables[0].bbox[3])
-                    )
-                    need_pb = prev_emitted and not starts_with_cont
+        body_only = bool(getattr(options, "body_only", False))
+        ocr_candidate_count = sum(
+            1 for pno in range(total_pages) if _should_use_ocr(_get_page_analysis(pre, pno), options)
+        )
+        # Use lightweight text-only PageIR buffering when body_only=True or multi-page OCR book
+        # (pure native docs with body_only=False keep the zero-overhead direct streaming path for T12 RSS)
+        use_book_buffer = body_only or (ocr_candidate_count >= 2)
 
-            prev_geom = geom
+        def _starts_with_table_cont(pno_i: int) -> bool:
+            ptbls = tables_by_page.get(pno_i, [])
+            return (
+                bool(ptbls)
+                and ptbls[0].continued_from_prev
+                and (
+                    page_text_bounds.get(pno_i, (None, None))[0] is None
+                    or (page_text_bounds[pno_i][0] or 0) > ptbls[0].bbox[3]
+                )
+            )
 
-            # Route by PageType & OCR policy, isolating every single-page exception
-            try:
-                if analysis.page_type == PageType.BLANK:
-                    stats.blank_pages += 1
-                    stats.converted_pages += 1
-                    _emit(pno + 1, total_pages, (pno + 1) / total_pages * 100.0, "flowing", f"第 {pno + 1}/{total_pages} 页（空白页）")
-                    continue
+        if use_book_buffer:
+            # Phase 2 (Buffered Book Path): lightweight PageIR collection -> Pass B refinement -> single Document write
+            buffered_pages: list[PageIR] = []
 
-                if _should_use_ocr(analysis, options):
-                    page_ir, used_ocr = _process_ocr_page_to_ir(
-                        fitz_page, pno, geom, analysis, options, ocr, pre.pdf_bytes
-                    )
-                    emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
-                    if used_ocr:
-                        stats.ocr_pages += 1
-                    else:
-                        stats.fallback_pages += 1
-                    stats.warnings.extend(page_ir.warnings)
-                    stats.converted_pages += 1
-                    prev_emitted = prev_emitted or emitted
+            for pno in range(total_pages):
+                _check_cancel()
+                fitz_page = fitz_doc.load_page(pno)
+                geom = _get_page_geometry(pre, pno, fitz_page)
+                analysis = _get_page_analysis(pre, pno)
+                page_tables = tables_by_page.get(pno, [])
+                p_toc_titles = toc_titles_by_page.get(pno, [])
 
-                elif _should_image_fallback_directly(analysis, options):
-                    warn = (
-                        f"第 {pno + 1} 页为{'乱码/缺字库' if analysis.page_type == PageType.GARBLED else '扫描/转曲'}页"
-                        "且已关闭 OCR，已降级保留高清页面图像。"
-                    )
-                    page_ir = _make_image_fallback_ir(
-                        fitz_page, pno, geom, options.dpi_raster, pre.pdf_bytes, warn
-                    )
-                    emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
-                    stats.fallback_pages += 1
-                    stats.warnings.extend(page_ir.warnings)
-                    stats.converted_pages += 1
-                    prev_emitted = prev_emitted or emitted
+                try:
+                    if analysis.page_type == PageType.BLANK:
+                        stats.blank_pages += 1
+                        if body_only:
+                            stats.skipped_non_body_pages += 1
+                        else:
+                            stats.converted_pages += 1
+                        _emit(
+                            pno + 1,
+                            total_pages,
+                            (pno + 1) / total_pages * 90.0,
+                            "flowing",
+                            f"第 {pno + 1}/{total_pages} 页（空白页）",
+                        )
+                        continue
 
-                else:
-                    # NATIVE (or clean HYBRID_OCR) page: parse in memory first so failures never pollute doc
-                    try:
-                        page_ir = _parse_native_page_to_ir(
-                            fitz_doc,
+                    if _should_use_ocr(analysis, options):
+                        page_ir, _used_ocr = _process_ocr_page_to_ir(
                             fitz_page,
                             pno,
                             geom,
                             analysis,
-                            pre,
                             options,
-                            page_tables,
-                            body_fs,
+                            ocr,
+                            pre.pdf_bytes,
+                            total_pages=total_pages,
+                            median_w=median_w,
+                            median_h=median_h,
+                            toc_titles=p_toc_titles,
                         )
-                    except Exception as parse_exc:
-                        logger.warning("Native parse failed on p%d, degrading to plain text: %s", pno, parse_exc)
-                        stats.warnings.append(f"第 {pno + 1} 页版面解析异常（{parse_exc}），已降级为纯文本直出。")
-                        page_ir = _parse_plain_fallback_to_ir(fitz_page, pno, geom)
+                        if page_ir.source_kind == "blank_scan":
+                            stats.blank_pages += 1
+                            if body_only:
+                                stats.skipped_non_body_pages += 1
+                            else:
+                                stats.converted_pages += 1
+                        elif page_ir.source_kind == "skipped_pre_ocr":
+                            stats.skipped_non_body_pages += 1
+                        else:
+                            buffered_pages.append(page_ir)
 
-                    emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
-                    stats.native_pages += 1
-                    stats.warnings.extend(page_ir.warnings)
-                    stats.converted_pages += 1
-                    prev_emitted = prev_emitted or emitted
+                    elif _should_image_fallback_directly(analysis, options):
+                        if body_only:
+                            skip_pre, _ = should_skip_page_before_ocr(
+                                page_index=pno,
+                                total_pages=total_pages,
+                                geom=geom,
+                                median_w=median_w,
+                                median_h=median_h,
+                                img_rgb=None,
+                                toc_titles=p_toc_titles,
+                                options=options,
+                            )
+                            if skip_pre:
+                                stats.skipped_non_body_pages += 1
+                                continue
+                        warn = (
+                            f"第 {pno + 1} 页为{'乱码/缺字库' if analysis.page_type == PageType.GARBLED else '扫描/转曲'}页"
+                            "且已关闭 OCR，已降级保留高清页面图像。"
+                        )
+                        pil_fb = _render_page_rgb(
+                            fitz_page, dpi=options.dpi_raster, pdf_bytes=pre.pdf_bytes, page_index=pno
+                        )
+                        try:
+                            if _is_blank_scan_image(pil_fb):
+                                stats.blank_pages += 1
+                                if body_only:
+                                    stats.skipped_non_body_pages += 1
+                                else:
+                                    stats.converted_pages += 1
+                                continue
+                            if body_only:
+                                skip_vis, _ = should_skip_page_before_ocr(
+                                    page_index=pno,
+                                    total_pages=total_pages,
+                                    geom=geom,
+                                    median_w=median_w,
+                                    median_h=median_h,
+                                    img_rgb=pil_fb,
+                                    toc_titles=p_toc_titles,
+                                    options=options,
+                                )
+                                if skip_vis:
+                                    stats.skipped_non_body_pages += 1
+                                    continue
+                            buffered_pages.append(_make_image_fallback_from_pil(pil_fb, pno, geom, warn))
+                        finally:
+                            pil_fb.close()
 
-            except FlowingCancelledError:
-                raise
-            except Exception as page_exc:
-                # Last-resort isolation: render page as image so main Document stays valid and complete
-                logger.warning("Page %d conversion failed, falling back to page image: %s", pno + 1, page_exc)
-                try:
-                    fb_warn = f"第 {pno + 1} 页转换异常（{page_exc}），已自动降级为高清页图嵌入。"
-                    fb_ir = _make_image_fallback_ir(
-                        fitz_page, pno, geom, options.dpi_raster, pre.pdf_bytes, fb_warn
-                    )
-                    emitted = _write_page_ir_to_doc(doc, fb_ir, options, stats, need_page_break_before=need_pb)
+                    else:
+                        # NATIVE (or clean HYBRID_OCR) page under body_only / mixed book mode
+                        if body_only:
+                            skip_pre, _ = should_skip_page_before_ocr(
+                                page_index=pno,
+                                total_pages=total_pages,
+                                geom=geom,
+                                median_w=median_w,
+                                median_h=median_h,
+                                img_rgb=None,
+                                toc_titles=p_toc_titles,
+                                options=options,
+                            )
+                            if skip_pre:
+                                stats.skipped_non_body_pages += 1
+                                continue
+                        try:
+                            page_ir = _parse_native_page_to_ir(
+                                fitz_doc,
+                                fitz_page,
+                                pno,
+                                geom,
+                                analysis,
+                                pre,
+                                options,
+                                page_tables,
+                                body_fs,
+                            )
+                        except Exception as parse_exc:
+                            logger.warning("Native parse failed on p%d, degrading to plain text: %s", pno, parse_exc)
+                            stats.warnings.append(f"第 {pno + 1} 页版面解析异常（{parse_exc}），已降级为纯文本直出。")
+                            page_ir = _parse_plain_fallback_to_ir(fitz_page, pno, geom)
+                        buffered_pages.append(page_ir)
+
+                except FlowingCancelledError:
+                    raise
+                except Exception as page_exc:
+                    logger.warning("Page %d conversion failed, falling back to page image: %s", pno + 1, page_exc)
+                    try:
+                        fb_warn = f"第 {pno + 1} 页转换异常（{page_exc}），已自动降级为高清页图嵌入。"
+                        fb_ir = _make_image_fallback_ir(
+                            fitz_page, pno, geom, options.dpi_raster, pre.pdf_bytes, fb_warn
+                        )
+                        buffered_pages.append(fb_ir)
+                    except Exception as fatal_exc:
+                        stats.page_errors[pno] = str(fatal_exc)
+                        stats.warnings.append(f"第 {pno + 1} 页降级嵌入失败: {fatal_exc}")
+
+                _emit(
+                    pno + 1,
+                    total_pages,
+                    (pno + 1) / total_pages * 90.0,
+                    "flowing",
+                    f"已完成第 {pno + 1}/{total_pages} 页",
+                )
+
+                if (pno + 1) % 15 == 0:
+                    pymupdf.TOOLS.store_shrink(100)
+                    gc.collect()
+
+            _check_cancel()
+            refined_pages, pass_b_skipped = filter_and_refine_ocr_pages(buffered_pages, pre.meta, options)
+            stats.skipped_non_body_pages += pass_b_skipped
+            buffered_pages.clear()
+
+            prev_geom = None
+            prev_emitted = False
+            section_initialized = False
+
+            for page_ir in refined_pages:
+                _check_cancel()
+                if page_ir.source_kind == "ocr":
+                    stats.ocr_pages += 1
+                elif page_ir.source_kind == "image_fallback":
                     stats.fallback_pages += 1
-                    stats.warnings.append(fb_warn)
-                    stats.converted_pages += 1
-                    prev_emitted = prev_emitted or emitted
-                except Exception as fatal_exc:
-                    stats.page_errors[pno] = str(fatal_exc)
-                    stats.warnings.append(f"第 {pno + 1} 页降级嵌入失败: {fatal_exc}")
+                elif page_ir.source_kind == "native":
+                    stats.native_pages += 1
+                stats.warnings.extend(page_ir.warnings)
+                stats.converted_pages += 1
 
-            _emit(
-                pno + 1,
-                total_pages,
-                (pno + 1) / total_pages * 100.0,
-                "flowing",
-                f"已完成第 {pno + 1}/{total_pages} 页",
-            )
+                if not page_ir.blocks:
+                    continue
 
-            # Periodic memory cleanup for large documents (T12 120-page RSS < 100MB delta)
-            if (pno + 1) % 15 == 0:
-                pymupdf.TOOLS.store_shrink(100)
-                gc.collect()
+                need_pb = False
+                if not section_initialized:
+                    _apply_section_geometry(doc.sections[0], page_ir.geometry)
+                    section_initialized = True
+                else:
+                    assert prev_geom is not None
+                    if _needs_new_section(prev_geom, page_ir.geometry):
+                        new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                        _apply_section_geometry(new_sec, page_ir.geometry)
+                        need_pb = False
+                    else:
+                        suppress_pb = bool(getattr(page_ir, "_suppress_page_break", False))
+                        need_pb = prev_emitted and not suppress_pb and not _starts_with_table_cont(page_ir.page_index)
+
+                prev_geom = page_ir.geometry
+                emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                prev_emitted = prev_emitted or emitted
+
+            refined_pages.clear()
+            _emit(total_pages, total_pages, 100.0, "flowing", f"已完成全部 {total_pages} 页")
+
+        else:
+            # Phase 2 (Direct Streaming Path): zero-buffer per-page conversion for native / single-OCR docs
+            prev_geom = None
+            prev_emitted = False
+
+            for pno in range(total_pages):
+                _check_cancel()
+                fitz_page = fitz_doc.load_page(pno)
+                geom = _get_page_geometry(pre, pno, fitz_page)
+                analysis = _get_page_analysis(pre, pno)
+                page_tables = tables_by_page.get(pno, [])
+
+                # Configure section geometry (first page uses sections[0]; geometry change adds section break)
+                need_pb = False
+                if pno == 0:
+                    _apply_section_geometry(doc.sections[0], geom)
+                else:
+                    assert prev_geom is not None
+                    if _needs_new_section(prev_geom, geom):
+                        new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                        _apply_section_geometry(new_sec, geom)
+                        need_pb = False
+                    else:
+                        need_pb = prev_emitted and not _starts_with_table_cont(pno)
+
+                prev_geom = geom
+
+                # Route by PageType & OCR policy, isolating every single-page exception
+                try:
+                    if analysis.page_type == PageType.BLANK:
+                        stats.blank_pages += 1
+                        stats.converted_pages += 1
+                        _emit(pno + 1, total_pages, (pno + 1) / total_pages * 100.0, "flowing", f"第 {pno + 1}/{total_pages} 页（空白页）")
+                        continue
+
+                    if _should_use_ocr(analysis, options):
+                        page_ir, used_ocr = _process_ocr_page_to_ir(
+                            fitz_page,
+                            pno,
+                            geom,
+                            analysis,
+                            options,
+                            ocr,
+                            pre.pdf_bytes,
+                            total_pages=total_pages,
+                            median_w=median_w,
+                            median_h=median_h,
+                            toc_titles=toc_titles_by_page.get(pno, []),
+                        )
+                        if page_ir.source_kind == "blank_scan":
+                            stats.blank_pages += 1
+                            stats.converted_pages += 1
+                        else:
+                            emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                            if used_ocr:
+                                stats.ocr_pages += 1
+                            else:
+                                stats.fallback_pages += 1
+                            stats.warnings.extend(page_ir.warnings)
+                            stats.converted_pages += 1
+                            prev_emitted = prev_emitted or emitted
+
+                    elif _should_image_fallback_directly(analysis, options):
+                        warn = (
+                            f"第 {pno + 1} 页为{'乱码/缺字库' if analysis.page_type == PageType.GARBLED else '扫描/转曲'}页"
+                            "且已关闭 OCR，已降级保留高清页面图像。"
+                        )
+                        pil_fb = _render_page_rgb(
+                            fitz_page, dpi=options.dpi_raster, pdf_bytes=pre.pdf_bytes, page_index=pno
+                        )
+                        try:
+                            if _is_blank_scan_image(pil_fb):
+                                stats.blank_pages += 1
+                                stats.converted_pages += 1
+                            else:
+                                page_ir = _make_image_fallback_from_pil(pil_fb, pno, geom, warn)
+                                emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                                stats.fallback_pages += 1
+                                stats.warnings.extend(page_ir.warnings)
+                                stats.converted_pages += 1
+                                prev_emitted = prev_emitted or emitted
+                        finally:
+                            pil_fb.close()
+
+                    else:
+                        # NATIVE (or clean HYBRID_OCR) page: parse in memory first so failures never pollute doc
+                        try:
+                            page_ir = _parse_native_page_to_ir(
+                                fitz_doc,
+                                fitz_page,
+                                pno,
+                                geom,
+                                analysis,
+                                pre,
+                                options,
+                                page_tables,
+                                body_fs,
+                            )
+                        except Exception as parse_exc:
+                            logger.warning("Native parse failed on p%d, degrading to plain text: %s", pno, parse_exc)
+                            stats.warnings.append(f"第 {pno + 1} 页版面解析异常（{parse_exc}），已降级为纯文本直出。")
+                            page_ir = _parse_plain_fallback_to_ir(fitz_page, pno, geom)
+
+                        emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                        stats.native_pages += 1
+                        stats.warnings.extend(page_ir.warnings)
+                        stats.converted_pages += 1
+                        prev_emitted = prev_emitted or emitted
+
+                except FlowingCancelledError:
+                    raise
+                except Exception as page_exc:
+                    # Last-resort isolation: render page as image so main Document stays valid and complete
+                    logger.warning("Page %d conversion failed, falling back to page image: %s", pno + 1, page_exc)
+                    try:
+                        fb_warn = f"第 {pno + 1} 页转换异常（{page_exc}），已自动降级为高清页图嵌入。"
+                        fb_ir = _make_image_fallback_ir(
+                            fitz_page, pno, geom, options.dpi_raster, pre.pdf_bytes, fb_warn
+                        )
+                        emitted = _write_page_ir_to_doc(doc, fb_ir, options, stats, need_page_break_before=need_pb)
+                        stats.fallback_pages += 1
+                        stats.warnings.append(fb_warn)
+                        stats.converted_pages += 1
+                        prev_emitted = prev_emitted or emitted
+                    except Exception as fatal_exc:
+                        stats.page_errors[pno] = str(fatal_exc)
+                        stats.warnings.append(f"第 {pno + 1} 页降级嵌入失败: {fatal_exc}")
+
+                _emit(
+                    pno + 1,
+                    total_pages,
+                    (pno + 1) / total_pages * 100.0,
+                    "flowing",
+                    f"已完成第 {pno + 1}/{total_pages} 页",
+                )
+
+                # Periodic memory cleanup for large documents (T12 120-page RSS < 100MB delta)
+                if (pno + 1) % 15 == 0:
+                    pymupdf.TOOLS.store_shrink(100)
+                    gc.collect()
 
         # Ensure non-empty body so Word always opens cleanly even on all-blank PDFs
         if not prev_emitted and len(doc.paragraphs) == 0 and len(doc.tables) == 0:
