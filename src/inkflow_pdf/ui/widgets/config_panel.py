@@ -295,7 +295,13 @@ class ConfigPanel(QWidget):
         self._empty_pages_count = 0
         self._after_convert_action: str = normalize_after_convert_action(after_convert_action)
         self._raw_status_text = "就绪"
+        self._body_only = bool(getattr(options, "body_only", False)) if options is not None else False
+        self._body_only_keep_toc = (
+            bool(getattr(options, "body_only_keep_toc", False)) if options is not None else False
+        )
         self._options = (options.copy() if options is not None else ConvertOptions())
+        setattr(self._options, "body_only", self._body_only)
+        setattr(self._options, "body_only_keep_toc", self._body_only_keep_toc)
         # Enforce scope isolation: ConfigPanel never carries per-file page ranges
         self._options.page_range = ""
         self._options.selected_pages = None
@@ -316,10 +322,10 @@ class ConfigPanel(QWidget):
         self._content = QWidget(self._scroll)
         body = QVBoxLayout(self._content)
         body.setContentsMargins(14, 12, 14, 14)
-        body.setSpacing(14)
+        body.setSpacing(12)
 
         # 1. Conversion Mode Section
-        body.addWidget(self._make_section_label("转换模式"))
+        body.addWidget(self._make_section_label("转换模式", parent=self._content))
         mode_col = QVBoxLayout()
         mode_col.setContentsMargins(0, 0, 0, 0)
         mode_col.setSpacing(8)
@@ -382,8 +388,53 @@ class ConfigPanel(QWidget):
         self._preset_desc_lbl.setWordWrap(True)
         body.addWidget(self._preset_desc_lbl)
 
+        # 2.5 Book Scan Optimization (Body-Only Filter + Linked Keep-TOC Sub-switch)
+        body.addWidget(self._make_section_label("书籍扫描优化", parent=self._content))
+        self._book_filter_card = QFrame(self._content)
+        self._book_filter_card.setObjectName("BookFilterCard")
+        self._book_filter_card.setProperty("card", True)
+        bf_lay = QVBoxLayout(self._book_filter_card)
+        bf_lay.setContentsMargins(10, 9, 10, 9)
+        bf_lay.setSpacing(6)
+
+        self._chk_body_only = QCheckBox(
+            "专注正文（过滤封面/版权/致谢等非正文页）",
+            self._book_filter_card,
+        )
+        self._chk_body_only.setObjectName("BodyOnlyCheckBox")
+        self._chk_body_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chk_body_only.setToolTip(
+            "开启后自动跳过扫描书籍的封面、封底、书脊护封、版权页、扉页、致谢/前言及纯空白页，仅保留正文内容"
+        )
+        self._chk_body_only.toggled.connect(self._on_body_only_toggled)
+        bf_lay.addWidget(self._chk_body_only)
+
+        self._body_only_sub_row = QFrame(self._book_filter_card)
+        self._body_only_sub_row.setObjectName("BodyOnlySubRow")
+        sub_lay = QHBoxLayout(self._body_only_sub_row)
+        sub_lay.setContentsMargins(12, 2, 0, 2)
+        sub_lay.setSpacing(6)
+
+        self._chk_body_only_keep_toc = QCheckBox(
+            "保留目录页（制表位排版）",
+            self._body_only_sub_row,
+        )
+        self._chk_body_only_keep_toc.setObjectName("BodyOnlyKeepTocCheckBox")
+        self._chk_body_only_keep_toc.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chk_body_only_keep_toc.setToolTip(
+            "开启专注正文时一并保留书籍目录页，并按 Word 右对齐前导点制表位重建排版"
+        )
+        self._chk_body_only_keep_toc.toggled.connect(self._on_control_edited)
+        sub_lay.addWidget(self._chk_body_only_keep_toc)
+        sub_lay.addStretch(1)
+
+        self._body_only_sub_row.setVisible(False)
+        self._chk_body_only_keep_toc.setEnabled(False)
+        bf_lay.addWidget(self._body_only_sub_row)
+        body.addWidget(self._book_filter_card)
+
         # 3. Output Settings Card
-        body.addWidget(self._make_section_label("输出设置"))
+        body.addWidget(self._make_section_label("输出设置", parent=self._content))
         self._output_card = QFrame(self._content)
         self._output_card.setProperty("card", True)
         out_lay = QVBoxLayout(self._output_card)
@@ -579,8 +630,8 @@ class ConfigPanel(QWidget):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _make_section_label(text: str) -> QLabel:
-        lbl = QLabel(text)
+    def _make_section_label(text: str, parent: Optional[QWidget] = None) -> QLabel:
+        lbl = QLabel(text, parent)
         lbl.setProperty("role", "micro")
         return lbl
 
@@ -599,6 +650,18 @@ class ConfigPanel(QWidget):
     @property
     def after_convert_combo(self) -> QComboBox:
         return self._after_convert_combo
+
+    @property
+    def body_only_checkbox(self) -> QCheckBox:
+        return self._chk_body_only
+
+    @property
+    def body_only_keep_toc_checkbox(self) -> QCheckBox:
+        return self._chk_body_only_keep_toc
+
+    @property
+    def body_only_sub_row(self) -> QFrame:
+        return self._body_only_sub_row
 
     def after_convert_action(self) -> str:
         """Return active after-convert automation action key."""
@@ -623,9 +686,16 @@ class ConfigPanel(QWidget):
 
     def set_options(self, options: ConvertOptions, *, emit: bool = False) -> None:
         """Push global ``ConvertOptions`` into all controls (ignores per-file page_range)."""
+        body_only = bool(getattr(options, "body_only", False))
+        keep_toc = bool(getattr(options, "body_only_keep_toc", False))
+
         opts = options.copy()
         opts.page_range = ""
         opts.selected_pages = None
+        setattr(opts, "body_only", body_only)
+        setattr(opts, "body_only_keep_toc", keep_toc)
+        self._body_only = body_only
+        self._body_only_keep_toc = keep_toc
         self._options = opts
 
         self._syncing = True
@@ -636,6 +706,10 @@ class ConfigPanel(QWidget):
             for pid, btn in self._preset_buttons.items():
                 btn.setChecked(pid == opts.preset)
             self._preset_desc_lbl.setText(PRESETS[opts.preset].description_zh)
+
+            self._chk_body_only.setChecked(body_only)
+            self._chk_body_only_keep_toc.setChecked(keep_toc)
+            self._sync_body_only_sub_visibility(body_only)
 
             has_custom_dir = bool(opts.output_dir.strip())
             self._output_seg.set_current_key("custom_dir" if has_custom_dir else "same_dir", emit=False)
@@ -661,13 +735,35 @@ class ConfigPanel(QWidget):
 
     def get_options(self) -> ConvertOptions:
         """Return current global ``ConvertOptions`` (always empty ``page_range``)."""
-        return self._options.copy(page_range="", selected_pages=None)
+        copied = self._options.copy(page_range="", selected_pages=None)
+        setattr(copied, "body_only", bool(self._body_only))
+        setattr(copied, "body_only_keep_toc", bool(self._body_only_keep_toc))
+        return copied
+
+    def set_body_only(
+        self,
+        enabled: bool,
+        *,
+        keep_toc: Optional[bool] = None,
+        emit: bool = True,
+    ) -> ConvertOptions:
+        """Programmatically toggle book body-only mode (and optional keep-TOC)."""
+        opts = self.get_options()
+        setattr(opts, "body_only", bool(enabled))
+        if keep_toc is not None:
+            setattr(opts, "body_only_keep_toc", bool(keep_toc))
+        self.set_options(opts, emit=emit)
+        return self.get_options()
 
     def select_preset(self, preset_id: PresetId, *, emit: bool = True) -> ConvertOptions:
         """Apply one of the 4 frozen presets from ``core/presets.py``."""
+        body_only = self._body_only
+        keep_toc = self._body_only_keep_toc
         updated = apply_preset(preset_id, base=self._options)
         updated.page_range = ""
         updated.selected_pages = None
+        setattr(updated, "body_only", body_only)
+        setattr(updated, "body_only_keep_toc", keep_toc)
         self.set_options(updated, emit=emit)
         return self.get_options()
 
@@ -769,6 +865,15 @@ class ConfigPanel(QWidget):
         if chosen:
             self._output_dir_edit.setText(chosen)
 
+    def _sync_body_only_sub_visibility(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._body_only_sub_row.setVisible(flag)
+        self._chk_body_only_keep_toc.setEnabled(flag)
+
+    def _on_body_only_toggled(self, checked: bool) -> None:
+        self._sync_body_only_sub_visibility(checked)
+        self._on_control_edited()
+
     def _on_control_edited(self, *_args: object) -> None:
         if self._syncing:
             return
@@ -788,6 +893,11 @@ class ConfigPanel(QWidget):
         hf_data = self._hf_combo.currentData()
         if isinstance(hf_data, HeaderFooterMode):
             self._options.hf_mode = hf_data
+
+        self._body_only = self._chk_body_only.isChecked()
+        self._body_only_keep_toc = self._chk_body_only_keep_toc.isChecked()
+        setattr(self._options, "body_only", self._body_only)
+        setattr(self._options, "body_only_keep_toc", self._body_only_keep_toc)
 
         self._options.keep_images = self._chk_keep_images.isChecked()
         self._options.remove_watermarks = self._chk_remove_watermarks.isChecked()
@@ -898,18 +1008,34 @@ class ConfigPanel(QWidget):
 
     def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
         self._tokens = _current_tokens(theme)
+        t = self._tokens
         for card in self._mode_cards.values():
-            card.apply_theme(self._tokens)
+            card.apply_theme(t)
         self._refresh_preset_styles()
-        self._output_seg.apply_theme(self._tokens)
-        self._advanced_section.apply_theme(self._tokens)
+        self._output_seg.apply_theme(t)
+        self._advanced_section.apply_theme(t)
         self._btn_browse_dir.setIcon(
-            get_icon("folder-open", 13, self._tokens.icon_default, theme=self._tokens)
+            get_icon("folder-open", 13, t.icon_default, theme=t)
+        )
+        self._chk_body_only.setStyleSheet(
+            f"QCheckBox#BodyOnlyCheckBox {{ font-size: 12px; font-weight: 600; color: {t.text_primary}; spacing: 6px; }}"
+        )
+        self._chk_body_only_keep_toc.setStyleSheet(
+            f"QCheckBox#BodyOnlyKeepTocCheckBox {{ font-size: 12px; color: {t.text_secondary}; spacing: 6px; }}"
+            f"QCheckBox#BodyOnlyKeepTocCheckBox:disabled {{ color: {t.btn_disabled_fg}; }}"
+        )
+        self._body_only_sub_row.setStyleSheet(
+            f"QFrame#BodyOnlySubRow {{"
+            f" background: transparent;"
+            f" border: none;"
+            f" border-left: 2px solid {t.accent_border};"
+            f" margin-left: 7px;"
+            f"}}"
         )
         self._refresh_cta()
+        _repolish(self._book_filter_card)
         _repolish(self._output_card)
         _repolish(self._action_bar)
 
 
 __all__ = ["ConfigPanel", "normalize_after_convert_action"]
-
