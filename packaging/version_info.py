@@ -90,4 +90,3 @@ def generate_version_info(output_path: str | Path = DEFAULT_VERSION_INFO_PATH) -
 if __name__ == "__main__":
     out_file, ver_str = generate_version_info()
     print(f"[version_info] Wrote {out_file} for EdiTool v{ver_str}")
-

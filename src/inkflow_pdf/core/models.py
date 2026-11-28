@@ -182,9 +182,11 @@ class ConvertOptions:
     keep_hyperlinks: bool = True
     keep_annotations: bool = True
     keep_form_values: bool = True
-    dpi_ocr: int = 220
+    dpi_ocr: int = 300
     dpi_raster: int = 200
     cjk_font: str = ""
+    body_only: bool = False
+    body_only_keep_toc: bool = False
 
     def copy(self, **overrides: Any) -> ConvertOptions:
         """Return a shallow copy with optional field overrides."""
@@ -217,6 +219,8 @@ class ConvertOptions:
             "dpi_ocr": int(self.dpi_ocr),
             "dpi_raster": int(self.dpi_raster),
             "cjk_font": self.cjk_font,
+            "body_only": bool(self.body_only),
+            "body_only_keep_toc": bool(self.body_only_keep_toc),
         }
 
     @classmethod
@@ -250,9 +254,11 @@ class ConvertOptions:
             keep_hyperlinks=bool(data.get("keep_hyperlinks", True)),
             keep_annotations=bool(data.get("keep_annotations", True)),
             keep_form_values=bool(data.get("keep_form_values", True)),
-            dpi_ocr=int(data.get("dpi_ocr", 220)),
+            dpi_ocr=int(data.get("dpi_ocr", 300)),
             dpi_raster=int(data.get("dpi_raster", 200)),
             cjk_font=str(data.get("cjk_font", "")),
+            body_only=bool(data.get("body_only", False)),
+            body_only_keep_toc=bool(data.get("body_only_keep_toc", False)),
         )
 
 
@@ -356,6 +362,7 @@ class FilePreflight:
     has_toc: bool = False
     has_forms: bool = False
     has_annotations: bool = False
+    looks_like_book: bool = False
     recommended_preset: PresetId = PresetId.GENERAL
     recommended_mode: ConvertMode = ConvertMode.FLOWING
     warnings: list[str] = field(default_factory=list)
@@ -394,6 +401,7 @@ class FilePreflight:
             "has_toc": bool(self.has_toc),
             "has_forms": bool(self.has_forms),
             "has_annotations": bool(self.has_annotations),
+            "looks_like_book": bool(self.looks_like_book),
             "recommended_preset": self.recommended_preset.value,
             "recommended_mode": self.recommended_mode.value,
             "warnings": [str(w) for w in self.warnings],
@@ -427,6 +435,7 @@ class FilePreflight:
             has_toc=bool(data.get("has_toc", False)),
             has_forms=bool(data.get("has_forms", False)),
             has_annotations=bool(data.get("has_annotations", False)),
+            looks_like_book=bool(data.get("looks_like_book", False)),
             recommended_preset=_enum_from(
                 PresetId, data.get("recommended_preset"), PresetId.GENERAL
             ),
@@ -498,6 +507,7 @@ class ConvertReport:
     converted_pages: int = 0
     ocr_pages: int = 0
     fallback_image_pages: int = 0
+    skipped_non_body_pages: int = 0
     failed_pages: list[int] = field(default_factory=list)
     tables_detected: int = 0
     tables_merged: int = 0
@@ -533,6 +543,7 @@ class ConvertReport:
             "converted_pages": int(self.converted_pages),
             "ocr_pages": int(self.ocr_pages),
             "fallback_image_pages": int(self.fallback_image_pages),
+            "skipped_non_body_pages": int(self.skipped_non_body_pages),
             "failed_pages": [int(p) for p in self.failed_pages],
             "tables_detected": int(self.tables_detected),
             "tables_merged": int(self.tables_merged),
@@ -566,6 +577,7 @@ class ConvertReport:
             converted_pages=int(data.get("converted_pages", 0)),
             ocr_pages=int(data.get("ocr_pages", 0)),
             fallback_image_pages=int(data.get("fallback_image_pages", 0)),
+            skipped_non_body_pages=int(data.get("skipped_non_body_pages", 0)),
             failed_pages=[int(p) for p in (data.get("failed_pages") or [])],
             tables_detected=int(data.get("tables_detected", 0)),
             tables_merged=int(data.get("tables_merged", 0)),
