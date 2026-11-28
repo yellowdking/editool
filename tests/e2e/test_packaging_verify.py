@@ -4,14 +4,14 @@ Gates enforced:
 - ``dist/EdiTool-windows-x64.exe``, ``dist/EdiTool-windows-x64.zip``, and
   ``dist/SHA256SUMS.txt`` exist, match lowercase SHA-256 (UTF-8 without BOM),
   and are strictly ``<= 100 MiB``.
-- ``EdiTool-windows-x64.exe`` embeds valid Windows PE ``VSVersionInfo`` (``1.1.0`` /
+- ``EdiTool-windows-x64.exe`` embeds valid Windows PE ``VSVersionInfo`` (``1.1.1`` /
   ``EdiTool``) and ``RT_GROUP_ICON`` multi-size icon resources.
 - PyInstaller ``CArchive`` + embedded ``PYZ`` TOC contains ``pdfium.dll``, ``winrt``
   OCR binaries, and required Qt plugins while strictly excluding ``cv2``, ``pdf2docx``,
   ``fontTools``, ``opencv_videoio_ffmpeg*.dll``, and banned Qt/ONNX bloat.
 - Copied into a clean isolated temp folder outside the repo with scrubbed environment
   (zero ``.venv`` pollution) and isolated ``TEMP``/``TMP``:
-  1) ``EdiTool.exe --version`` -> ``EdiTool 1.1.0``, exit 0, zero ``_MEI*`` leak.
+  1) ``EdiTool.exe --version`` -> ``EdiTool 1.1.1``, exit 0, zero ``_MEI*`` leak.
   2) ``EdiTool.exe --smoke-test`` -> exit 0, zero crash/zombies, zero install-dir
      pollution, zero ``%TEMP%\\_MEI*`` leak.
   3) ``EdiTool.exe convert <T01_cn_report.pdf> -o <tmp_out> --mode <flowing|exact>`` ->
@@ -366,7 +366,7 @@ def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource check")
 def test_single_file_pe_version_info_and_embedded_icon() -> None:
-    """Verify PE VSVersionInfo contains 1.1.0 / EdiTool and RT_GROUP_ICON is embedded."""
+    """Verify PE VSVersionInfo contains 1.1.1 / EdiTool and RT_GROUP_ICON is embedded."""
     assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
 
     class _VS_FIXEDFILEINFO(ctypes.Structure):
@@ -418,11 +418,11 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     major = (ffi.dwFileVersionMS >> 16) & 0xFFFF
     minor = ffi.dwFileVersionMS & 0xFFFF
     patch = (ffi.dwFileVersionLS >> 16) & 0xFFFF
-    assert (major, minor, patch) == (1, 1, 0), f"Unexpected PE fixed version: {(major, minor, patch)}"
+    assert (major, minor, patch) == (1, 1, 1), f"Unexpected PE fixed version: {(major, minor, patch)}"
 
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
-    assert "1.1.0" in utf16_text
+    assert "1.1.1" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
@@ -530,7 +530,7 @@ def test_isolated_onefile_version_and_smoke_test_zero_mei_leak(
         timeout=25.0,
     )
     assert ver_proc.returncode == 0, f"--version failed: {ver_proc.stderr}"
-    assert "EdiTool 1.1.0" in ver_proc.stdout, f"Unexpected --version stdout: {ver_proc.stdout!r}"
+    assert "EdiTool 1.1.1" in ver_proc.stdout, f"Unexpected --version stdout: {ver_proc.stdout!r}"
     _assert_zero_mei_leak(ver_temp, sys_mei_before, "--version")
 
     # 2. --smoke-test check
