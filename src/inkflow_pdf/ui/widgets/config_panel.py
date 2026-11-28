@@ -203,7 +203,7 @@ class _ModeOptionCard(QFrame):
             f"color: {t.text_primary}; font-size: 13px; font-weight: 600;"
         )
         self._sub_lbl.setStyleSheet(
-            f"color: {t.text_secondary}; font-size: 11.5px;"
+            f"color: {t.text_secondary}; font-size: 12px;"
         )
         if self._selected:
             self._check_lbl.setPixmap(render_icon_pixmap("check-circle", 16, t.accent, stroke_width=1.8))
@@ -230,6 +230,26 @@ _CONFLICT_ITEMS: tuple[tuple[ConflictPolicy, str], ...] = (
     (ConflictPolicy.SKIP, "跳过已有"),
 )
 
+_AFTER_CONVERT_ITEMS: tuple[tuple[str, str], ...] = (
+    ("none", "不自动打开"),
+    ("open_word_single", "单文件自动打开 Word"),
+    ("open_dir", "打开输出目录"),
+)
+
+
+def normalize_after_convert_action(action: object) -> str:
+    """Normalize after-convert automation policy key."""
+    if isinstance(action, bool):
+        return "open_dir" if action else "none"
+    raw = str(action or "none").strip().lower()
+    if raw in ("none", "open_word_single", "open_dir"):
+        return raw
+    if raw in ("open_word", "word", "single"):
+        return "open_word_single"
+    if raw in ("true", "1", "dir", "folder"):
+        return "open_dir"
+    return "none"
+
 _OCR_ITEMS: tuple[tuple[OCRMode, str], ...] = (
     (OCRMode.AUTO, "自动按需（推荐）"),
     (OCRMode.FORCE, "强制 OCR"),
@@ -253,6 +273,7 @@ class ConfigPanel(QWidget):
     """
 
     options_changed = Signal(object)
+    after_convert_action_changed = Signal(str)
     start_clicked = Signal()
     stop_clicked = Signal()
 
@@ -260,6 +281,7 @@ class ConfigPanel(QWidget):
         self,
         *,
         options: Optional[ConvertOptions] = None,
+        after_convert_action: str = "none",
         theme: Optional[ThemeTokens | ThemeMode | str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -270,6 +292,8 @@ class ConfigPanel(QWidget):
         self._convertible_count = 0
         self._total_count = 0
         self._locked_count = 0
+        self._empty_pages_count = 0
+        self._after_convert_action: str = normalize_after_convert_action(after_convert_action)
         self._raw_status_text = "就绪"
         self._options = (options.copy() if options is not None else ConvertOptions())
         # Enforce scope isolation: ConfigPanel never carries per-file page ranges
@@ -408,6 +432,26 @@ class ConfigPanel(QWidget):
         self._conflict_combo.currentIndexChanged.connect(self._on_control_edited)
         conflict_row.addWidget(self._conflict_combo, 1)
         out_lay.addLayout(conflict_row)
+
+        after_row = QHBoxLayout()
+        after_row.setContentsMargins(0, 0, 0, 0)
+        after_row.setSpacing(8)
+        after_lbl = QLabel("转后动作", self._output_card)
+        after_lbl.setProperty("role", "subtitle")
+        after_lbl.setToolTip("转换完成后自动操作")
+        after_row.addWidget(after_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._after_convert_combo = QComboBox(self._output_card)
+        self._after_convert_combo.setObjectName("AfterConvertActionCombo")
+        self._after_convert_combo.setToolTip(
+            "转换后自动操作（批量转换多个文件时将自动打开输出目录）"
+        )
+        for act_key, act_label in _AFTER_CONVERT_ITEMS:
+            self._after_convert_combo.addItem(act_label, act_key)
+        self._select_combo_data(self._after_convert_combo, self._after_convert_action)
+        self._after_convert_combo.currentIndexChanged.connect(self._on_after_convert_changed)
+        after_row.addWidget(self._after_convert_combo, 1)
+        out_lay.addLayout(after_row)
 
         body.addWidget(self._output_card)
 
@@ -552,6 +596,27 @@ class ConfigPanel(QWidget):
     def preset_buttons(self) -> dict[PresetId, QPushButton]:
         return self._preset_buttons
 
+    @property
+    def after_convert_combo(self) -> QComboBox:
+        return self._after_convert_combo
+
+    def after_convert_action(self) -> str:
+        """Return active after-convert automation action key."""
+        return self._after_convert_action
+
+    def set_after_convert_action(self, action: str, *, emit: bool = False) -> None:
+        """Synchronize after-convert automation action from SettingsPage / MainWindow."""
+        norm = normalize_after_convert_action(action)
+        changed = norm != self._after_convert_action
+        self._after_convert_action = norm
+        self._syncing = True
+        try:
+            self._select_combo_data(self._after_convert_combo, norm)
+        finally:
+            self._syncing = False
+        if emit and changed:
+            self.after_convert_action_changed.emit(norm)
+
     # ------------------------------------------------------------------
     # Public Options API
     # ------------------------------------------------------------------
@@ -618,11 +683,13 @@ class ConfigPanel(QWidget):
         total_count: int,
         *,
         locked_count: int = 0,
+        empty_pages_count: int = 0,
     ) -> None:
         """Update primary CTA count & enabled state based on queue readiness."""
         self._convertible_count = max(0, int(convertible_count))
         self._total_count = max(0, int(total_count))
         self._locked_count = max(0, int(locked_count))
+        self._empty_pages_count = max(0, int(empty_pages_count))
         self._refresh_cta()
 
     def set_converting(
@@ -731,6 +798,14 @@ class ConfigPanel(QWidget):
         self._refresh_advanced_summary()
         self.options_changed.emit(self.get_options())
 
+    def _on_after_convert_changed(self, *_args: object) -> None:
+        if self._syncing:
+            return
+        norm = normalize_after_convert_action(self._after_convert_combo.currentData())
+        if norm != self._after_convert_action:
+            self._after_convert_action = norm
+            self.after_convert_action_changed.emit(norm)
+
     def _on_cta_clicked(self) -> None:
         if self._is_converting:
             self.stop_clicked.emit()
@@ -760,6 +835,7 @@ class ConfigPanel(QWidget):
         t = self._tokens
         if self._is_converting:
             self._cta_btn.setText("安全停止")
+            self._cta_btn.setToolTip("安全停止当前转换任务 (Esc)")
             self._cta_btn.setProperty("variant", "danger")
             self._cta_btn.setEnabled(True)
             self._cta_btn.setIcon(get_icon("stop", 14, t.danger_fg, theme=t))
@@ -767,12 +843,19 @@ class ConfigPanel(QWidget):
             n = self._convertible_count
             if n > 0:
                 self._cta_btn.setText(f"开始转换 ({n} 个文件)")
+                self._cta_btn.setToolTip("开始转换队列中的就绪文件 (Ctrl+Enter)")
                 self._cta_btn.setEnabled(True)
+            elif self._empty_pages_count > 0:
+                self._cta_btn.setText("请至少勾选 1 页")
+                self._cta_btn.setToolTip("存在已清空页码的文件，请至少勾选 1 页后再转换")
+                self._cta_btn.setEnabled(False)
             elif self._locked_count > 0:
                 self._cta_btn.setText(f"请先解锁加密文件 ({self._locked_count})")
+                self._cta_btn.setToolTip("请先输入打开密码解锁加密 PDF")
                 self._cta_btn.setEnabled(False)
             else:
                 self._cta_btn.setText("开始转换 (0 个文件)")
+                self._cta_btn.setToolTip("请先添加要转换的 PDF 文件 (Ctrl+O)")
                 self._cta_btn.setEnabled(False)
             self._cta_btn.setProperty("variant", "primary")
             ic_col = t.cta_fg if self._cta_btn.isEnabled() else t.btn_disabled_fg
@@ -828,4 +911,5 @@ class ConfigPanel(QWidget):
         _repolish(self._action_bar)
 
 
-__all__ = ["ConfigPanel"]
+__all__ = ["ConfigPanel", "normalize_after_convert_action"]
+

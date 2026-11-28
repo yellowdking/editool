@@ -1,16 +1,19 @@
 """SQLite conversion history store with 500-record rolling retention.
 
-Persists metadata under ``%LOCALAPPDATA%\\InkFlowPDF\\history.db`` (injectable
-for tests). Strictly prohibits persisting passwords or document body text.
+Persists metadata under ``%LOCALAPPDATA%\\EdiTool\\history.db`` (or
+``EdiTool_Data\\history.db`` when ``portable.flag`` is active; injectable for
+tests). Strictly prohibits persisting passwords or document body text, and
+explicitly closes SQLite connections after every transaction for zero handle leaks.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from inkflow_pdf.core.fs_utils import get_app_data_dir
 from inkflow_pdf.core.models import (
@@ -80,9 +83,19 @@ class HistoryStore:
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """Yield a transactional SQLite connection and deterministically close it."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.executescript(_SCHEMA_SQL)
 
     def add(self, record: HistoryRecord) -> int:
@@ -92,7 +105,7 @@ class HistoryStore:
             [str(w) for w in record.warnings], ensure_ascii=False
         )
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 cur = conn.execute(
                     """
                     INSERT INTO history (
@@ -152,12 +165,12 @@ class HistoryStore:
     def prune(self, max_records: int | None = None) -> int:
         cap = max(1, int(max_records if max_records is not None else self.max_records))
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 return self._prune_conn(conn, cap)
 
     def get(self, record_id: int) -> HistoryRecord | None:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 row = conn.execute(
                     "SELECT * FROM history WHERE id = ?", (int(record_id),)
                 ).fetchone()
@@ -206,7 +219,7 @@ class HistoryStore:
         params.extend([max(1, int(limit)), max(0, int(offset))])
 
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(query, params).fetchall()
         return [self._row_to_record(row) for row in rows]
 
@@ -219,13 +232,13 @@ class HistoryStore:
         where, params = self._build_where(search=search, status=status, mode=mode)
         query = f"SELECT COUNT(*) AS cnt FROM history {where}"
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 row = conn.execute(query, params).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
     def delete(self, record_id: int) -> bool:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 cur = conn.execute(
                     "DELETE FROM history WHERE id = ?", (int(record_id),)
                 )
@@ -233,7 +246,7 @@ class HistoryStore:
 
     def clear(self) -> int:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 cur = conn.execute("DELETE FROM history")
         return int(cur.rowcount or 0)
 

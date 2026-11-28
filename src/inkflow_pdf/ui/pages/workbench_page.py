@@ -25,6 +25,7 @@ from typing import Any, Optional, Sequence
 from PySide6.QtCore import QMetaMethod, QSize, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QImage
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
@@ -375,20 +376,26 @@ class WorkbenchPage(QWidget):
     retry_ocr_requested = Signal(object)
     open_output_requested = Signal(str)
 
-    # Extra convenience signals for MainWindow integration
+    # Extra convenience & V1.1 cross-component signals for MainWindow integration
     reveal_output_requested = Signal(str)
     unlock_dialog_requested = Signal(str, str)
     options_changed = Signal(object)
+    items_removed = Signal(list)
+    open_source_requested = Signal(str)
+    toast_requested = Signal(str, str)
+    after_convert_action_changed = Signal(str)
 
     def __init__(
         self,
         parent: Optional[QWidget] = None,
         *,
         preview_service: Optional[PreviewService] = None,
+        config_manager: Optional[Any] = None,
         theme: Optional[ThemeTokens | ThemeMode | str] = None,
     ) -> None:
         super().__init__(parent)
         self._tokens = _current_tokens(theme)
+        self._config_manager = config_manager
         self._owns_preview_service = preview_service is None
         self._preview_service = preview_service if preview_service is not None else PreviewService(parent=self)
         self._preview_service.page_ready.connect(self._on_queue_thumb_ready)
@@ -444,7 +451,7 @@ class WorkbenchPage(QWidget):
         # State 1: Compact toolbar + Virtualized QueueListView + SelectedItemQuickBar
         self._queue_host = QWidget(self._left_stack)
         qh_lay = QVBoxLayout(self._queue_host)
-        qh_lay.setContentsMargins(16, 12, 12, 12)
+        qh_lay.setContentsMargins(12, 10, 10, 10)
         qh_lay.setSpacing(10)
 
         # Compact queue toolbar
@@ -452,13 +459,14 @@ class WorkbenchPage(QWidget):
         self._toolbar.setObjectName("QueueCompactToolbar")
         tb_lay = QHBoxLayout(self._toolbar)
         tb_lay.setContentsMargins(2, 0, 2, 0)
-        tb_lay.setSpacing(6)
+        tb_lay.setSpacing(4)
 
         self._btn_add_files = QPushButton("添加 PDF", self._toolbar)
         self._btn_add_files.setObjectName("ToolbarAddFilesBtn")
         self._btn_add_files.setProperty("compact", True)
         self._btn_add_files.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_add_files.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._btn_add_files.setToolTip("添加要转换的 PDF 文件 (Ctrl+O)")
         self._btn_add_files.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_add_files.setIconSize(QSize(14, 14))
         self._btn_add_files.clicked.connect(self._pick_files)
@@ -469,7 +477,7 @@ class WorkbenchPage(QWidget):
         self._btn_add_folder.setProperty("compact", True)
         self._btn_add_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_add_folder.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._btn_add_folder.setToolTip("递归扫描并添加文件夹内的全部 PDF")
+        self._btn_add_folder.setToolTip("递归扫描并添加文件夹内的全部 PDF (Ctrl+Shift+O)")
         self._btn_add_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_add_folder.setIconSize(QSize(14, 14))
         self._btn_add_folder.clicked.connect(self._pick_folder)
@@ -481,6 +489,7 @@ class WorkbenchPage(QWidget):
         tb_lay.addStretch(1)
 
         self._btn_clear_done = QPushButton("清已完成", self._toolbar)
+        self._btn_clear_done.setObjectName("ToolbarClearDoneBtn")
         self._btn_clear_done.setProperty("variant", "ghost")
         self._btn_clear_done.setProperty("compact", True)
         self._btn_clear_done.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -491,7 +500,20 @@ class WorkbenchPage(QWidget):
         self._btn_clear_done.setVisible(False)
         tb_lay.addWidget(self._btn_clear_done)
 
+        self._btn_clear_failed = QPushButton("清异常", self._toolbar)
+        self._btn_clear_failed.setObjectName("ToolbarClearFailedBtn")
+        self._btn_clear_failed.setProperty("variant", "ghost")
+        self._btn_clear_failed.setProperty("compact", True)
+        self._btn_clear_failed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_clear_failed.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._btn_clear_failed.setToolTip("移除队列中转换失败、损坏或已取消的异常项目")
+        self._btn_clear_failed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_clear_failed.clicked.connect(self._clear_failed_items)
+        self._btn_clear_failed.setVisible(False)
+        tb_lay.addWidget(self._btn_clear_failed)
+
         self._btn_clear_all = QPushButton("清空", self._toolbar)
+        self._btn_clear_all.setObjectName("ToolbarClearAllBtn")
         self._btn_clear_all.setProperty("variant", "ghost")
         self._btn_clear_all.setProperty("compact", True)
         self._btn_clear_all.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -560,8 +582,22 @@ class WorkbenchPage(QWidget):
         self._right_stack = QStackedWidget(self._right_pane)
 
         # Tab A: ConfigPanel
-        self._config_panel = ConfigPanel(theme=self._tokens, parent=self._right_stack)
-        self._config_panel.options_changed.connect(self.options_changed.emit)
+        initial_after_action = "none"
+        if self._config_manager is not None:
+            cfg_obj = getattr(self._config_manager, "config", None)
+            if cfg_obj is not None:
+                initial_after_action = getattr(
+                    cfg_obj,
+                    "after_convert_action",
+                    "open_dir" if getattr(cfg_obj, "open_output_after_convert", False) else "none",
+                )
+        self._config_panel = ConfigPanel(
+            after_convert_action=str(initial_after_action),
+            theme=self._tokens,
+            parent=self._right_stack,
+        )
+        self._config_panel.options_changed.connect(self._on_global_options_changed)
+        self._config_panel.after_convert_action_changed.connect(self._on_after_convert_action_changed)
         self._config_panel.start_clicked.connect(self._on_start_clicked)
         self._config_panel.stop_clicked.connect(self._on_stop_clicked)
         self._right_stack.addWidget(self._config_panel)  # index 0
@@ -572,11 +608,14 @@ class WorkbenchPage(QWidget):
             theme=self._tokens,
             parent=self._right_stack,
         )
+        self._preview_panel.set_current_preset(self._config_panel.get_options().preset)
         self._preview_panel.page_selection_changed.connect(self._on_preview_page_selection_changed)
         self._preview_panel.unlock_requested.connect(self._trigger_unlock_flow)
         self._preview_panel.force_ocr_requested.connect(self._emit_force_ocr)
         self._preview_panel.open_output_requested.connect(self.open_output_requested.emit)
         self._preview_panel.reveal_output_requested.connect(self._emit_reveal_output)
+        self._preview_panel.apply_preset_requested.connect(self._on_apply_recommended_preset)
+        self._preview_panel.toast_requested.connect(self._emit_toast)
         self._right_stack.addWidget(self._preview_panel)  # index 1
 
         right_lay.addWidget(self._right_stack, 1)
@@ -620,6 +659,10 @@ class WorkbenchPage(QWidget):
     @property
     def preview_service(self) -> PreviewService:
         return self._preview_service
+
+    @property
+    def clear_failed_button(self) -> QPushButton:
+        return self._btn_clear_failed
 
     def is_empty_state(self) -> bool:
         return self._queue_model.rowCount() == 0
@@ -681,6 +724,7 @@ class WorkbenchPage(QWidget):
     def set_global_options(self, options: ConvertOptions) -> None:
         """Push global conversion config into the right-hand ``ConfigPanel``."""
         self._config_panel.set_options(options, emit=False)
+        self._preview_panel.set_current_preset(self._config_panel.get_options().preset)
 
     def get_global_options(self) -> ConvertOptions:
         """Return current global ``ConvertOptions`` (strictly without per-file ``page_range``)."""
@@ -1252,6 +1296,9 @@ class WorkbenchPage(QWidget):
         )
         self._btn_add_files.setIcon(get_icon("plus", 14, t.text_primary, theme=t))
         self._btn_add_folder.setIcon(get_icon("folder-open", 14, t.text_primary, theme=t))
+        self._toolbar.setStyleSheet(
+            "QFrame#QueueCompactToolbar QPushButton[variant=\"ghost\"] { padding: 3px 6px; }"
+        )
         self._right_pane.setStyleSheet(
             f"QFrame#WorkbenchRightPane {{"
             f" background-color: {t.bg_surface};"
@@ -1284,6 +1331,45 @@ class WorkbenchPage(QWidget):
         self._is_batch_running = False
         self._config_panel.set_converting(False, show_progress_bar=False)
         self._sync_view_state()
+        if removed:
+            self.items_removed.emit([it.item_id for it in removed])
+
+    def prompt_add_files(self) -> None:
+        """Open native file dialog to pick PDF files (triggered by Ctrl+O)."""
+        self._pick_files()
+
+    def prompt_add_folder(self) -> None:
+        """Open native folder dialog to recursively scan PDFs (triggered by Ctrl+Shift+O)."""
+        self._pick_folder()
+
+    def request_start_conversion(self) -> None:
+        """Start conversion from any active right-pane tab (triggered by Ctrl+Return)."""
+        if self._is_batch_running:
+            return
+        self._on_start_clicked()
+
+    def request_stop_conversion(self) -> None:
+        """Safely stop active batch conversion (triggered by Esc)."""
+        if self._is_batch_running:
+            self._on_stop_clicked()
+
+    def set_after_convert_action(self, action: str) -> None:
+        """Synchronize after-convert automation action from SettingsPage / MainWindow."""
+        self._config_panel.set_after_convert_action(action, emit=False)
+
+    def after_convert_action(self) -> str:
+        """Return active after-convert automation action key."""
+        return self._config_panel.after_convert_action()
+
+    def set_item_password(self, item_id: str, password: str) -> None:
+        """Synchronize accepted session password onto ``QueueItemState``."""
+        item = self._queue_model.item_by_id(item_id)
+        if item is not None:
+            item.password = password
+
+    def clear_failed_items(self) -> list[str]:
+        """Remove all FAILED / INVALID / CANCELLED items and return removed item_ids."""
+        return self._clear_failed_items()
 
     def set_right_tab(self, key: str) -> None:
         norm = "preview" if key == "preview" else "config"
@@ -1292,7 +1378,9 @@ class WorkbenchPage(QWidget):
 
     def set_batch_running(self, running: bool) -> None:
         self._is_batch_running = bool(running)
+        self._queue_view.set_batch_running(self._is_batch_running)
         self._config_panel.set_converting(self._is_batch_running, show_progress_bar=self._is_batch_running)
+        self._sync_view_state()
 
     def mark_item_queued(self, item_id: str) -> None:
         item = self._queue_model.item_by_id(item_id)
@@ -1355,14 +1443,26 @@ class WorkbenchPage(QWidget):
         total = len(items)
         empty = total == 0
         self._left_stack.setCurrentIndex(0 if empty else 1)
+        self._queue_view.set_batch_running(self._is_batch_running)
 
         locked_cnt = sum(1 for it in items if it.is_locked)
         done_cnt = sum(1 for it in items if it.status_key in ("DONE", "PARTIAL"))
+        abnormal_cnt = sum(
+            1 for it in items if it.status_key in ("FAILED", "INVALID", "CANCELLED")
+        )
+        empty_pages_cnt = sum(
+            1
+            for it in items
+            if it.is_empty_page_selection
+            and not it.is_locked
+            and it.status_key != "INVALID"
+        )
         convertible_cnt = sum(
             1
             for it in items
             if it.status_key in ("READY", "FAILED", "CANCELLED", "DONE", "PARTIAL")
             and not it.is_locked
+            and not it.is_empty_page_selection
         )
 
         # Stats badge
@@ -1375,12 +1475,14 @@ class WorkbenchPage(QWidget):
         self._queue_stats_badge.set_badge(" · ".join(parts), badge_tone)
 
         self._btn_clear_done.setVisible(done_cnt > 0 and not self._is_batch_running)
+        self._btn_clear_failed.setVisible(abnormal_cnt > 0 and not self._is_batch_running)
         self._btn_clear_all.setEnabled(total > 0 and not self._is_batch_running)
 
         self._config_panel.set_queue_summary(
             convertible_cnt,
             total,
             locked_count=locked_cnt,
+            empty_pages_count=empty_pages_cnt,
         )
 
     def _refresh_global_progress(self, active_item: Optional[QueueItemState]) -> None:
@@ -1413,6 +1515,30 @@ class WorkbenchPage(QWidget):
             show_progress_bar=True,
         )
 
+    def _on_global_options_changed(self, options: ConvertOptions) -> None:
+        self._preview_panel.set_current_preset(options.preset)
+        self.options_changed.emit(options)
+
+    def _on_after_convert_action_changed(self, action: str) -> None:
+        if self._config_manager is not None:
+            cfg_obj = getattr(self._config_manager, "config", None)
+            if cfg_obj is not None and hasattr(cfg_obj, "after_convert_action"):
+                try:
+                    cfg_obj.after_convert_action = action
+                    self._config_manager.save(cfg_obj)
+                except Exception:
+                    pass
+        self.after_convert_action_changed.emit(action)
+
+    def _on_apply_recommended_preset(self, preset_id: object) -> None:
+        if isinstance(preset_id, PresetId):
+            self._config_panel.select_preset(preset_id, emit=True)
+            self._preview_panel.set_current_preset(preset_id)
+
+    def _emit_toast(self, message: str, tone: str = "info") -> None:
+        if message:
+            self.toast_requested.emit(message, tone)
+
     def _on_queue_item_selected(self, item_id: str) -> None:
         item = self._queue_model.item_by_id(item_id) if item_id else None
         self._quick_bar.set_item(item)
@@ -1440,6 +1566,16 @@ class WorkbenchPage(QWidget):
                 self._quick_bar.set_item(None)
                 self._preview_panel.set_item(None)
             self._sync_view_state()
+            if removed is not None:
+                self.items_removed.emit([removed.item_id])
+            return
+
+        if action in ("move_up", "move_down"):
+            if self._is_batch_running or item.is_active:
+                return
+            delta = -1 if action == "move_up" else 1
+            if self._queue_model.move_item(item_id, delta):
+                self._queue_view.select_item_id(item_id)
             return
 
         if action == "preview":
@@ -1458,10 +1594,34 @@ class WorkbenchPage(QWidget):
                 self.open_output_requested.emit(out_path)
             return
 
+        if action == "open_source":
+            if item.file_path:
+                if self._has_receivers("open_source_requested(QString)"):
+                    self.open_source_requested.emit(item.file_path)
+                else:
+                    self.open_source_requested.emit(item.file_path)
+                    if self._has_receivers("open_output_requested(QString)"):
+                        self.open_output_requested.emit(item.file_path)
+            return
+
         if action == "reveal":
             out_path = (item.report.output_path if item.report else "") or item.output_path
-            if out_path:
-                self._emit_reveal_output(out_path)
+            has_done_out = item.status_key in ("DONE", "PARTIAL") and bool(out_path)
+            target_path = out_path if has_done_out else item.file_path
+            if target_path:
+                self._emit_reveal_output(target_path)
+            return
+
+        if action == "copy_path":
+            out_path = (item.report.output_path if item.report else "") or item.output_path
+            has_done_out = item.status_key in ("DONE", "PARTIAL") and bool(out_path)
+            target_path = out_path if has_done_out else item.file_path
+            if target_path:
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(target_path)
+                label = "输出文件路径" if has_done_out else "源 PDF 路径"
+                self._emit_toast(f"已复制{label}到剪贴板", "ok")
             return
 
         if action == "force_ocr":
@@ -1473,6 +1633,9 @@ class WorkbenchPage(QWidget):
             return
 
         if action == "retry":
+            if item.is_empty_page_selection:
+                self._emit_toast(f"「{item.file_name}」未选择页面，请至少勾选 1 页", "warn")
+                return
             spec = self._build_task_spec(item, force_ocr=False)
             self._is_batch_running = True
             self.mark_item_queued(item_id)
@@ -1494,10 +1657,12 @@ class WorkbenchPage(QWidget):
         item = self._queue_model.item_by_id(item_id)
         if item is None:
             return
+        item.explicit_empty_pages = False
         item.page_range = page_range
         item.selected_pages = list(selected_pages)
         self._queue_model.notify_item_changed(item_id)
         self._preview_panel.sync_item_selection(item_id, page_range, selected_pages)
+        self._sync_view_state()
 
     def _on_preview_page_selection_changed(
         self,
@@ -1508,10 +1673,12 @@ class WorkbenchPage(QWidget):
         item = self._queue_model.item_by_id(item_id)
         if item is None:
             return
+        item.explicit_empty_pages = bool(not page_range.strip() and len(selected_pages) == 0)
         item.page_range = page_range
         item.selected_pages = list(selected_pages)
         self._queue_model.notify_item_changed(item_id)
         self._quick_bar.sync_page_range_from_preview(item_id, page_range, selected_pages)
+        self._sync_view_state()
 
     def _on_quickbar_unlock_submitted(self, item_id: str, password: str) -> None:
         if password:
@@ -1549,9 +1716,20 @@ class WorkbenchPage(QWidget):
         )
 
     def _on_start_clicked(self) -> None:
+        all_items = self._queue_model.items()
+        if not all_items:
+            self._emit_toast("请先添加要转换的 PDF 文件", "warn")
+            return
+
         specs: list[QueueTaskSpec] = []
-        for it in self._queue_model.items():
+        empty_items: list[QueueItemState] = []
+        invalid_range_items: list[QueueItemState] = []
+
+        for it in all_items:
             if it.status_key in ("READY", "FAILED", "CANCELLED", "DONE", "PARTIAL") and not it.is_locked:
+                if it.is_empty_page_selection:
+                    empty_items.append(it)
+                    continue
                 # Validate selected pages for items with custom ranges
                 if it.page_range.strip() and it.page_count > 0:
                     try:
@@ -1559,11 +1737,30 @@ class WorkbenchPage(QWidget):
                         it.selected_pages = pages
                         it.page_range = format_page_range(pages, total_pages=it.page_count, collapse_all=True)
                     except PageRangeError:
+                        invalid_range_items.append(it)
                         continue
                 specs.append(self._build_task_spec(it, force_ocr=False))
 
         if not specs:
+            if empty_items:
+                self._emit_toast(
+                    f"「{empty_items[0].file_name}」未选择页面，请至少勾选 1 页",
+                    "warn",
+                )
+            elif invalid_range_items:
+                self._emit_toast(
+                    f"「{invalid_range_items[0].file_name}」页码范围格式有误，请检查",
+                    "err",
+                )
+            elif any(it.is_locked for it in all_items):
+                self._emit_toast("请先输入密码解锁加密 PDF 文件", "warn")
             return
+
+        if empty_items:
+            self._emit_toast(
+                f"已跳过未选页文件「{empty_items[0].file_name}」（请至少勾选 1 页）",
+                "warn",
+            )
 
         self._is_batch_running = True
         self._batch_total_items = len(specs)
@@ -1587,6 +1784,9 @@ class WorkbenchPage(QWidget):
         item = self._queue_model.item_by_id(item_id)
         if item is None or item.is_locked or item.status_key == "INVALID":
             return
+        if item.is_empty_page_selection:
+            self._emit_toast(f"「{item.file_name}」未选择页面，请至少勾选 1 页", "warn")
+            return
         spec = self._build_task_spec(item, force_ocr=True)
         self.retry_ocr_requested.emit(spec)
 
@@ -1599,12 +1799,34 @@ class WorkbenchPage(QWidget):
 
     def _has_receivers(self, signature: str) -> bool:
         try:
-            return self.isSignalConnected(QMetaMethod.fromSignature(signature.encode("utf-8")))
+            from PySide6.QtCore import SIGNAL
+
+            if self.receivers(SIGNAL(signature)) > 0:
+                return True
         except Exception:
-            return False
+            pass
+        try:
+            sig_name = signature.split("(", 1)[0].strip()
+            meta = self.metaObject()
+            for idx in range(meta.methodCount()):
+                method = meta.method(idx)
+                if bytes(method.name()).decode("utf-8", errors="ignore") == sig_name:
+                    return bool(self.isSignalConnected(method))
+        except Exception:
+            pass
+        return False
 
     def _clear_completed_items(self) -> None:
         removed = self._queue_model.clear_completed()
+        self._finalize_bulk_removed(removed)
+
+    def _clear_failed_items(self) -> list[str]:
+        removed = self._queue_model.clear_failed()
+        return self._finalize_bulk_removed(removed)
+
+    def _finalize_bulk_removed(self, removed: Sequence[QueueItemState]) -> list[str]:
+        if not removed:
+            return []
         for it in removed:
             self._preview_service.cancel_for_file(it.file_path)
             self._requested_queue_thumbs.discard(it.item_id)
@@ -1616,6 +1838,9 @@ class WorkbenchPage(QWidget):
             if first is not None:
                 self._queue_view.select_item_id(first.item_id)
         self._sync_view_state()
+        removed_ids = [it.item_id for it in removed]
+        self.items_removed.emit(removed_ids)
+        return removed_ids
 
     # ------------------------------------------------------------------
     # Queue Lazy Thumbnail Loading
