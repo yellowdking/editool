@@ -1216,3 +1216,266 @@ def test_after_convert_sync_report_copy_apply_preset_and_preview_ux(
     finally:
         wb.close()
         svc.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 9. V1.2 Book Body-Only Toggle, Preflight Recommendation & Skipped Summary
+# ---------------------------------------------------------------------------
+
+
+def test_v12_body_only_toggle_book_recommendation_and_skipped_summary(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from inkflow_pdf.core.config import ConfigManager
+    from inkflow_pdf.core.history import HistoryStore
+
+    pdf = _create_pdf(tmp_path / "scanned_book_sample.pdf", num_pages=6)
+    cfg_mgr = ConfigManager(tmp_path / "v12_ui_cfg.json")
+    hist_store = HistoryStore(tmp_path / "v12_ui_hist.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, config_manager=cfg_mgr, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    _pump()
+
+    try:
+        cfg_panel = wb.config_panel
+        prev_panel = wb.preview_panel
+
+        # 1. Defaults: body_only=False, body_only_keep_toc=False, child row hidden & disabled
+        init_opts = wb.get_global_options()
+        assert bool(getattr(init_opts, "body_only", False)) is False
+        assert bool(getattr(init_opts, "body_only_keep_toc", False)) is False
+        assert cfg_panel.body_only_checkbox.isChecked() is False
+        assert cfg_panel.body_only_sub_row.isVisible() is False
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is False
+        assert "专注正文" in cfg_panel.body_only_checkbox.text()
+        assert "保留目录页" in cfg_panel.body_only_keep_toc_checkbox.text()
+        assert cfg_panel.body_only_checkbox.toolTip() != ""
+
+        # 2. Bidirectional set_options / get_options & linked sub-switch visibility
+        emitted_opts: list[ConvertOptions] = []
+        wb.options_changed.connect(emitted_opts.append)
+
+        cfg_panel.body_only_checkbox.click()
+        _pump()
+        assert cfg_panel.body_only_sub_row.isVisible() is True
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is True
+        assert bool(getattr(wb.get_global_options(), "body_only", False)) is True
+        assert bool(getattr(wb.get_global_options(), "body_only_keep_toc", False)) is False
+        assert len(emitted_opts) == 1
+        assert bool(getattr(emitted_opts[-1], "body_only", False)) is True
+
+        # Check child checkbox width / zero horizontal clipping
+        for chk in (cfg_panel.body_only_checkbox, cfg_panel.body_only_keep_toc_checkbox):
+            assert chk.width() >= chk.sizeHint().width() - 2, (
+                f"Checkbox {chk.text()!r} clipped: width={chk.width()} < hint={chk.sizeHint().width()}"
+            )
+
+        cfg_panel.body_only_keep_toc_checkbox.click()
+        _pump()
+        assert bool(getattr(wb.get_global_options(), "body_only_keep_toc", False)) is True
+        assert len(emitted_opts) == 2
+
+        # Preset switches preserve body_only & body_only_keep_toc
+        cfg_panel.select_preset(PresetId.SCAN, emit=True)
+        _pump()
+        after_preset = wb.get_global_options()
+        assert after_preset.preset == PresetId.SCAN
+        assert bool(getattr(after_preset, "body_only", False)) is True
+        assert bool(getattr(after_preset, "body_only_keep_toc", False)) is True
+
+        # Reset back to False via set_global_options (no signal emission)
+        count_before = len(emitted_opts)
+        reset_opts = ConvertOptions()
+        setattr(reset_opts, "body_only", False)
+        setattr(reset_opts, "body_only_keep_toc", False)
+        wb.set_global_options(reset_opts)
+        _pump()
+        assert len(emitted_opts) == count_before
+        assert cfg_panel.body_only_checkbox.isChecked() is False
+        assert cfg_panel.body_only_sub_row.isVisible() is False
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is False
+
+        # 3. Preflight looks_like_book=False -> recommendation banner hidden
+        ids = wb.add_files([str(pdf)])
+        pf_normal = FilePreflight(
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            page_count=6,
+            doc_kind=DocKind.SCANNED,
+            scanned_pages=6,
+            recommended_preset=PresetId.SCAN,
+        )
+        setattr(pf_normal, "looks_like_book", False)
+        wb.update_item_preflight(ids[0], pf_normal)
+        wb.select_item(ids[0])
+        wb.set_right_tab("preview")
+        prev_panel.set_subtab("report")
+        _pump()
+        assert prev_panel.book_recommend_banner.isVisible() is False
+
+        # 4. Preflight looks_like_book=True & body_only=False -> gentle recommendation visible
+        pf_book = FilePreflight(
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            page_count=120,
+            doc_kind=DocKind.SCANNED,
+            scanned_pages=120,
+            recommended_preset=PresetId.SCAN,
+        )
+        setattr(pf_book, "looks_like_book", True)
+        wb.update_item_preflight(ids[0], pf_book)
+        _pump()
+        assert prev_panel.book_recommend_banner.isVisible() is True
+        assert prev_panel.enable_body_only_button.isVisible() is True
+        assert "一键开启专注正文" in prev_panel.enable_body_only_button.text()
+
+        # Click "一键开启专注正文" -> enables ConfigPanel, persists to ConfigManager, hides banner
+        toasts: list[tuple[str, str]] = []
+        wb.toast_requested.connect(lambda m, t: toasts.append((m, t)))
+        count_before = len(emitted_opts)
+        prev_panel.enable_body_only_button.click()
+        _pump()
+        assert cfg_panel.body_only_checkbox.isChecked() is True
+        assert cfg_panel.body_only_sub_row.isVisibleTo(cfg_panel) is True
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is True
+        assert bool(getattr(wb.get_global_options(), "body_only", False)) is True
+        assert len(emitted_opts) == count_before + 1
+        assert prev_panel.book_recommend_banner.isVisible() is False
+        assert any("专注正文" in m for m, _ in toasts)
+
+        # Persisted in ConfigManager if AppConfig supports body_only
+        reloaded = cfg_mgr.load()
+        if hasattr(reloaded, "body_only"):
+            assert reloaded.body_only is True
+
+        # Enable keep_toc and start conversion -> QueueTaskSpec carries both flags!
+        cfg_panel.body_only_keep_toc_checkbox.click()
+        _pump()
+        batches: list[list[QueueTaskSpec]] = []
+        wb.start_requested.connect(batches.append)
+        wb.request_start_conversion()
+        _pump()
+        assert len(batches) == 1
+        spec_opts = batches[0][0].options
+        assert spec_opts is not None
+        assert bool(getattr(spec_opts, "body_only", False)) is True
+        assert bool(getattr(spec_opts, "body_only_keep_toc", False)) is True
+
+        # 5. Completed quality report with skipped_non_body_pages == 0 vs > 0
+        rep_zero = ConvertReport(
+            task_id=ids[0],
+            source_path=str(pdf),
+            output_path=str(tmp_path / "scanned_book_sample.docx"),
+            status=QueueItemStatus.DONE,
+            total_pages=120,
+            converted_pages=120,
+            ocr_pages=120,
+            elapsed_sec=12.5,
+        )
+        setattr(rep_zero, "skipped_non_body_pages", 0)
+        wb.update_item_done(ids[0], rep_zero)
+        _pump()
+        assert prev_panel.skipped_non_body_tile.isVisible() is False
+        assert "已过滤非正文页" not in prev_panel.build_report_summary_text()
+
+        rep_skipped = ConvertReport(
+            task_id=ids[0],
+            source_path=str(pdf),
+            output_path=str(tmp_path / "scanned_book_sample.docx"),
+            status=QueueItemStatus.DONE,
+            total_pages=120,
+            converted_pages=106,
+            ocr_pages=106,
+            elapsed_sec=11.2,
+        )
+        setattr(rep_skipped, "skipped_non_body_pages", 14)
+        wb.update_item_done(ids[0], rep_skipped)
+        _pump()
+        assert prev_panel.skipped_non_body_tile.isVisible() is True
+        assert "14 页" in prev_panel.skipped_non_body_tile._val_lbl.text()
+        assert "已过滤非正文页：14 页" in prev_panel._rep_meta_lbl.text()
+        tile_qss = prev_panel.skipped_non_body_tile.styleSheet()
+        assert "QFrame#ReportSkippedNonBodyTile" in tile_qss
+        assert LIGHT_TOKENS.bg_elevated in tile_qss
+        assert LIGHT_TOKENS.border in tile_qss
+
+        prev_panel.copy_report_button.click()
+        clip_txt = QApplication.clipboard().text()
+        assert "已过滤非正文页：14 页" in clip_txt
+    finally:
+        wb.close()
+        svc.shutdown()
+
+    # 6. Dual-theme 1200x760 & 960x640 zero-clipping audit with new V1.2 controls visible
+    shell_svc = PreviewService()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        preview_service=shell_svc,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    try:
+        win.show()
+        wpage = win.workbench_page
+        pf_book2 = FilePreflight(
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            page_count=120,
+            doc_kind=DocKind.SCANNED,
+            scanned_pages=120,
+            recommended_preset=PresetId.SCAN,
+        )
+        setattr(pf_book2, "looks_like_book", True)
+        book_item = QueueItemState(
+            item_id="v12-book-1",
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            file_size=1_234_567,
+            page_count=120,
+            status=QueueItemStatus.READY,
+            preflight=pf_book2,
+        )
+        wpage.queue_model.add_items([book_item])
+        wpage._sync_view_state()
+        wpage.select_item("v12-book-1")
+
+        for theme_mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(theme_mode, force_emit=True)
+            for width, height in ((1200, 760), (960, 640)):
+                win.resize(width, height)
+                # Config tab with body_only=True (both main + child checkboxes visible)
+                wpage.config_panel.set_body_only(True, keep_toc=True, emit=False)
+                wpage.set_right_tab("config")
+                _pump(35)
+                tag = f"v12_{theme_mode.value}_{width}x{height}_config"
+                assert audit_layout_clipping(win, scene_label=tag) == []
+                _assert_no_clipped_controls(wpage, tag)
+                _assert_quickbar_zero_overlap(wpage, tag)
+                for chk in (
+                    wpage.config_panel.body_only_checkbox,
+                    wpage.config_panel.body_only_keep_toc_checkbox,
+                ):
+                    assert chk.width() >= chk.sizeHint().width() - 2, (
+                        f"[{tag}] Checkbox clipped: {chk.text()!r} w={chk.width()} < hint={chk.sizeHint().width()}"
+                    )
+
+                # Preview report tab with looks_like_book recommendation banner visible
+                wpage.config_panel.set_body_only(False, emit=True)
+                wpage.set_right_tab("preview")
+                wpage.preview_panel.set_subtab("report")
+                _pump(35)
+                tag_rec = f"v12_{theme_mode.value}_{width}x{height}_book_rec"
+                assert wpage.preview_panel.book_recommend_banner.isVisible() is True
+                assert audit_layout_clipping(win, scene_label=tag_rec) == []
+                _assert_no_clipped_controls(wpage, tag_rec)
+                _assert_quickbar_zero_overlap(wpage, tag_rec)
+    finally:
+        win.close()
+        win.cleanup()
