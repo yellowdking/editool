@@ -244,6 +244,12 @@ class ParagraphBlock:
     left_indent_pt: float = 0.0
     hanging_indent_pt: float = 0.0
     color_hex: str | None = None
+    tab_stops: list[tuple[float, str, str]] = field(default_factory=list)
+    tab_stop_right_pt: float = 0.0
+    tab_leader: str = ""
+    is_toc_entry: bool = False
+    is_toc_subtitle: bool = False
+    is_footnote: bool = False
     block_type: str = "paragraph"
 
 
@@ -290,8 +296,13 @@ class PageIR:
     page_index: int
     geometry: PageGeometry
     blocks: list[PageBlock] = field(default_factory=list)
-    source_kind: str = "native"  # "native" | "ocr" | "image_fallback"
+    source_kind: str = "native"  # "native" | "ocr" | "image_fallback" | "blank_scan"
     skew_angle_deg: float = 0.0
+    page_role: str = "body"
+    book_role: str = ""
+    header_text: str = ""
+    footer_text: str = ""
+    footer_page_num: str = ""
     warnings: list[str] = field(default_factory=list)
 
 
@@ -313,6 +324,7 @@ class ConvertStats:
     ocr_pages: int = 0
     fallback_pages: int = 0
     blank_pages: int = 0
+    skipped_non_body_pages: int = 0
     tables_detected: int = 0
     tables_merged: int = 0
     images_embedded: int = 0
