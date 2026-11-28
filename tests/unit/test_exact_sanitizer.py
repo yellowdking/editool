@@ -655,3 +655,266 @@ def test_strip_invalid_xml_chars_preserves_astral_cjk() -> None:
     cleaned, cnt = strip_invalid_xml_chars(sample)
     assert cnt == 7
     assert cleaned == "测试正常\t\n\r生僻字𠮷𠀀"
+
+
+def test_ooxml_sanitizer_page_bookmarks_internal_links_and_per_page_annotations(tmp_path: Path) -> None:
+    """Verify _page_N bookmarks, internal #_page_N jumps, and per-page proximal comment mounting."""
+    doc = docx.Document()
+    # Page 1
+    doc.add_paragraph("目录：点击跳转到第三页结论")
+    doc.add_paragraph("第一页正文内容段落。")
+    doc.add_page_break()
+    # Page 2
+    doc.add_paragraph("第二页技术架构详述。")
+    doc.add_page_break()
+    # Page 3
+    doc.add_paragraph("第三章 最终验收结论")
+    doc.add_paragraph("第三页底部总结段落。")
+
+    meta = PreprocessMeta(
+        original_page_count=3,
+        selected_pages=[0, 1, 2],
+        page_geometries=[
+            PageGeometry(page_index=0, source_page_index=0, width_pt=595, height_pt=842),
+            PageGeometry(page_index=1, source_page_index=1, width_pt=595, height_pt=842),
+            PageGeometry(page_index=2, source_page_index=2, width_pt=595, height_pt=842),
+        ],
+        links=[
+            LinkSpec(
+                page_index=0,
+                bbox=(60, 60, 260, 80),
+                uri="",
+                anchor_text="点击跳转到第三页结论",
+                link_type="internal",
+                target_page=2,
+            ),
+        ],
+        annotations=[
+            AnnotationSpec(
+                page_index=0,
+                author="审阅甲",
+                content="第一页目录批注说明",
+                bbox=(400, 100, 520, 130),
+            ),
+            AnnotationSpec(
+                page_index=2,
+                author="审阅丙",
+                content="第三页结论批注核验",
+                bbox=(400, 720, 520, 760),
+            ),
+        ],
+    )
+
+    out_path = tmp_path / "bookmarks_and_page_annots.docx"
+    rep = sanitize_and_finalize(doc, meta, ConvertOptions(), out_path)
+    assert rep.ok is True
+    assert rep.hyperlinks_injected == 1
+    assert rep.annotations_appended == 2
+
+    check_layer1_opc = _load_layer1_checker()
+    l1 = check_layer1_opc(out_path)
+    assert l1.passed, f"Layer 1 failed: {l1}"
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        root = etree.fromstring(zf.read("word/document.xml"))
+        body = root.find(f"{W}body")
+        assert body is not None
+
+        # 1. Verify _page_1, _page_2, _page_3 bookmarks with unique IDs and matching bookmarkEnd
+        bm_starts = root.findall(f".//{W}bookmarkStart")
+        bm_ends = root.findall(f".//{W}bookmarkEnd")
+        bm_names = {b.get(f"{W}name") for b in bm_starts}
+        assert {"_page_1", "_page_2", "_page_3"}.issubset(bm_names)
+        start_ids = [b.get(f"{W}id") for b in bm_starts]
+        end_ids = [b.get(f"{W}id") for b in bm_ends]
+        assert len(start_ids) == len(set(start_ids))
+        assert set(start_ids) == set(end_ids)
+
+        # 2. Verify internal hyperlink uses w:anchor="_page_3" without dangling r:id
+        int_links = [
+            hl for hl in root.findall(f".//{W}hyperlink") if hl.get(f"{W}anchor") == "_page_3"
+        ]
+        assert len(int_links) == 1
+        assert int_links[0].get(f"{R}id") is None
+        hl_txt = "".join(t.text or "" for t in int_links[0].findall(f".//{W}t"))
+        assert hl_txt == "点击跳转到第三页结论"
+
+        # 3. Verify Comment 0 sits on Page 1 (before _page_2) and Comment 1 sits on Page 3 (at/after _page_3)!
+        body_children = list(body)
+        idx_bm_p2 = next(
+            i for i, el in enumerate(body_children)
+            if any(b.get(f"{W}name") == "_page_2" for b in el.findall(f".//{W}bookmarkStart"))
+        )
+        idx_bm_p3 = next(
+            i for i, el in enumerate(body_children)
+            if any(b.get(f"{W}name") == "_page_3" for b in el.findall(f".//{W}bookmarkStart"))
+        )
+
+        comment_child_positions: dict[str, int] = {}
+        for i, el in enumerate(body_children):
+            for cref in el.findall(f".//{W}commentReference"):
+                cid = cref.get(f"{W}id")
+                if cid is not None:
+                    comment_child_positions[cid] = i
+
+        comments_root = etree.fromstring(zf.read("word/comments.xml"))
+        cid_by_text: dict[str, str] = {}
+        for c_el in comments_root.findall(f".//{W}comment"):
+            cid = c_el.get(f"{W}id", "")
+            ctxt = "".join(t.text or "" for t in c_el.findall(f".//{W}t"))
+            cid_by_text[ctxt] = cid
+
+        c1_id = cid_by_text["第一页目录批注说明"]
+        c3_id = cid_by_text["第三页结论批注核验"]
+        assert comment_child_positions[c1_id] < idx_bm_p2, "Page 1 comment must stay on Page 1"
+        assert comment_child_positions[c3_id] >= idx_bm_p3, "Page 3 comment must mount on Page 3"
+
+
+def test_exact_converter_rich_styles_column_split_and_smart_jpeg_compression(tmp_path: Path) -> None:
+    """Verify Exact mode superscript/subscript/highlight/strike, wide-gap split, cell vAlign/color, & smart JPEG."""
+    import numpy as np
+    from inkflow_pdf.engine.exact_converter import _append_fixed_layout_table
+    from inkflow_pdf.engine.ir import EnhancedCell, EnhancedTable
+
+    pdf = pymupdf.open()
+    p1 = pdf.new_page(width=595, height=842)
+
+    # 1. Superscript ("m" 12pt + raised "2" 7pt) & Subscript ("H" 12pt + lowered "2" 7pt + "O" 12pt)
+    p1.insert_text((60, 80), "Area m", fontsize=12)
+    p1.insert_text((103, 74), "2", fontsize=7)
+    p1.insert_text((140, 80), "Formula H", fontsize=12)
+    p1.insert_text((200, 84), "2", fontsize=7)
+    p1.insert_text((206, 80), "O", fontsize=12)
+
+    # 2. Inline highlight background box + PDF /Highlight annot + horizontal strikethrough line
+    p1.draw_rect(pymupdf.Rect(58, 108, 175, 126), fill=(1.0, 0.95, 0.60), width=0)
+    p1.insert_text((60, 121), "HighlightedCode", fontsize=11)
+
+    p1.insert_text((210, 121), "StrikethroughOldTerm", fontsize=11)
+    # Mid-height horizontal strikeout line across "StrikethroughOldTerm"
+    p1.draw_line((208, 117), (335, 117), color=(0.1, 0.1, 0.1), width=1.0)
+
+    # 3. Same-line wide-gap two-column text (> 2.0 * font_size gap) -> must split into 2 textboxes!
+    p1.insert_text((60, 165), "PartyA_LeftColumn", fontsize=11)
+    p1.insert_text((330, 165), "PartyB_RightColumn", fontsize=11)
+
+    # 4. Large 3000x2000 continuous-tone photo -> must downsample <= 2200px & encode as JPEG!
+    rng = np.random.default_rng(42)
+    photo_arr = rng.integers(30, 230, size=(2000, 3000, 3), dtype=np.uint8)
+    photo_buf = io.BytesIO()
+    Image.fromarray(photo_arr, mode="RGB").save(photo_buf, format="PNG")
+    p1.insert_image(pymupdf.Rect(60, 210, 420, 450), stream=photo_buf.getvalue())
+
+    # Page 2: Scanned noisy page (fallback when OCR unavailable -> must compress to JPEG!)
+    p2 = pdf.new_page(width=595, height=842)
+    scan_arr = rng.integers(180, 255, size=(1600, 1200, 3), dtype=np.uint8)
+    scan_buf = io.BytesIO()
+    Image.fromarray(scan_arr, mode="RGB").save(scan_buf, format="PNG")
+    raw_scan_png_size = len(scan_buf.getvalue())
+    p2.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=scan_buf.getvalue())
+
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    pre = PreprocessedDoc(
+        pdf_bytes=pdf_bytes,
+        meta=PreprocessMeta(
+            original_page_count=2,
+            selected_pages=[0, 1],
+            page_geometries=[
+                PageGeometry(page_index=0, source_page_index=0, width_pt=595, height_pt=842),
+                PageGeometry(page_index=1, source_page_index=1, width_pt=595, height_pt=842),
+            ],
+        ),
+        page_analyses=[
+            PageAnalysis(page_index=0, page_type=PageType.NATIVE, width_pt=595, height_pt=842),
+            PageAnalysis(page_index=1, page_type=PageType.SCANNED, width_pt=595, height_pt=842),
+        ],
+    )
+    opts = ConvertOptions(mode=ConvertMode.EXACT, ocr_mode=OCRMode.AUTO, keep_images=True)
+    doc, stats = convert_exact(pre, opts, NullOCRBackend())
+    assert stats.converted_pages == 2
+
+    # Also append an EnhancedTable exercising vAlign="center", color_hex, header_rows=2, has_inside_h=True
+    custom_cell_0 = EnhancedCell(row=0, col=0, text="指标名称", bold=True)
+    custom_cell_1 = EnhancedCell(row=1, col=0, text="-12.5%", bold=False)
+    setattr(custom_cell_1, "color_hex", "CC0000")
+    custom_tbl = EnhancedTable(
+        page_index=0,
+        bbox=(60, 480, 360, 560),
+        rows=2,
+        cols=1,
+        cells=[custom_cell_0, custom_cell_1],
+        col_widths_pt=[300.0],
+        has_borders=False,
+        is_three_line=False,
+        has_header_row=True,
+    )
+    setattr(custom_tbl, "header_rows", 1)
+    setattr(custom_tbl, "has_inside_h", True)
+    _append_fixed_layout_table(doc, custom_tbl, prefer_cjk="Microsoft YaHei")
+
+    out_path = tmp_path / "exact_v11_rich.docx"
+    rep = sanitize_and_finalize(doc, pre.meta, opts, out_path)
+    assert rep.ok is True
+    assert _load_layer1_checker()(out_path).passed
+
+    # DOCX with both 3000x2000 photo + 1600x1200 scan fallback must be compact (< 30% of combined raw PNGs!)
+    total_raw_png_bytes = len(photo_buf.getvalue()) + raw_scan_png_size
+    assert out_path.stat().st_size < total_raw_png_bytes * 0.25
+    assert out_path.stat().st_size < raw_scan_png_size * 0.45
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        root = etree.fromstring(zf.read("word/document.xml"))
+
+        # Verify superscript & subscript w:vertAlign + compensated base size (>= 22 half-pt, not tiny 14!)
+        vert_aligns = {va.get(f"{W}val") for va in root.findall(f".//{W}vertAlign")}
+        assert "superscript" in vert_aligns
+        assert "subscript" in vert_aligns
+        for r_el in root.findall(f".//{W}r"):
+            va = r_el.find(f"{W}rPr/{W}vertAlign")
+            if va is not None:
+                sz_el = r_el.find(f"{W}rPr/{W}sz")
+                assert sz_el is not None and int(sz_el.get(f"{W}val", "0")) >= 20
+
+        # Verify inline highlight w:shd & strikethrough w:strike
+        run_shds = [
+            s.get(f"{W}fill") for s in root.findall(f".//{W}rPr/{W}shd") if s.get(f"{W}fill")
+        ]
+        assert run_shds, "Expected inline w:rPr/w:shd highlight shading"
+        assert root.findall(f".//{W}rPr/{W}strike"), "Expected w:rPr/w:strike element"
+
+        # Verify PartyA_LeftColumn and PartyB_RightColumn were split into separate positioned textboxes
+        party_boxes_x: dict[str, int] = {}
+        for choice in root.findall(f".//{MC}Choice"):
+            txt = "".join(t.text or "" for t in choice.findall(f".//{W}t"))
+            pos_x = choice.find(f".//{WP}positionH/{WP}posOffset")
+            if pos_x is not None and pos_x.text:
+                if "PartyA_LeftColumn" in txt:
+                    assert "PartyB_RightColumn" not in txt, "Wide-gap columns must NOT glue into one box!"
+                    party_boxes_x["A"] = int(pos_x.text)
+                if "PartyB_RightColumn" in txt:
+                    party_boxes_x["B"] = int(pos_x.text)
+        assert "A" in party_boxes_x and "B" in party_boxes_x
+        assert (party_boxes_x["B"] - party_boxes_x["A"]) > int(200 * 12700)
+
+        # Verify table cell vAlign="center", red color_hex="CC0000", and insideH border
+        tbl_el = root.find(f".//{W}body/{W}tbl")
+        assert tbl_el is not None
+        assert tbl_el.find(f".//{W}tcPr/{W}vAlign[@{W}val='center']") is not None
+        assert tbl_el.find(f".//{W}rPr/{W}color[@{W}val='CC0000']") is not None
+        inside_h = tbl_el.find(f"{W}tblPr/{W}tblBorders/{W}insideH")
+        assert inside_h is not None and inside_h.get(f"{W}val") == "single"
+
+        # Verify embedded media downsampled <= 2200px, aspect ratio error < 0.2%, and encoded as JPEG
+        media_names = [n for n in zf.namelist() if n.startswith("word/media/")]
+        assert len(media_names) >= 2
+        assert any(n.lower().endswith((".jpg", ".jpeg")) for n in media_names)
+        for mn in media_names:
+            with Image.open(io.BytesIO(zf.read(mn))) as im:
+                w_px, h_px = im.size
+                assert max(w_px, h_px) <= 2200
+                if w_px > h_px:
+                    # 3000x2000 -> 1.5000 aspect ratio
+                    ar_err = abs((w_px / h_px) - 1.5) / 1.5
+                    assert ar_err < 0.002, f"Aspect ratio error {ar_err:.4%} >= 0.2%"

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFontMetrics
+from PySide6.QtGui import QFontMetrics, QKeyEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -398,7 +398,8 @@ class HistoryPage(QWidget):
         toolbar_lay.setSpacing(10)
 
         self._search_input = QLineEdit(toolbar)
-        self._search_input.setPlaceholderText("搜索文件名、源路径、输出路径或错误信息...")
+        self._search_input.setPlaceholderText("搜索文件名、源路径、输出路径或错误信息... (Ctrl+F)")
+        self._search_input.setToolTip("按文件名、路径或错误信息筛选转换历史 (Ctrl+F)")
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumWidth(240)
         self._search_input.textChanged.connect(self._on_search_changed)
@@ -470,6 +471,21 @@ class HistoryPage(QWidget):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def focus_search(self) -> None:
+        """Focus and select the history search box (invoked via Ctrl+F)."""
+        self._search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._search_input.selectAll()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if (
+            event.modifiers() == Qt.KeyboardModifier.ControlModifier
+            and event.key() == Qt.Key.Key_F
+        ):
+            self.focus_search()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def set_history_store(self, store: HistoryStore) -> None:
         self._store = store
