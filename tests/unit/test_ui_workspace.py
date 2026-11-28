@@ -25,8 +25,9 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QPoint, QRect, Qt
-from PySide6.QtGui import QFontDatabase, QImage
+from PySide6.QtCore import QCoreApplication, QEventLoop, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QFontDatabase, QImage, QWheelEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -52,13 +53,16 @@ from inkflow_pdf.core.models import (
     QueueItemStatus,
 )
 from inkflow_pdf.core.presets import PRESETS
+from inkflow_pdf.ui.capture_harness import audit_layout_clipping
 from inkflow_pdf.ui.contracts import (
     CAPTURE_SCENES,
+    PreviewKind,
     QueueItemState,
     QueueTaskSpec,
     ThemeMode,
     WorkbenchProtocol,
 )
+from inkflow_pdf.ui.main_window import MainWindow
 from inkflow_pdf.ui.pages.workbench_page import WorkbenchPage
 from inkflow_pdf.ui.preview_service import PreviewService
 from inkflow_pdf.ui.theme import DARK_TOKENS, LIGHT_TOKENS, ThemeManager
@@ -143,6 +147,48 @@ def _assert_no_clipped_controls(root: QWidget, context: str) -> None:
                 assert w >= text_w + 8, (
                     f"[{context}] text clipped on button {child.text()!r}: width={w} < text_w={text_w}"
                 )
+
+
+def _assert_quickbar_zero_overlap(wb: WorkbenchPage, context: str) -> None:
+    """Ensure SelectedItemQuickBar children never overlap or slice glyphs at compact widths."""
+    _pump(30)
+    qb = wb.quick_bar
+    if not qb.isVisible():
+        return
+    direct_children = [
+        c for c in qb.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly) if c.isVisible()
+    ]
+    qb_rect = qb.rect()
+    for i, c1 in enumerate(direct_children):
+        g1 = c1.geometry()
+        assert qb_rect.contains(g1.adjusted(1, 1, -1, -1)), (
+            f"[{context}] QuickBar child {c1.objectName() or type(c1).__name__} overflows bar: {g1} vs {qb_rect}"
+        )
+        for c2 in direct_children[i + 1 :]:
+            g2 = c2.geometry()
+            assert not g1.intersects(g2), (
+                f"[{context}] QuickBar children overlap: "
+                f"{c1.objectName() or type(c1).__name__}({g1}) vs "
+                f"{c2.objectName() or type(c2).__name__}({g2})"
+            )
+    for btn in (qb._btn_preview, qb._btn_unlock):
+        if btn.isVisible():
+            assert btn.width() >= btn.sizeHint().width(), (
+                f"[{context}] QuickBar button {btn.text()!r} squeezed: "
+                f"width={btn.width()} < sizeHint={btn.sizeHint().width()}"
+            )
+    if qb._range_badge.isVisible():
+        assert qb._range_badge.width() >= qb._range_badge.sizeHint().width(), (
+            f"[{context}] QuickBar range badge squeezed: "
+            f"width={qb._range_badge.width()} < sizeHint={qb._range_badge.sizeHint().width()}"
+        )
+    if qb._name_label.isVisible() and qb._name_label.text():
+        fm = qb._name_label.fontMetrics()
+        txt_w = fm.horizontalAdvance(qb._name_label.text())
+        assert qb._name_label.width() >= txt_w - 1, (
+            f"[{context}] QuickBar filename sliced mid-glyph {qb._name_label.text()!r}: "
+            f"label_w={qb._name_label.width()} < text_w={txt_w}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +568,9 @@ def test_config_panel_presets_and_advanced_options(qapp: QApplication) -> None:
 
 
 @pytest.mark.parametrize("scene_id", CAPTURE_SCENES)
-def test_all_capture_scenes_light_dark_and_zero_clipping(qapp: QApplication, scene_id: str) -> None:
+def test_all_capture_scenes_light_dark_and_zero_clipping(
+    qapp: QApplication, scene_id: str, tmp_path: Path
+) -> None:
     svc = PreviewService()
     wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
     wb.resize(1144, 760)
@@ -535,6 +583,7 @@ def test_all_capture_scenes_light_dark_and_zero_clipping(qapp: QApplication, sce
         assert not pm_light.isNull()
         assert pm_light.width() >= 1144 and pm_light.height() >= 760
         _assert_no_clipped_controls(wb, f"light_{scene_id}_1144x760")
+        assert audit_layout_clipping(wb, scene_label=f"light_{scene_id}_1144x760") == []
 
         # Switch live to Dark theme and re-verify
         wb.apply_theme(DARK_TOKENS)
@@ -542,11 +591,628 @@ def test_all_capture_scenes_light_dark_and_zero_clipping(qapp: QApplication, sce
         pm_dark = wb.grab()
         assert not pm_dark.isNull()
         _assert_no_clipped_controls(wb, f"dark_{scene_id}_1144x760")
+        assert audit_layout_clipping(wb, scene_label=f"dark_{scene_id}_1144x760") == []
 
         # Verify compact minimum window budget (960 - 56 = 904 x 640) also has zero clipping
         wb.resize(904, 640)
         _pump(40)
         _assert_no_clipped_controls(wb, f"dark_{scene_id}_904x640")
+        assert audit_layout_clipping(wb, scene_label=f"dark_{scene_id}_904x640") == []
+    finally:
+        wb.close()
+        svc.shutdown()
+
+    # Also verify full MainWindow shell at 1200x760 and 960x640 minimum window budget
+    from inkflow_pdf.core.config import ConfigManager
+    from inkflow_pdf.core.history import HistoryStore
+
+    cfg_mgr = ConfigManager(tmp_path / f"cfg_{scene_id}.json")
+    hist_store = HistoryStore(tmp_path / f"hist_{scene_id}.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+    shell_svc = PreviewService()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        preview_service=shell_svc,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    try:
+        win.resize(1200, 760)
+        win.show()
+        _pump(30)
+        if scene_id == "06_history":
+            win.set_current_page("history")
+            win.history_page.refresh()
+        else:
+            win.set_current_page("workbench")
+            win.workbench_page.apply_capture_state(scene_id)
+        _pump(40)
+        assert audit_layout_clipping(win, scene_label=f"win_light_{scene_id}_1200x760") == []
+
+        win.resize(960, 640)
+        _pump(40)
+        assert audit_layout_clipping(win, scene_label=f"win_light_{scene_id}_960x640") == []
+        if scene_id != "06_history":
+            _assert_quickbar_zero_overlap(win.workbench_page, f"win_light_{scene_id}_960x640")
+            # Also explicitly switch right tab to preview at 960x640 to test narrowest queue pane!
+            win.workbench_page.set_right_tab("preview")
+            _pump(30)
+            _assert_quickbar_zero_overlap(win.workbench_page, f"win_light_{scene_id}_960x640_preview_tab")
+
+        theme_mgr.set_theme(ThemeMode.DARK, force_emit=True)
+        _pump(40)
+        assert audit_layout_clipping(win, scene_label=f"win_dark_{scene_id}_960x640") == []
+        if scene_id != "06_history":
+            _assert_quickbar_zero_overlap(win.workbench_page, f"win_dark_{scene_id}_960x640")
+    finally:
+        win.close()
+        win.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 6. V1.1 Empty Page Selection Guard (explicit_empty_pages)
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_empty_pages_guard_and_recovery(qapp: QApplication, tmp_path: Path) -> None:
+    pdf_a = _create_pdf(tmp_path / "empty_guard_a.pdf", num_pages=5)
+    pdf_b = _create_pdf(tmp_path / "empty_guard_b.pdf", num_pages=3)
+
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+
+    try:
+        ids = wb.add_files([str(pdf_a), str(pdf_b)])
+        wb.update_item_preflight(
+            ids[0],
+            FilePreflight(file_path=str(pdf_a), page_count=5, doc_kind=DocKind.NATIVE),
+        )
+        wb.update_item_preflight(
+            ids[1],
+            FilePreflight(file_path=str(pdf_b), page_count=3, doc_kind=DocKind.NATIVE),
+        )
+
+        started: list[list[QueueTaskSpec]] = []
+        toasts: list[tuple[str, str]] = []
+        wb.start_requested.connect(started.append)
+        wb.toast_requested.connect(lambda msg, tone: toasts.append((msg, tone)))
+
+        # Remove second item first to test single-file empty-page block
+        wb._on_queue_action(ids[1], "remove")
+        wb.select_item(ids[0])
+        wb.set_right_tab("preview")
+        _pump()
+
+        # Clear all pages -> explicit_empty_pages becomes True
+        wb.preview_panel._on_clear_selection()
+        _pump()
+        item_a = wb.get_item(ids[0])
+        assert item_a is not None
+        assert item_a.explicit_empty_pages is True
+        assert item_a.is_empty_page_selection is True
+        assert item_a.selected_pages == []
+        # Verify to_task_spec never turns explicit empty into None ("all pages")
+        spec_empty = item_a.to_task_spec(ConvertOptions())
+        assert spec_empty.explicit_empty_pages is True
+        assert spec_empty.options is not None and spec_empty.options.selected_pages == []
+
+        # CTA disabled with friendly prompt, and request_start_conversion emits toast & blocks start
+        assert wb.config_panel.cta_button.isEnabled() is False
+        assert "请至少勾选 1 页" in wb.config_panel.cta_button.text()
+        wb.request_start_conversion()
+        assert started == []
+        assert any("请至少勾选 1 页" in m for m, _t in toasts)
+
+        # Force OCR & Retry are also blocked when 0 pages selected
+        toasts.clear()
+        wb._emit_force_ocr(ids[0])
+        assert any("请至少勾选 1 页" in m for m, _t in toasts)
+
+        # Re-add doc_b, switch selection away and back -> doc_a stays 0/5 (never silently re-checks all!)
+        ids_b = wb.add_files([str(pdf_b)])
+        wb.update_item_preflight(
+            ids_b[0],
+            FilePreflight(file_path=str(pdf_b), page_count=3, doc_kind=DocKind.NATIVE),
+        )
+        wb.select_item(ids_b[0])
+        _pump()
+        wb.select_item(ids[0])
+        _pump()
+        assert wb.preview_panel.thumb_model.checked_pages_sorted() == []
+        assert "0/5" in wb.quick_bar._range_badge.text()
+
+        # Recovery 1: Toggling page 3 clears explicit_empty_pages automatically
+        wb.preview_panel.thumb_list.page_toggled.emit(3)
+        _pump()
+        assert item_a.explicit_empty_pages is False
+        assert item_a.selected_pages == [3]
+        assert item_a.page_range == "3"
+
+        # Clear again, then Recovery 2: Typing page range in QuickBar clears explicit_empty_pages
+        wb.preview_panel._on_clear_selection()
+        _pump()
+        assert item_a.explicit_empty_pages is True
+        wb.quick_bar.page_range_edit.setText("2-4")
+        _pump()
+        assert item_a.explicit_empty_pages is False
+        assert item_a.selected_pages == [2, 3, 4]
+
+        # Cross-tab start conversion via Ctrl+Return method works directly from preview tab!
+        wb.set_right_tab("preview")
+        wb.request_start_conversion()
+        assert len(started) == 1
+        assert len(started[0]) == 2
+        by_id = {s.item_id: s for s in started[0]}
+        assert by_id[ids[0]].selected_pages == [2, 3, 4]
+        assert by_id[ids_b[0]].selected_pages == [1, 2, 3]
+
+        # Stop conversion via Esc method emits cancel_requested("")
+        cancels: list[str] = []
+        wb.cancel_requested.connect(cancels.append)
+        wb.request_stop_conversion()
+        assert cancels == [""]
+    finally:
+        wb.close()
+        svc.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 7. Context Menu, Clipboard Copy, Queue Keyboard Stream & Dynamic Clear-Failed
+# ---------------------------------------------------------------------------
+
+
+def test_context_menu_keyboard_stream_reorder_and_clear_failed(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    p1 = _create_pdf(tmp_path / "one.pdf", num_pages=2)
+    p2 = _create_pdf(tmp_path / "two.pdf", num_pages=2)
+    p3 = _create_pdf(tmp_path / "three.pdf", num_pages=2)
+    out_docx = tmp_path / "one.docx"
+    out_docx.write_bytes(b"docx-content")
+
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    wb.activateWindow()
+    _pump()
+
+    try:
+        ids = wb.add_files([str(p1), str(p2), str(p3)])
+        for iid, path in zip(ids, (p1, p2, p3)):
+            wb.update_item_preflight(
+                iid,
+                FilePreflight(file_path=str(path), page_count=2, doc_kind=DocKind.NATIVE),
+            )
+
+        # Clear-failed button hidden when no abnormal items exist
+        assert wb.clear_failed_button.isVisible() is False
+
+        # Signals capture
+        opened_outputs: list[str] = []
+        opened_sources: list[str] = []
+        revealed_paths: list[str] = []
+        removed_batches: list[list[str]] = []
+        unlock_dialogs: list[tuple[str, str]] = []
+        toasts: list[tuple[str, str]] = []
+
+        wb.open_output_requested.connect(opened_outputs.append)
+        wb.open_source_requested.connect(opened_sources.append)
+        wb.reveal_output_requested.connect(revealed_paths.append)
+        wb.items_removed.connect(removed_batches.append)
+        wb.unlock_dialog_requested.connect(lambda iid, fp: unlock_dialogs.append((iid, fp)))
+        wb.toast_requested.connect(lambda m, t: toasts.append((m, t)))
+
+        # Context menu on READY item (ids[1], middle row):
+        item2 = wb.get_item(ids[1])
+        assert item2 is not None
+        menu_light = wb.queue_view.build_context_menu(item2)
+        assert LIGHT_TOKENS.bg_surface in menu_light.styleSheet()
+        act_by_key = {a.data(): a for a in menu_light.actions() if a.data()}
+        expected_keys = {
+            "open_word",
+            "open_source",
+            "reveal",
+            "copy_path",
+            "preview",
+            "report",
+            "force_ocr",
+            "move_up",
+            "move_down",
+            "remove",
+        }
+        assert expected_keys.issubset(set(act_by_key.keys()))
+        assert act_by_key["open_word"].isEnabled() is False
+        assert act_by_key["open_source"].isEnabled() is True
+        assert act_by_key["move_up"].isEnabled() is True
+        assert act_by_key["move_down"].isEnabled() is True
+
+        # Copy path on READY item copies source PDF path & emits toast
+        act_by_key["copy_path"].trigger()
+        assert QApplication.clipboard().text() == str(p2)
+        assert any("源 PDF" in m for m, _ in toasts)
+
+        # Reveal on READY item reveals source PDF path
+        act_by_key["reveal"].trigger()
+        assert revealed_paths[-1] == str(p2)
+
+        # Open source PDF emits open_source_requested
+        act_by_key["open_source"].trigger()
+        assert opened_sources == [str(p2)]
+
+        # Mark item 1 as DONE and check context menu in Dark theme
+        wb.apply_theme(DARK_TOKENS)
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(p1),
+                output_path=str(out_docx),
+                status=QueueItemStatus.DONE,
+                total_pages=2,
+                converted_pages=2,
+            ),
+        )
+        item1 = wb.get_item(ids[0])
+        assert item1 is not None
+        menu_dark = wb.queue_view.build_context_menu(item1)
+        assert DARK_TOKENS.bg_surface in menu_dark.styleSheet()
+        dark_acts = {a.data(): a for a in menu_dark.actions() if a.data()}
+        assert dark_acts["open_word"].isEnabled() is True
+        assert dark_acts["move_up"].isEnabled() is False  # top row cannot move up
+        dark_acts["copy_path"].trigger()
+        assert QApplication.clipboard().text() == str(out_docx)
+        dark_acts["reveal"].trigger()
+        assert revealed_paths[-1] == str(out_docx)
+
+        # Queue keyboard reordering: Alt+Up / Alt+Down on QueueListView
+        wb.select_item(ids[1])
+        wb.queue_view.setFocus()
+        _pump()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier)
+        _pump()
+        assert [it.item_id for it in wb.get_items()] == [ids[1], ids[0], ids[2]]
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        _pump()
+        assert [it.item_id for it in wb.get_items()] == [ids[0], ids[1], ids[2]]
+
+        # Input focus guard: pressing Delete / Backspace / Alt+Up inside PerFilePageRangeEdit
+        # MUST edit text and NEVER delete or reorder queue items!
+        wb.select_item(ids[1])
+        wb.quick_bar.page_range_edit.setFocus()
+        wb.quick_bar.page_range_edit.setText("1-2")
+        _pump()
+        QTest.keyClick(wb.quick_bar.page_range_edit, Qt.Key.Key_Backspace)
+        QTest.keyClick(
+            wb.quick_bar.page_range_edit, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier
+        )
+        _pump()
+        assert len(wb.get_items()) == 3
+        assert [it.item_id for it in wb.get_items()] == [ids[0], ids[1], ids[2]]
+
+        # Return key default actions: DONE -> open_word, READY -> preview, LOCKED -> unlock
+        wb.select_item(ids[0])
+        wb.queue_view.setFocus()
+        _pump()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Return)
+        assert opened_outputs[-1] == str(out_docx)
+
+        wb.set_right_tab("config")
+        wb.select_item(ids[1])
+        wb.queue_view.setFocus()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Return)
+        assert wb.current_right_tab() == "preview"
+
+        # Wrong password clears stale password on QueueItemState; Return triggers unlock dialog
+        wb.submit_password(ids[2], "wrong-pw")
+        assert wb.get_item(ids[2]).password == "wrong-pw"
+        wb.update_item_preflight(
+            ids[2],
+            FilePreflight(
+                file_path=str(p3),
+                doc_kind=DocKind.ENCRYPTED,
+                is_encrypted=True,
+                needs_password=True,
+                password_accepted=False,
+                error_code=ErrorCode.ERR_WRONG_PASSWORD,
+            ),
+        )
+        assert wb.get_item(ids[2]).password == ""
+        wb.select_item(ids[2])
+        wb.queue_view.setFocus()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Return)
+        assert unlock_dialogs == [(ids[2], str(p3))]
+
+        # Delete key removes selected item and emits items_removed([ids[2]])
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Delete)
+        _pump()
+        assert wb.get_item(ids[2]) is None
+        assert removed_batches[-1] == [ids[2]]
+
+        # Dynamic Clear-Failed button appears when item fails, and removes all abnormal items
+        wb.update_item_done(
+            ids[1],
+            ConvertReport(
+                task_id=ids[1],
+                source_path=str(p2),
+                status=QueueItemStatus.FAILED,
+                error_code=ErrorCode.ERR_INVALID_PDF,
+                error_message="损坏样本",
+            ),
+        )
+        _pump()
+        assert wb.clear_failed_button.isVisible() is True
+        wb.clear_failed_button.click()
+        _pump()
+        assert wb.get_item(ids[1]) is None
+        assert removed_batches[-1] == [ids[1]]
+        assert wb.clear_failed_button.isVisible() is False
+    finally:
+        wb.close()
+        svc.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 8. After-Convert Action Sync, Copy Report Summary, Apply Preset & Smooth Preview
+# ---------------------------------------------------------------------------
+
+
+def test_after_convert_sync_report_copy_apply_preset_and_preview_ux(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    pdf = _create_pdf(tmp_path / "ux_preview.pdf", num_pages=6)
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    wb.activateWindow()
+    _pump()
+
+    try:
+        # 1. ConfigPanel QSS integer px check & after_convert_action bidirectional sync
+        for card in wb.config_panel._mode_cards.values():
+            assert "11.5px" not in card._sub_lbl.styleSheet()
+            assert "12px" in card._sub_lbl.styleSheet()
+
+        after_events: list[str] = []
+        wb.after_convert_action_changed.connect(after_events.append)
+        assert wb.after_convert_action() == "none"
+
+        combo = wb.config_panel.after_convert_combo
+        idx_single = combo.findData("open_word_single")
+        assert idx_single >= 0
+        combo.setCurrentIndex(idx_single)
+        assert after_events == ["open_word_single"]
+        assert wb.after_convert_action() == "open_word_single"
+
+        # Programmatic sync from SettingsPage/MainWindow does not re-emit loop
+        wb.set_after_convert_action("open_dir")
+        assert wb.after_convert_action() == "open_dir"
+        assert combo.currentData() == "open_dir"
+        assert after_events == ["open_word_single"]
+
+        # 2. Preflight state: Copy report summary + One-click apply recommended preset
+        ids = wb.add_files([str(pdf)])
+        wb.update_item_preflight(
+            ids[0],
+            FilePreflight(
+                file_path=str(pdf),
+                file_name="ux_preview.pdf",
+                page_count=6,
+                doc_kind=DocKind.SCANNED,
+                scanned_pages=6,
+                recommended_preset=PresetId.SCAN,
+                warnings=["第 2 页为低对比度扫描页"],
+            ),
+        )
+        wb.select_item(ids[0])
+        wb.set_right_tab("preview")
+        wb.preview_panel.set_subtab("report")
+        _pump()
+
+        toasts: list[tuple[str, str]] = []
+        wb.toast_requested.connect(lambda m, t: toasts.append((m, t)))
+
+        assert wb.preview_panel.copy_report_button.isVisible() is True
+        assert wb.preview_panel.apply_preset_button.isVisible() is True
+
+        # Copy preflight report summary
+        wb.preview_panel.copy_report_button.click()
+        pf_clip = QApplication.clipboard().text()
+        assert "ux_preview.pdf" in pf_clip
+        assert "扫描件 OCR" in pf_clip
+        assert "第 2 页为低对比度扫描页" in pf_clip
+        assert any("已复制质量体检摘要" in m for m, _ in toasts)
+
+        # Click "一键套用推荐预设" -> switches ConfigPanel to PresetId.SCAN!
+        assert wb.get_global_options().preset == PresetId.GENERAL
+        wb.preview_panel.apply_preset_button.click()
+        _pump()
+        assert wb.get_global_options().preset == PresetId.SCAN
+        assert wb.get_global_options().ocr_mode == OCRMode.FORCE
+
+        # Failed state report copy
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(pdf),
+                status=QueueItemStatus.FAILED,
+                error_code=ErrorCode.ERR_WORKER_CRASH,
+                error_message="模拟子进程异常中断",
+                elapsed_sec=0.5,
+            ),
+        )
+        _pump()
+        assert wb.preview_panel.apply_preset_button.isVisible() is False
+        wb.preview_panel.copy_report_button.click()
+        fail_clip = QApplication.clipboard().text()
+        assert "转换失败" in fail_clip and "模拟子进程异常中断" in fail_clip
+
+        # Completed state report copy
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(pdf),
+                output_path=str(tmp_path / "ux_preview.docx"),
+                status=QueueItemStatus.DONE,
+                total_pages=6,
+                converted_pages=6,
+                tables_detected=4,
+                tables_merged=1,
+                ocr_pages=6,
+                elapsed_sec=3.2,
+                warnings=["第 5 页倾斜已自动校正"],
+            ),
+        )
+        _pump()
+        wb.preview_panel.copy_report_button.click()
+        done_clip = QApplication.clipboard().text()
+        assert "转换完成" in done_clip
+        assert "表格 4 个" in done_clip
+        assert "第 5 页倾斜已自动校正" in done_clip
+
+        # 3. Preview canvas: rapid page flip cancels previous CANVAS request & prefetches page+1
+        wb.preview_panel.set_subtab("pages")
+        _pump()
+
+        cancelled_reqs: list[str] = []
+        requested_calls: list[tuple[int, PreviewKind, Any]] = []
+        orig_cancel = svc.cancel_request
+        orig_request = svc.request_page
+
+        def _spy_cancel(req_id: str) -> bool:
+            cancelled_reqs.append(req_id)
+            return orig_cancel(req_id)
+
+        def _spy_request(
+            file_path: str | Path,
+            page_index: int = 0,
+            *,
+            kind: PreviewKind = PreviewKind.QUEUE_THUMB,
+            max_edge: Any = None,
+            password: str = "",
+            priority: Any = None,
+        ) -> str:
+            requested_calls.append((int(page_index), kind, priority))
+            return orig_request(
+                file_path,
+                page_index,
+                kind=kind,
+                max_edge=max_edge,
+                password=password,
+                priority=priority,
+            )
+
+        svc.cancel_request = _spy_cancel  # type: ignore[method-assign]
+        svc.request_page = _spy_request  # type: ignore[method-assign]
+        try:
+            svc.clear_cache()
+            wb.preview_panel.jump_to_page(2)
+            first_req_id = wb.preview_panel._active_canvas_req_id
+            assert first_req_id != ""
+            # Rapidly flip to page 4 before page 2 finishes
+            wb.preview_panel.jump_to_page(4)
+            assert first_req_id in cancelled_reqs
+
+            # Wait for page 4 (index 3) to render -> verifies low-priority prefetch of page 5 (index 4)!
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                _pump(25)
+                if any(
+                    p_idx == 4 and k == PreviewKind.CANVAS and prio == 25
+                    for p_idx, k, prio in requested_calls
+                ):
+                    break
+            assert any(
+                p_idx == 4 and k == PreviewKind.CANVAS and prio == 25
+                for p_idx, k, prio in requested_calls
+            )
+        finally:
+            svc.cancel_request = orig_cancel  # type: ignore[method-assign]
+            svc.request_page = orig_request  # type: ignore[method-assign]
+
+        # 4. 50ms resizeEvent debounce coalescing check
+        img = svc.render_page_sync(pdf, 0, kind=PreviewKind.CANVAS)
+        wb.preview_panel.jump_to_page(1)
+        wb.preview_panel.inject_rendered_pages(canvas_page_index=0, canvas_image=img)
+        wb.preview_panel._set_fit_width()
+
+        scale_calls = 0
+        orig_apply_pm = wb.preview_panel._apply_canvas_pixmap
+
+        def _counted_apply() -> None:
+            nonlocal scale_calls
+            scale_calls += 1
+            orig_apply_pm()
+
+        wb.preview_panel._apply_canvas_pixmap = _counted_apply  # type: ignore[method-assign]
+        try:
+            for w_step in (460, 480, 500, 520, 540):
+                wb.preview_panel.resize(w_step, 680)
+            # Immediately after burst, timer is active and 0 synchronous re-scales ran!
+            assert wb.preview_panel.resize_debounce_timer.interval() == 50
+            assert wb.preview_panel.resize_debounce_timer.isActive() is True
+            assert scale_calls == 0
+            # Wait > 50ms for single coalesced rescale
+            time.sleep(0.08)
+            _pump(40)
+            assert scale_calls == 1
+        finally:
+            wb.preview_panel._apply_canvas_pixmap = orig_apply_pm  # type: ignore[method-assign]
+
+        # 5. Keyboard navigation, Ctrl++/Ctrl+-/Ctrl+0, Ctrl+Wheel zoom, and page-input focus guard
+        wb.preview_panel.jump_to_page(2)
+        wb.preview_panel.setFocus()
+        _pump()
+
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_Right)
+        assert wb.preview_panel.active_page == 3
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_PageDown)
+        assert wb.preview_panel.active_page == 4
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_Left)
+        assert wb.preview_panel.active_page == 3
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_PageUp)
+        assert wb.preview_panel.active_page == 2
+
+        # Focus guard on PreviewPageInput: Left/Right moves cursor, NEVER flips pages!
+        wb.preview_panel._page_num_edit.setFocus()
+        _pump()
+        QTest.keyClick(wb.preview_panel._page_num_edit, Qt.Key.Key_Right)
+        QTest.keyClick(wb.preview_panel._page_num_edit, Qt.Key.Key_Left)
+        assert wb.preview_panel.active_page == 2
+
+        # Return focus to canvas scroll & test Ctrl++/Ctrl+-/Ctrl+0 + Ctrl+Wheel
+        wb.preview_panel._canvas_scroll.setFocus()
+        _pump()
+        QTest.keyClick(wb.preview_panel._canvas_scroll, Qt.Key.Key_Equal, Qt.KeyboardModifier.ControlModifier)
+        assert wb.preview_panel.is_fit_width is False
+        assert wb.preview_panel.zoom_factor == pytest.approx(1.2)
+
+        QTest.keyClick(wb.preview_panel._canvas_scroll, Qt.Key.Key_Minus, Qt.KeyboardModifier.ControlModifier)
+        assert wb.preview_panel.zoom_factor == pytest.approx(1.0)
+
+        wheel_up = QWheelEvent(
+            QPointF(100, 100),
+            QPointF(100, 100),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.ControlModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QCoreApplication.sendEvent(wb.preview_panel._canvas_scroll.viewport(), wheel_up)
+        assert wb.preview_panel.zoom_factor == pytest.approx(1.1)
+
+        QTest.keyClick(wb.preview_panel._canvas_scroll, Qt.Key.Key_0, Qt.KeyboardModifier.ControlModifier)
+        assert wb.preview_panel.is_fit_width is True
     finally:
         wb.close()
         svc.shutdown()
