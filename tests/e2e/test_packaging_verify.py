@@ -1,27 +1,38 @@
-"""E2E verification for the Windows portable PyInstaller release archive of EdiTool.
+"""E2E verification for the Windows single-file PyInstaller v1.1 release suite of EdiTool.
 
 Gates enforced:
-- ``dist/EdiTool-win64-portable.zip`` exists, valid ZIP, size <= 120 MB (120 MiB).
-- Contains ``EdiTool.exe``, ``pdfium.dll``, and WinRT OCR binaries; strictly
-  excludes ``opencv_videoio_ffmpeg*.dll`` and banned Qt/ONNX bloat.
-- Extracted into a clean isolated temp folder with scrubbed environment (zero ``.venv``
-  pollution) and run from outside the repo:
-  1) ``EdiTool.exe --smoke-test`` exits 0 with zero crash/zombies and writes no
-     user data into the portable install folder.
-  2) ``EdiTool.exe convert <T01_cn_report.pdf> -o <tmp_out>`` exits 0 and produces
-     a valid ``.docx`` verified via ``python-docx`` to contain the original Chinese text.
+- ``dist/EdiTool-windows-x64.exe``, ``dist/EdiTool-windows-x64.zip``, and
+  ``dist/SHA256SUMS.txt`` exist, match lowercase SHA-256 (UTF-8 without BOM),
+  and are strictly ``<= 100 MiB``.
+- ``EdiTool-windows-x64.exe`` embeds valid Windows PE ``VSVersionInfo`` (``1.1.0`` /
+  ``EdiTool``) and ``RT_GROUP_ICON`` multi-size icon resources.
+- PyInstaller ``CArchive`` + embedded ``PYZ`` TOC contains ``pdfium.dll``, ``winrt``
+  OCR binaries, and required Qt plugins while strictly excluding ``cv2``, ``pdf2docx``,
+  ``fontTools``, ``opencv_videoio_ffmpeg*.dll``, and banned Qt/ONNX bloat.
+- Copied into a clean isolated temp folder outside the repo with scrubbed environment
+  (zero ``.venv`` pollution) and isolated ``TEMP``/``TMP``:
+  1) ``EdiTool.exe --version`` -> ``EdiTool 1.1.0``, exit 0, zero ``_MEI*`` leak.
+  2) ``EdiTool.exe --smoke-test`` -> exit 0, zero crash/zombies, zero install-dir
+     pollution, zero ``%TEMP%\\_MEI*`` leak.
+  3) ``EdiTool.exe convert <T01_cn_report.pdf> -o <tmp_out> --mode <flowing|exact>`` ->
+     exit 0, valid Layer-1 OPC ``.docx`` with original Chinese text, zero ``.tmp``
+     leftovers, zero zombies, and **zero ``%TEMP%\\_MEI*`` leak**.
 """
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import fnmatch
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -35,14 +46,17 @@ from tests.e2e.test_gui_smoke_and_capture import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DIST_DIR = PROJECT_ROOT / "dist"
-PORTABLE_ZIP = DIST_DIR / "EdiTool-win64-portable.zip"
+RELEASE_EXE = DIST_DIR / "EdiTool-windows-x64.exe"
+RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-MAX_PORTABLE_ZIP_BYTES = 120 * 1024 * 1024  # 120 MiB (matches PowerShell 120MB)
+MAX_RELEASE_ASSET_BYTES = 100 * 1024 * 1024  # 100 MiB hard gate
+MIN_RELEASE_ASSET_BYTES = 15 * 1024 * 1024  # sanity lower bound
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-FORBIDDEN_ARCHIVE_PATTERNS: tuple[str, ...] = (
-    "opencv_videoio_ffmpeg*.dll",
+FORBIDDEN_CARCHIVE_PATTERNS: tuple[str, ...] = (
+    "opencv_videoio_ffmpeg*",
+    "cv2.*",
     "qt6webengine*.dll",
     "qt6qml*.dll",
     "qt6quick*.dll",
@@ -50,16 +64,25 @@ FORBIDDEN_ARCHIVE_PATTERNS: tuple[str, ...] = (
     "qt6sql*.dll",
     "qt6svg*.dll",
     "onnxruntime*.dll",
+    "_imagingft*",
+    "_imagingtk*",
 )
 
 
 # ---------------------------------------------------------------------------
-# Environment & Fixture Helpers
+# Environment, %TEMP%\_MEI* Leak Detector & Fixture Helpers
 # ---------------------------------------------------------------------------
 
 
-def _scrubbed_portable_env(app_data_dir: Path, *, headless: bool = False) -> dict[str, str]:
-    """Create a clean Windows environment with zero .venv / PYTHONPATH contamination."""
+def _scrubbed_onefile_env(
+    app_data_dir: Path,
+    isolated_temp_dir: Path,
+    *,
+    headless: bool = False,
+) -> dict[str, str]:
+    """Create a clean Windows environment with zero .venv / PYTHONPATH contamination
+    and dedicated TEMP/TMP directory for deterministic _MEI* leak auditing."""
+    isolated_temp_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     for var in (
         "VIRTUAL_ENV",
@@ -71,7 +94,6 @@ def _scrubbed_portable_env(app_data_dir: Path, *, headless: bool = False) -> dic
     ):
         env.pop(var, None)
 
-    # Strip repo and .venv directories from PATH
     repo_lower = str(PROJECT_ROOT).lower()
     raw_path = env.get("PATH", "")
     clean_entries = [
@@ -82,6 +104,8 @@ def _scrubbed_portable_env(app_data_dir: Path, *, headless: bool = False) -> dic
     env["PATH"] = os.pathsep.join(clean_entries)
     env["EDITOOL_DATA_DIR"] = str(app_data_dir)
     env["INKFLOW_DATA_DIR"] = str(app_data_dir)
+    env["TEMP"] = str(isolated_temp_dir)
+    env["TMP"] = str(isolated_temp_dir)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     if headless:
@@ -91,14 +115,34 @@ def _scrubbed_portable_env(app_data_dir: Path, *, headless: bool = False) -> dic
     return env
 
 
-def _find_extracted_exe(extract_root: Path) -> Path:
-    matches = [
-        p
-        for p in extract_root.rglob("*.exe")
-        if p.name.lower() == "editool.exe"
-    ]
-    assert matches, f"EdiTool.exe not found after extracting {PORTABLE_ZIP}"
-    return matches[0]
+def _snapshot_system_mei_dirs() -> set[str]:
+    sys_temp = Path(tempfile.gettempdir())
+    if not sys_temp.is_dir():
+        return set()
+    return {p.name for p in sys_temp.glob("_MEI*") if p.is_dir()}
+
+
+def _assert_zero_mei_leak(
+    isolated_temp_dir: Path,
+    sys_mei_before: set[str],
+    context: str,
+) -> None:
+    """Wait briefly for outer PyInstaller bootloader cleanup and assert 0 leaked _MEI*."""
+    deadline = time.monotonic() + 2.5
+    leaked_local: list[Path] = []
+    leaked_sys: set[str] = set()
+    while time.monotonic() < deadline:
+        leaked_local = [p for p in isolated_temp_dir.glob("_MEI*") if p.exists()]
+        leaked_sys = _snapshot_system_mei_dirs() - sys_mei_before
+        if not leaked_local and not leaked_sys:
+            return
+        time.sleep(0.05)
+
+    pytest.fail(
+        f"PyInstaller --onefile leaked _MEI* temp directory after {context}!\n"
+        f"  Isolated TEMP leaks : {leaked_local}\n"
+        f"  System %TEMP% leaks : {sorted(leaked_sys)}"
+    )
 
 
 def _resolve_t01_pdf(work_dir: Path) -> tuple[Path, list[str]]:
@@ -116,7 +160,6 @@ def _resolve_t01_pdf(work_dir: Path) -> tuple[Path, list[str]]:
         for hit in sorted(base.rglob("T01_cn_report.pdf")):
             return hit, _load_t01_anchors(hit.parent / "manifest.json")
 
-    # Attempt generating via tests/benchmark/generate_suite.py if available
     gen_script = PROJECT_ROOT / "tests" / "benchmark" / "generate_suite.py"
     if gen_script.is_file():
         gen_out = work_dir / "generated_t01_suite"
@@ -124,7 +167,7 @@ def _resolve_t01_pdf(work_dir: Path) -> tuple[Path, list[str]]:
         py_exe = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
         py_cmd = str(py_exe) if py_exe.is_file() else sys.executable
         proc = subprocess.run(
-            [py_cmd, str(gen_script), str(gen_out)],
+            [py_cmd, "-m", "tests.benchmark.generate_suite", "--out", str(gen_out)],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
@@ -134,7 +177,6 @@ def _resolve_t01_pdf(work_dir: Path) -> tuple[Path, list[str]]:
             for hit in sorted(gen_out.rglob("T01_cn_report.pdf")):
                 return hit, _load_t01_anchors(hit.parent / "manifest.json")
 
-    # Fallback: build a clean Chinese PDF with PyMuPDF + Windows Chinese system font
     return _build_fallback_chinese_pdf(work_dir / "T01_cn_report.pdf")
 
 
@@ -230,7 +272,6 @@ def _extract_docx_text_no_fallback(docx_path: Path) -> str:
                     if para.text:
                         chunks.append(para.text)
 
-    # Also capture DrawingML text boxes (w:txbxContent) while skipping mc:Fallback
     root = doc.element.body
     if root is not None:
         w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -264,105 +305,240 @@ def _extract_source_pdf_cjk_chars(pdf_path: Path) -> str:
 
 
 @pytest.fixture(scope="module")
-def unpacked_portable_app(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    """Extract portable zip once into a fresh isolated temporary directory."""
-    if not PORTABLE_ZIP.is_file():
+def isolated_onefile_exe(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Copy single-file EdiTool-windows-x64.exe into an isolated clean temp directory."""
+    if not RELEASE_EXE.is_file():
         pytest.fail(
-            f"Portable release archive not found: {PORTABLE_ZIP}. "
+            f"Single-file release executable not found: {RELEASE_EXE}. "
             "Run packaging/build.ps1 first."
         )
-    extract_root = tmp_path_factory.mktemp("inkflow_portable_isolated")
-    with zipfile.ZipFile(PORTABLE_ZIP, "r") as zf:
-        zf.extractall(extract_root)
-    exe_path = _find_extracted_exe(extract_root)
-    return extract_root, exe_path
+    isolated_dir = tmp_path_factory.mktemp("editool_onefile_isolated")
+    exe_path = isolated_dir / "EdiTool.exe"
+    shutil.copy2(RELEASE_EXE, exe_path)
+    return isolated_dir, exe_path
 
 
 # ---------------------------------------------------------------------------
-# E2E Packaging Verification Tests
+# E2E Single-File Packaging Verification Tests
 # ---------------------------------------------------------------------------
 
 
-def test_portable_zip_exists_valid_and_within_120mb_limit() -> None:
-    """Verify dist/EdiTool-win64-portable.zip exists, passes CRC check, and is <= 120 MB."""
-    assert PORTABLE_ZIP.is_file(), f"Missing portable archive: {PORTABLE_ZIP}"
+def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
+    """Verify .exe, .zip, and SHA256SUMS.txt exist, <= 100 MiB, and pass checksums."""
+    assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
+    assert RELEASE_ZIP.is_file(), f"Missing portable ZIP: {RELEASE_ZIP}"
+    assert SHA256_FILE.is_file(), f"Missing SHA256SUMS.txt: {SHA256_FILE}"
 
-    size_bytes = PORTABLE_ZIP.stat().st_size
-    size_mib = size_bytes / (1024.0 * 1024.0)
-    assert size_bytes > 10 * 1024 * 1024, (
-        f"Portable zip looks suspiciously tiny ({size_mib:.2f} MiB): {PORTABLE_ZIP}"
-    )
-    assert size_bytes <= MAX_PORTABLE_ZIP_BYTES, (
-        f"Portable zip exceeded 120 MiB hard gate: {size_mib:.2f} MiB "
-        f"({size_bytes:,} bytes > {MAX_PORTABLE_ZIP_BYTES:,} bytes)"
-    )
-
-    with zipfile.ZipFile(PORTABLE_ZIP, "r") as zf:
-        bad_member = zf.testzip()
-        assert bad_member is None, f"Corrupted member inside portable zip: {bad_member}"
-
-    if SHA256_FILE.is_file():
-        expected_lines = SHA256_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-        actual_hash = hashlib.sha256(PORTABLE_ZIP.read_bytes()).hexdigest().lower()
-        matched = any(
-            actual_hash in line.lower() and PORTABLE_ZIP.name.lower() in line.lower()
-            for line in expected_lines
+    for asset in (RELEASE_EXE, RELEASE_ZIP):
+        sz = asset.stat().st_size
+        mib = sz / (1024.0 * 1024.0)
+        assert sz >= MIN_RELEASE_ASSET_BYTES, (
+            f"Release asset suspiciously small ({mib:.2f} MiB): {asset}"
         )
-        assert matched, (
-            f"SHA256SUMS.txt does not match actual zip SHA-256 ({actual_hash}):\n"
-            + "\n".join(expected_lines)
+        assert sz <= MAX_RELEASE_ASSET_BYTES, (
+            f"Release asset exceeded 100 MiB hard gate: {mib:.2f} MiB "
+            f"({sz:,} bytes > {MAX_RELEASE_ASSET_BYTES:,} bytes)"
         )
 
+    sha_raw = SHA256_FILE.read_bytes()
+    assert not sha_raw.startswith(b"\xef\xbb\xbf"), "SHA256SUMS.txt must NOT contain UTF-8 BOM"
+    sha_lines = sha_raw.decode("utf-8").strip().splitlines()
 
-def test_portable_zip_contents_include_required_and_exclude_bloat() -> None:
-    """Verify required executables/DLLs are bundled and banned bloat DLLs are stripped."""
-    assert PORTABLE_ZIP.is_file(), f"Missing portable archive: {PORTABLE_ZIP}"
-
-    with zipfile.ZipFile(PORTABLE_ZIP, "r") as zf:
-        members = [info.filename for info in zf.infolist() if not info.is_dir()]
-
-    basenames_lower = [Path(m).name.lower() for m in members]
-
-    assert "editool.exe" in basenames_lower, (
-        "EdiTool.exe is missing from portable zip!"
+    exe_hash = hashlib.sha256(RELEASE_EXE.read_bytes()).hexdigest().lower()
+    zip_hash = hashlib.sha256(RELEASE_ZIP.read_bytes()).hexdigest().lower()
+    assert any(exe_hash in ln and "EdiTool-windows-x64.exe" in ln for ln in sha_lines), (
+        f"SHA256SUMS.txt missing exact hash for EdiTool-windows-x64.exe ({exe_hash}):\n{sha_lines}"
     )
-    assert "pdfium.dll" in basenames_lower, (
-        "pdfium.dll (pypdfium2_raw) is missing from portable zip!"
+    assert any(zip_hash in ln and "EdiTool-windows-x64.zip" in ln for ln in sha_lines), (
+        f"SHA256SUMS.txt missing exact hash for EdiTool-windows-x64.zip ({zip_hash}):\n{sha_lines}"
     )
 
-    # Check WinRT OCR binary extensions are bundled
-    winrt_bins = [
-        m for m in members if "winrt" in m.lower() and Path(m).suffix.lower() in (".pyd", ".dll")
+    with zipfile.ZipFile(RELEASE_ZIP, "r") as zf:
+        assert zf.testzip() is None
+        names = {info.filename for info in zf.infolist() if not info.is_dir()}
+        assert "EdiTool.exe" in names, f"EdiTool.exe missing from {RELEASE_ZIP}: {names}"
+        assert "便携模式说明.txt" in names, f"便携模式说明.txt missing from {RELEASE_ZIP}: {names}"
+        note_text = zf.read("便携模式说明.txt").decode("utf-8")
+        assert "portable.flag" in note_text and "EdiTool_Data" in note_text
+        zipped_exe_hash = hashlib.sha256(zf.read("EdiTool.exe")).hexdigest().lower()
+        assert zipped_exe_hash == exe_hash
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource check")
+def test_single_file_pe_version_info_and_embedded_icon() -> None:
+    """Verify PE VSVersionInfo contains 1.1.0 / EdiTool and RT_GROUP_ICON is embedded."""
+    assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
+
+    class _VS_FIXEDFILEINFO(ctypes.Structure):
+        _fields_ = [
+            ("dwSignature", wintypes.DWORD),
+            ("dwStrucVersion", wintypes.DWORD),
+            ("dwFileVersionMS", wintypes.DWORD),
+            ("dwFileVersionLS", wintypes.DWORD),
+            ("dwProductVersionMS", wintypes.DWORD),
+            ("dwProductVersionLS", wintypes.DWORD),
+            ("dwFileFlagsMask", wintypes.DWORD),
+            ("dwFileFlags", wintypes.DWORD),
+            ("dwFileOS", wintypes.DWORD),
+            ("dwFileType", wintypes.DWORD),
+            ("dwFileSubtype", wintypes.DWORD),
+            ("dwFileDateMS", wintypes.DWORD),
+            ("dwFileDateLS", wintypes.DWORD),
+        ]
+
+    ver_dll = ctypes.WinDLL("version", use_last_error=True)
+    ver_dll.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    ver_dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    ver_dll.GetFileVersionInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
     ]
-    assert winrt_bins, (
-        "No WinRT binary extensions (.pyd/.dll) found in portable zip — offline OCR would fail!"
-    )
+    ver_dll.GetFileVersionInfoW.restype = wintypes.BOOL
+    ver_dll.VerQueryValueW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.UINT),
+    ]
+    ver_dll.VerQueryValueW.restype = wintypes.BOOL
 
-    # Strictly forbid opencv_videoio_ffmpeg*.dll and excluded Qt/ONNX bloat
+    dummy = wintypes.DWORD(0)
+    vsize = ver_dll.GetFileVersionInfoSizeW(str(RELEASE_EXE), ctypes.byref(dummy))
+    assert vsize > 0, f"No PE VSVersionInfo found on {RELEASE_EXE}"
+    buf = ctypes.create_string_buffer(vsize)
+    assert ver_dll.GetFileVersionInfoW(str(RELEASE_EXE), 0, vsize, buf)
+
+    ptr = ctypes.c_void_p()
+    ulen = wintypes.UINT(0)
+    assert ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(ulen))
+    ffi = _VS_FIXEDFILEINFO.from_address(ptr.value)
+    assert ffi.dwSignature == 0xFEEF04BD
+    major = (ffi.dwFileVersionMS >> 16) & 0xFFFF
+    minor = ffi.dwFileVersionMS & 0xFFFF
+    patch = (ffi.dwFileVersionLS >> 16) & 0xFFFF
+    assert (major, minor, patch) == (1, 1, 0), f"Unexpected PE fixed version: {(major, minor, patch)}"
+
+    utf16_text = buf.raw.decode("utf-16le", errors="ignore")
+    assert "EdiTool" in utf16_text
+    assert "1.1.0" in utf16_text
+    assert "EdiTool.exe" in utf16_text
+
+    # Check RT_GROUP_ICON (14) resource is embedded in PE
+    LOAD_LIBRARY_AS_DATAFILE = 0x00000002
+    RT_GROUP_ICON = 14
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    kernel32.LoadLibraryExW.restype = wintypes.HMODULE
+    kernel32.FreeLibrary.argtypes = [wintypes.HMODULE]
+    kernel32.FreeLibrary.restype = wintypes.BOOL
+
+    ENUMRESNAMEPROCW = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HMODULE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.LPARAM,
+    )
+    kernel32.EnumResourceNamesW.argtypes = [
+        wintypes.HMODULE,
+        ctypes.c_void_p,
+        ENUMRESNAMEPROCW,
+        wintypes.LPARAM,
+    ]
+    kernel32.EnumResourceNamesW.restype = wintypes.BOOL
+
+    h_mod = kernel32.LoadLibraryExW(str(RELEASE_EXE), None, LOAD_LIBRARY_AS_DATAFILE)
+    assert h_mod, "LoadLibraryExW failed on EdiTool-windows-x64.exe"
+    icon_groups: list[int] = []
+
+    @ENUMRESNAMEPROCW
+    def _on_res(_mod, _type, _name, _param) -> bool:
+        icon_groups.append(1)
+        return True
+
+    try:
+        kernel32.EnumResourceNamesW(h_mod, ctypes.c_void_p(RT_GROUP_ICON), _on_res, 0)
+    finally:
+        kernel32.FreeLibrary(h_mod)
+    assert len(icon_groups) >= 1, "No RT_GROUP_ICON resource embedded in EdiTool-windows-x64.exe"
+
+
+def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> None:
+    """Inspect PyInstaller CArchive + embedded PYZ TOC in <50ms."""
+    from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
+
+    assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
+    pkg = CArchiveReader(str(RELEASE_EXE))
+    toc_names = list(pkg.toc.keys())
+    toc_lower = [n.replace("\\", "/").lower() for n in toc_names]
+    basenames_lower = [Path(n).name.lower() for n in toc_names]
+
+    assert "pdfium.dll" in basenames_lower, "pdfium.dll missing from CArchive!"
+    winrt_bins = [
+        n for n in toc_lower if "winrt" in n and Path(n).suffix.lower() in (".pyd", ".dll")
+    ]
+    assert winrt_bins, "WinRT OCR binary extensions (.pyd/.dll) missing from CArchive!"
+
+    for req_qt in ("qwindows.dll", "qoffscreen.dll", "qmodernwindowsstyle.dll", "qtbase_zh_cn.qm"):
+        assert req_qt in basenames_lower, f"Required Qt asset {req_qt} missing from CArchive!"
+
     violations: list[str] = []
-    for member in members:
+    for member in toc_names:
+        norm = member.replace("\\", "/").lower()
         base = Path(member).name.lower()
-        for pat in FORBIDDEN_ARCHIVE_PATTERNS:
+        if norm.startswith(("cv2/", "pdf2docx/", "fonttools/")):
+            violations.append(member)
+            continue
+        for pat in FORBIDDEN_CARCHIVE_PATTERNS:
             if fnmatch.fnmatch(base, pat):
                 violations.append(member)
                 break
 
-    assert not violations, (
-        f"Forbidden bloated binaries found in portable zip: {violations}"
-    )
+    for pyz_name in [n for n in toc_names if n.lower().endswith(".pyz") or n == "PYZ.pyz"]:
+        pyz_reader = pkg.open_embedded_archive(pyz_name)
+        if isinstance(pyz_reader, ZlibArchiveReader):
+            for mod_name in pyz_reader.toc.keys():
+                if mod_name == "cv2" or mod_name.startswith(("cv2.", "pdf2docx", "fontTools")):
+                    violations.append(f"PYZ:{mod_name}")
+
+    assert not violations, f"Forbidden bloat found in single-file CArchive/PYZ: {violations}"
 
 
-def test_unpacked_portable_smoke_test_clean_env(
-    unpacked_portable_app: tuple[Path, Path],
+def test_isolated_onefile_version_and_smoke_test_zero_mei_leak(
+    isolated_onefile_exe: tuple[Path, Path],
     tmp_path: Path,
 ) -> None:
-    """Run extracted EdiTool.exe --smoke-test in a clean isolated environment."""
-    _extract_root, exe_path = unpacked_portable_app
-    exe_dir = exe_path.parent
+    """Run isolated EdiTool.exe --version and --smoke-test and verify zero %TEMP%\\_MEI* leak."""
+    exe_dir, exe_path = isolated_onefile_exe
 
-    app_data = tmp_path / "portable_smoke_appdata"
+    # 1. --version check
+    ver_appdata = tmp_path / "ver_appdata"
+    ver_temp = tmp_path / "ver_temp"
+    ver_appdata.mkdir(parents=True, exist_ok=True)
+    sys_mei_before = _snapshot_system_mei_dirs()
+
+    ver_proc = subprocess.run(
+        [str(exe_path), "--version"],
+        cwd=str(tmp_path),
+        env=_scrubbed_onefile_env(ver_appdata, ver_temp, headless=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=25.0,
+    )
+    assert ver_proc.returncode == 0, f"--version failed: {ver_proc.stderr}"
+    assert "EdiTool 1.1.0" in ver_proc.stdout, f"Unexpected --version stdout: {ver_proc.stdout!r}"
+    _assert_zero_mei_leak(ver_temp, sys_mei_before, "--version")
+
+    # 2. --smoke-test check
+    app_data = tmp_path / "onefile_smoke_appdata"
+    smoke_temp = tmp_path / "onefile_smoke_temp"
     app_data.mkdir(parents=True, exist_ok=True)
-    env = _scrubbed_portable_env(app_data, headless=True)
+    env = _scrubbed_onefile_env(app_data, smoke_temp, headless=True)
+    sys_mei_before = _snapshot_system_mei_dirs()
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -377,57 +553,61 @@ def test_unpacked_portable_smoke_test_clean_env(
     )
     pid = int(proc.pid)
     try:
-        stdout, stderr = proc.communicate(timeout=25.0)
+        stdout, stderr = proc.communicate(timeout=30.0)
     except subprocess.TimeoutExpired:
         proc.kill()
         stdout, stderr = proc.communicate(timeout=5.0)
         pytest.fail(
-            f"Portable EdiTool.exe --smoke-test timed out.\n"
+            f"Single-file EdiTool.exe --smoke-test timed out.\n"
             f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
     elapsed = time.perf_counter() - t0
 
     assert proc.returncode == 0, (
-        f"Portable EdiTool.exe --smoke-test failed (code={proc.returncode}, {elapsed:.2f}s)\n"
+        f"Single-file EdiTool.exe --smoke-test failed (code={proc.returncode}, {elapsed:.2f}s)\n"
         f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
     assert "Traceback (most recent call last)" not in stderr, (
-        f"Uncaught traceback in portable --smoke-test:\n{stderr}"
+        f"Uncaught traceback in single-file --smoke-test:\n{stderr}"
     )
     crash_log = app_data / "crash.log"
     assert not (crash_log.exists() and crash_log.read_text(encoding="utf-8", errors="replace").strip()), (
-        f"Portable --smoke-test wrote crash.log: {crash_log}"
+        f"Single-file --smoke-test wrote crash.log: {crash_log}"
     )
 
     survivors = wait_for_no_children(pid)
-    assert not survivors, f"Zombie children survived portable --smoke-test: {survivors}"
+    assert not survivors, f"Zombie children survived single-file --smoke-test: {survivors}"
+    _assert_zero_mei_leak(smoke_temp, sys_mei_before, "--smoke-test")
 
-    # Verify read-only portable cleanliness: no runtime user files created inside exe_dir
     for forbidden_runtime_file in ("config.json", "history.db", "crash.log", "worker.log"):
         assert not (exe_dir / forbidden_runtime_file).exists(), (
-            f"Portable app polluted its own install directory with {forbidden_runtime_file}"
+            f"Single-file app polluted its own directory with {forbidden_runtime_file}"
         )
 
 
 @pytest.mark.parametrize("mode", ["flowing", "exact"])
-def test_unpacked_portable_cli_convert_t01_chinese_docx(
-    unpacked_portable_app: tuple[Path, Path],
+def test_isolated_onefile_cli_convert_t01_chinese_docx_zero_mei_leak(
+    isolated_onefile_exe: tuple[Path, Path],
     tmp_path: Path,
     mode: str,
 ) -> None:
-    """Run extracted EdiTool.exe convert --mode <flowing|exact> <T01_cn_report.pdf> and validate .docx."""
-    _extract_root, exe_path = unpacked_portable_app
+    """Run isolated single-file EdiTool.exe convert (--mode flowing/exact) and verify
+    both output .docx OPC/CJK fidelity AND zero %TEMP%\\_MEI* residue after worker reuse."""
+    _exe_dir, exe_path = isolated_onefile_exe
 
     t01_pdf, anchors = _resolve_t01_pdf(tmp_path)
     assert t01_pdf.is_file(), f"T01 test PDF not found: {t01_pdf}"
 
-    out_dir = tmp_path / f"portable_out_{mode}"
+    out_dir = tmp_path / f"onefile_out_{mode}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    report_json = tmp_path / f"portable_report_{mode}.json"
-    app_data = tmp_path / f"portable_cli_appdata_{mode}"
+    report_json = tmp_path / f"onefile_report_{mode}.json"
+    app_data = tmp_path / f"onefile_cli_appdata_{mode}"
+    conv_temp = tmp_path / f"onefile_cli_temp_{mode}"
     app_data.mkdir(parents=True, exist_ok=True)
 
-    env = _scrubbed_portable_env(app_data, headless=False)
+    env = _scrubbed_onefile_env(app_data, conv_temp, headless=False)
+    sys_mei_before = _snapshot_system_mei_dirs()
+
     cmd = [
         str(exe_path),
         "convert",
@@ -457,24 +637,24 @@ def test_unpacked_portable_cli_convert_t01_chinese_docx(
         proc.kill()
         stdout, stderr = proc.communicate(timeout=5.0)
         pytest.fail(
-            f"Portable EdiTool.exe convert ({mode}) timed out.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+            f"Single-file EdiTool.exe convert ({mode}) timed out.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
     assert proc.returncode == 0, (
-        f"Portable EdiTool.exe convert ({mode}) failed (code={proc.returncode})\n"
+        f"Single-file EdiTool.exe convert ({mode}) failed (code={proc.returncode})\n"
         f"CMD: {cmd}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
     assert "Traceback (most recent call last)" not in stderr, (
-        f"Uncaught traceback in portable convert ({mode}):\n{stderr}"
+        f"Uncaught traceback in single-file convert ({mode}):\n{stderr}"
     )
 
     survivors = wait_for_no_children(pid)
-    assert not survivors, f"Zombie children survived portable convert ({mode}): {survivors}"
+    assert not survivors, f"Zombie children survived single-file convert ({mode}): {survivors}"
+    _assert_zero_mei_leak(conv_temp, sys_mei_before, f"convert --mode {mode}")
 
     leftover_tmps = list(out_dir.glob("~inkflow_*.tmp"))
-    assert not leftover_tmps, f"Leftover temp files found after portable convert ({mode}): {leftover_tmps}"
+    assert not leftover_tmps, f"Leftover temp files found after convert ({mode}): {leftover_tmps}"
 
-    # Verify JSON report
     assert report_json.is_file(), f"Expected JSON report not created: {report_json}"
     report_data = json.loads(report_json.read_text(encoding="utf-8"))
     assert report_data.get("app") == "EdiTool", f"Unexpected app brand in JSON report: {report_data}"
@@ -483,20 +663,18 @@ def test_unpacked_portable_cli_convert_t01_chinese_docx(
         f"Unexpected JSON report summary ({mode}): {report_data}"
     )
 
-    # Locate and validate generated .docx with Layer 1 OPC linter + python-docx
     docx_files = sorted(out_dir.glob("*.docx"))
     assert len(docx_files) == 1, f"Expected 1 output .docx in {out_dir}, found: {docx_files}"
     docx_path = docx_files[0]
     assert docx_path.stat().st_size > 1024, f"Generated .docx ({mode}) too small: {docx_path}"
 
-    # Full Layer 1 zero-tolerance OPC & Word-Crash compliance check
     l1 = check_layer1_opc(docx_path)
     assert l1.passed, (
-        f"Layer 1 OPC check failed for portable {mode} output ({docx_path.name}): {l1.errors}"
+        f"Layer 1 OPC check failed for single-file {mode} output ({docx_path.name}): {l1.errors}"
     )
 
     extracted_text = _extract_docx_text_no_fallback(docx_path)
-    assert "\ufffd" not in extracted_text, f"Replacement char U+FFFD found in converted T01 .docx ({mode})"
+    assert "\ufffd" not in extracted_text, f"Replacement char U+FFFD found in T01 .docx ({mode})"
 
     extracted_cjk = "".join(CJK_RE.findall(extracted_text))
     assert len(extracted_cjk) >= 10, (
@@ -504,7 +682,6 @@ def test_unpacked_portable_cli_convert_t01_chinese_docx(
         f"Extracted sample: {extracted_text[:400]!r}"
     )
 
-    # Cross-check against manifest anchors or source PDF Chinese text
     normalized_docx = re.sub(r"\s+", "", extracted_text)
     if anchors:
         hits = [a for a in anchors if re.sub(r"\s+", "", a) in normalized_docx]
@@ -517,7 +694,6 @@ def test_unpacked_portable_cli_convert_t01_chinese_docx(
     else:
         src_cjk = _extract_source_pdf_cjk_chars(t01_pdf)
         if src_cjk:
-            # Verify strong Chinese character recall against the source PDF
             src_unique = set(src_cjk)
             docx_unique = set(extracted_cjk)
             overlap = len(src_unique & docx_unique) / max(1, len(src_unique))
