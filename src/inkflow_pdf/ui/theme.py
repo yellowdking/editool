@@ -881,16 +881,17 @@ QFrame[banner="true"][tone="error"] {{
 
 /* ===== Scroll Area & Slim Scrollbars ===== */
 QScrollArea {{
-    background: transparent;
+    background-color: {t.bg_canvas};
     border: none;
 }}
 
+QScrollArea > QWidget#qt_scrollarea_viewport,
 QScrollArea > QWidget > QWidget {{
-    background: transparent;
+    background-color: {t.bg_canvas};
 }}
 
 QAbstractScrollArea::corner {{
-    background: transparent;
+    background-color: {t.bg_canvas};
     border: none;
 }}
 

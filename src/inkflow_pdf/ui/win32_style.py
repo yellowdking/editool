@@ -21,9 +21,15 @@ from typing import Optional
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractSpinBox,
     QApplication,
     QComboBox,
+    QDialog,
+    QFrame,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
     QProxyStyle,
     QStyle,
     QStyleFactory,
@@ -141,6 +147,13 @@ def _load_win32_dlls() -> tuple[Optional[object], Optional[object]]:
 
 def _is_styleable_window(widget: QWidget) -> bool:
     if not isinstance(widget, QWidget) or not widget.isWindow():
+        return False
+    # Never treat transient parentless child controls (QLabel/QPushButton/QFrame/etc.)
+    # as top-level Win32 windows: calling winId() on them forces WA_NativeWindow
+    # across the entire widget hierarchy once added to a layout.
+    if not isinstance(widget, (QMainWindow, QDialog)) and isinstance(
+        widget, (QLabel, QAbstractButton, QLineEdit, QComboBox, QAbstractSpinBox, QFrame)
+    ):
         return False
     flags = widget.windowFlags()
     if bool(flags & Qt.WindowType.FramelessWindowHint):
@@ -311,7 +324,7 @@ class _ComboArrowOverlay(QWidget):
         self._proxy = proxy
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._sync_geometry()
         combo.installEventFilter(self)
