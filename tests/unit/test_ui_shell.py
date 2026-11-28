@@ -1147,3 +1147,116 @@ def test_min_window_960x640_dual_theme_zero_clipping(
                 assert not issues, f"960x640 clipping detected: {issues}"
     finally:
         win.close()
+
+
+def test_settings_page_cards_parenting_zero_overlap_solid_scroll_and_no_native_children(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for v1.1.1 OCR card bottom ghost bug on Windows native Qt6.
+
+    Verifies:
+    1. All 5 SettingsPage CardFrame instances are parented directly under
+       ``_cards_container`` inside the QScrollArea (never ``SettingsPage`` itself).
+    2. Pairwise card ``geometry()`` strictly has zero overlap and monotonic Y order
+       across 1200x760 and 960x640, Light and Dark themes, and OCR ready/missing states.
+    3. Scrolling to top, mid, and bottom keeps all cards strictly within container bounds.
+    4. QScrollArea viewport and host use opaque solid ``bg_canvas`` (never transparent)
+       to prevent Windows native scroll-blit ghosting.
+    5. Zero child widgets inside MainWindow/SettingsPage acquire ``WA_NativeWindow``
+       (preventing stranded Win32 child HWNDs).
+    """
+    from inkflow_pdf.ui.theme import DARK_TOKENS, LIGHT_TOKENS, build_stylesheet
+    from inkflow_pdf.ui.widgets.common import CardFrame
+
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "settings_ghost_appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    # Verify QSS uses solid bg_canvas for QScrollArea, viewport & scroll contents in both themes
+    for tok in (LIGHT_TOKENS, DARK_TOKENS):
+        qss = build_stylesheet(tok)
+        assert f"QScrollArea {{\n    background-color: {tok.bg_canvas};" in qss
+        assert (
+            f"QScrollArea > QWidget#qt_scrollarea_viewport,\n"
+            f"QScrollArea > QWidget > QWidget {{\n    background-color: {tok.bg_canvas};"
+        ) in qss
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        worker_manager=_FakeWorkerManager(),  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.set_current_page("settings")
+    win.show()
+    QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+
+    try:
+        sp = win.settings_page
+        sc = sp._scroll
+        host = sp._scroll_host
+        container = sp._cards_container
+
+        # Solid styled background enabled on viewport and host (zero transparent blit ghosting)
+        assert sc.viewport().testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
+        assert host.testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
+        assert host.autoFillBackground() is True
+        assert sc.widget() is host
+        assert container.parentWidget() is host
+
+        # All 5 CardFrames must be direct children of container (never SettingsPage)
+        found_cards = sp.findChildren(CardFrame)
+        assert len(found_cards) == 5
+        assert len(sp._cards) == 5
+        for card in found_cards:
+            assert card.parentWidget() is container
+            assert card.parentWidget() is not sp
+            assert card.parentWidget() is not sc
+
+        # Zero child widgets may acquire WA_NativeWindow
+        native_children = [
+            f"{type(w).__name__}({w.objectName()})"
+            for w in win.findChildren(QWidget)
+            if w.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        ]
+        assert native_children == [], f"Unexpected WA_NativeWindow child widgets: {native_children}"
+
+        # Check Light & Dark x 1200x760 & 960x640 x OCR states x scroll top/mid/bot
+        sb = sc.verticalScrollBar()
+        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(mode, force_emit=True)
+            for ocr_info in (
+                OcrStatusInfo(available=True, has_chinese=True, languages=["zh-Hans-CN"]),
+                OcrStatusInfo(available=False, has_chinese=False, languages=[]),
+            ):
+                sp.refresh_ocr_status(ocr_info)
+                for width, height in ((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT), (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)):
+                    win.resize(width, height)
+                    QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+                    vmax = sb.maximum()
+                    assert vmax > 0, "SettingsPage should be scrollable at desktop dimensions"
+                    for sval in (0, vmax // 2, vmax):
+                        sb.setValue(sval)
+                        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
+                        c_rect = container.rect()
+                        geoms = [c.geometry() for c in sp._cards]
+                        for idx, g in enumerate(geoms):
+                            assert g.width() > 0 and g.height() > 0
+                            assert g.left() >= c_rect.left() and g.right() <= c_rect.right()
+                            assert g.top() >= c_rect.top() and g.bottom() <= c_rect.bottom()
+                            if idx > 0:
+                                assert geoms[idx - 1].bottom() < g.top(), (
+                                    f"Card {idx - 1} overlaps Card {idx}: {geoms[idx - 1]} vs {g}"
+                                )
+                        for i in range(len(geoms)):
+                            for j in range(i + 1, len(geoms)):
+                                assert not geoms[i].intersects(geoms[j]), (
+                                    f"Cards {i} and {j} intersect: {geoms[i]} vs {geoms[j]}"
+                                )
+    finally:
+        win.close()
