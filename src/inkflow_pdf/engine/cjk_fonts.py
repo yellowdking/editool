@@ -69,8 +69,14 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "fangsong",
             "fangsong_gb2312",
             "stfangsong",
+            "stfangso",
             "fzfangsong",
+            "fzfs",
+            "adobefangsong",
+            "simfang",
+            "hyfangsong",
             "仿宋",
+            "仿宋_gb2312",
             "华文仿宋",
             "方正仿宋",
             "fs_gb2312",
@@ -83,12 +89,20 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "kaiti",
             "kaiti_gb2312",
             "stkaiti",
+            "stxingkai",
             "fzkai",
+            "fzkt",
+            "fzxk",
+            "adobekaiti",
+            "simkai",
             "biaukai",
             "dfkai",
             "楷体",
+            "楷体_gb2312",
             "华文楷体",
+            "华文行楷",
             "方正楷体",
+            "方正行楷",
             "kt_gb2312",
         ),
         "KaiTi",
@@ -111,9 +125,22 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "pingfang",
             "苹方",
             "sourcehansans",
+            "shsans",
             "notosanssc",
+            "notosanstc",
+            "notosanshk",
             "notosanscjk",
             "思源黑体",
+            "harmonyossans",
+            "harmonyos",
+            "鸿蒙黑体",
+            "鸿蒙",
+            "misans",
+            "alibabapuhuiti",
+            "阿里巴巴普惠体",
+            "fzlth",
+            "方正兰亭黑",
+            "兰亭黑",
             "hiraginosans",
             "hiraginokakugothic",
             "youyuan",
@@ -126,16 +153,23 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
         (
             "simhei",
             "stheiti",
+            "stxihei",
             "heiti",
             "fzhei",
+            "fzht",
             "fzdbs",
+            "fzdh",
+            "fzzdh",
+            "fzzy",
+            "adobeheiti",
             "黑体",
             "华文黑体",
             "华文细黑",
             "方正黑体",
+            "方正大标宋",
+            "方正大黑",
             "wenquanyi",
             "droidsansfallback",
-            "adobefangsong"[:0],  # intentionally unused sentinel
         ),
         "SimHei",
         "Arial",
@@ -146,23 +180,37 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "nsimsun",
             "stsong",
             "stzhongsong",
+            "stzhongs",
             "songti",
             "song",
             "fzshusong",
+            "fzss",
             "fzsong",
             "fzxbs",
+            "fzbs",
+            "fzbys",
             "adobesong",
             "sourcehanserif",
+            "shserif",
             "notoserifsc",
+            "notoseriftc",
+            "notoserifhk",
             "notoserifcjk",
+            "harmonyosserif",
             "mingliu",
             "pmingliu",
+            "china-s",
+            "chinas",
+            "china-t",
+            "chinat",
             "宋体",
             "新宋体",
             "华文宋体",
             "华文中宋",
             "方正书宋",
             "方正小标宋",
+            "方正报宋",
+            "方正博雅宋",
             "思源宋体",
             "e-bz",
             "hya1gj",
@@ -267,16 +315,13 @@ _CJK_ALL_PUNCT_CLASS = (
     + _CJK_CLOSE_PUNCT_CLASS
     + r"—…·\u3001-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65"
 )
-# Only ASCII / NBSP / thin spaces of length 1-2 (never \t, \n, \u3000 indent, or 4+ column spaces)
-_FAKE_SPACE = r"[ \u00A0\u2002-\u200A]{1,2}"
+# Only ASCII / NBSP / thin spaces of exact length 1-2 (never \t, \n, \u3000 indent, or >=3 column spaces)
+_SPACE_CHARS = r" \u00A0\u2002-\u200A"
+_FAKE_SPACE = rf"(?<![{_SPACE_CHARS}\t])[{_SPACE_CHARS}]{{1,2}}(?![{_SPACE_CHARS}\t])"
 
 # 1. CJK ideograph/kana + 1-2 fake spaces + CJK ideograph/kana
 _RE_CJK_CJK_SPACE = re.compile(
     rf"(?<=[{_CJK_LETTER_CLASS}]){_FAKE_SPACE}(?=[{_CJK_LETTER_CLASS}])"
-)
-# 1b. Repeated 3-space spaced-out single ideographs (e.g. "通   知   书") while preserving wide multi-char columns
-_RE_CJK_WIDE_SPACED_RUN = re.compile(
-    rf"(?<=[{_CJK_LETTER_CLASS}]) {{1,3}}(?=[{_CJK_LETTER_CLASS}] {{1,3}}[{_CJK_LETTER_CLASS}])"
 )
 # 2. CJK letter <-> CJK punctuation (either side)
 _RE_CJK_PUNCT_LEFT = re.compile(
@@ -389,10 +434,11 @@ def _normalize_prefer_cjk(prefer_cjk: str) -> str:
     cleaned = strip_subset_prefix(prefer_cjk).strip()
     if cleaned in _KNOWN_WINDOWS_CJK_FONTS:
         return cleaned
+    low = cleaned.lower()
     key = _normalize_font_key(cleaned)
     for aliases, canonical, _ in _CJK_FONT_ALIASES:
         for alias in aliases:
-            if alias and alias.replace("-", "").replace("_", "") in key:
+            if alias and (alias in low or alias.replace("-", "").replace("_", "") in key):
                 return canonical
     return cleaned or DEFAULT_CJK_FONT
 
@@ -480,13 +526,13 @@ def resolve_font_name(
 
 
 def clean_cjk_fake_spaces(text: str) -> str:
-    """Remove artificial char-by-char spacing between CJK characters & punctuation.
+    """Remove artificial char-by-char spacing (1-2 spaces) between CJK characters & punctuation.
 
     Preserves:
     - Spaces between English/Latin words (``"Hello World"``)
     - Reasonable single spaces at CJK-Latin boundaries (``"使用 Python 开发"``)
     - Tabular numeric columns (``"12.50  34.80  99.00"``)
-    - Wide column separators (tabs or >= 4 consecutive spaces)
+    - Official document subtitle/sign-off column separators (tabs or >= 3 consecutive spaces)
     - Fullwidth ideographic paragraph indents (``"\\u3000\\u3000正文"``)
     - Astral CJK characters (``𠮷``, ``𠀀``)
     """
@@ -496,7 +542,6 @@ def clean_cjk_fake_spaces(text: str) -> str:
     result = text
     for _ in range(3):
         updated = _RE_CJK_CJK_SPACE.sub("", result)
-        updated = _RE_CJK_WIDE_SPACED_RUN.sub("", updated)
         updated = _RE_CJK_PUNCT_LEFT.sub("", updated)
         updated = _RE_CJK_PUNCT_RIGHT.sub("", updated)
         updated = _RE_PUNCT_PUNCT.sub("", updated)
@@ -682,28 +727,29 @@ def _clean_paragraph_fake_spaces(p_elem: etree._Element) -> int:
             if prev_t is not None and prev_t.text and first_t.text:
                 a = prev_t.text
                 b = first_t.text
-                # Case A: prev ends with 1-2 spaces after CJK, curr starts with CJK
-                m_tail = re.search(r"([ \u00A0\u2002-\u200A]{1,2})$", a)
-                if m_tail and len(a) > len(m_tail.group(1)):
-                    char_before = a[-len(m_tail.group(1)) - 1]
-                    char_after = b[0]
-                    if is_cjk_char(char_before) and is_cjk_char(char_after):
-                        prev_t.text = a[: -len(m_tail.group(1))]
+                m_tail_all = re.search(r"([ \u00A0\u2002-\u200A]+)$", a)
+                m_head_all = re.match(r"^([ \u00A0\u2002-\u200A]+)", b)
+                tail_sp = m_tail_all.group(1) if m_tail_all else ""
+                head_sp = m_head_all.group(1) if m_head_all else ""
+                total_sp = len(tail_sp) + len(head_sp)
+                a_core = a[: len(a) - len(tail_sp)] if tail_sp else a
+                b_core = b[len(head_sp) :] if head_sp else b
+                if (
+                    1 <= total_sp <= 2
+                    and a_core
+                    and b_core
+                    and "\t" not in a[-min(len(a), total_sp + 1) :]
+                    and "\t" not in b[: min(len(b), total_sp + 1)]
+                    and is_cjk_char(a_core[-1])
+                    and is_cjk_char(b_core[0])
+                ):
+                    if tail_sp:
+                        prev_t.text = a_core
                         _ensure_xml_space_preserve(prev_t)
-                        local_cleaned += len(m_tail.group(1))
-                        a = prev_t.text
-
-                # Case B: prev ends with CJK, curr starts with 1-2 spaces before CJK
-                m_head = re.match(r"^([ \u00A0\u2002-\u200A]{1,2})", b)
-                if m_head and a and len(b) > len(m_head.group(1)):
-                    char_before = a[-1]
-                    char_after = b[len(m_head.group(1))]
-                    if is_cjk_char(char_before) and is_cjk_char(char_after):
-                        first_t.text = b[len(m_head.group(1)) :]
+                    if head_sp:
+                        first_t.text = b_core
                         _ensure_xml_space_preserve(first_t)
-                        local_cleaned += len(m_head.group(1))
-
-                # Case C: prev ends with CJK, current is a lone 1-2 space run? Handled below via lookahead
+                    local_cleaned += total_sp
             prev_t = last_t
 
         # Case C: lone 1-2 space run sandwiched between two CJK runs

@@ -625,6 +625,8 @@ def _write_mock_worker(tmp_path: Path) -> Path:
                 if msg.type == MessageType.PING:
                     send(make_pong_event(msg.request_id, rss_mb=33.0))
                 elif msg.type == MessageType.PREFLIGHT:
+                    if Path(msg.payload["pdf_path"]).stem == "slow_preflight":
+                        time.sleep(15.0)
                     pf = FilePreflight(
                         file_path=msg.payload["pdf_path"],
                         page_count=7,
@@ -1126,5 +1128,323 @@ def test_real_worker_preflight_and_convert_no_openblas_stdin_deadlock(
         assert rep.is_success, f"Conversion failed: {rep.error_code} {rep.error_message}"
         assert out_docx.exists() and out_docx.stat().st_size > 0
         assert (time.perf_counter() - t1) < 12.0
+
+
+# ===========================================================================
+# 10. V1.1 Single-File Architecture, Metadata & Zero-Leak Worker Guarantees
+# ===========================================================================
+
+
+def _is_win_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False
+        return int(code.value) == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
+    """Verify v1.1.0 brand/version constants, lean manifests, icon_gen, and version_info."""
+    import importlib.util
+    import tomllib
+    import inkflow_pdf
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    def _load_pkg_script(name: str):
+        spec = importlib.util.spec_from_file_location(name, repo_root / "packaging" / f"{name}.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    icon_gen = _load_pkg_script("icon_gen")
+    version_info = _load_pkg_script("version_info")
+
+    assert inkflow_pdf.__version__ == "1.1.0"
+    assert inkflow_pdf.__app_name__ == "EdiTool"
+    assert inkflow_pdf.__app_dir_name__ == "EdiTool"
+
+    pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproj["project"]["version"] == "1.1.0"
+    deps = [d.lower() for d in pyproj["project"]["dependencies"]]
+    dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
+    assert any(d.startswith("numpy>=2.0") for d in deps)
+    assert not any("pdf2docx" in d for d in deps)
+    assert not any("opencv" in d for d in deps)
+    assert any("opencv-python-headless" in d for d in dev_deps)
+
+    req_txt = (repo_root / "requirements.txt").read_text(encoding="utf-8").lower()
+    req_dev_txt = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8").lower()
+    assert "numpy>=2.0.0" in req_txt
+    assert "pdf2docx" not in req_txt
+    assert "opencv-python-headless" not in req_txt
+    assert "opencv-python-headless" in req_dev_txt
+
+    ico_out = icon_gen.generate_app_ico(tmp_path / "test_app.ico")
+    assert ico_out.is_file() and ico_out.stat().st_size > 4096
+    assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
+
+    ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
+    assert ver_str == "1.1.0"
+    assert version_info.parse_version_quad(ver_str) == (1, 1, 0, 0)
+    ver_content = ver_out.read_text(encoding="utf-8")
+    assert "1.1.0.0" in ver_content
+    assert "EdiTool.exe" in ver_content
+    assert "EdiTool" in ver_content
+
+
+def test_worker_manager_preserves_pyi_env_and_binds_job_to_worker_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure _PYI_* env vars are preserved for --onefile _MEIPASS reuse and
+    Win32 Job Object binds ONLY worker subprocesses (never parent GUI process)."""
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\Temp\_MEI123456")
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", r"C:\Apps\EdiTool.exe")
+    monkeypatch.setenv("_PYI_PARENT_PROCESS_LEVEL", "1")
+    monkeypatch.delenv("PYINSTALLER_RESET_ENVIRONMENT", raising=False)
+
+    env_dump = tmp_path / "worker_env.json"
+    probe_worker = tmp_path / "env_probe_worker.py"
+    probe_worker.write_text(
+        textwrap.dedent(
+            f"""
+            import json, os, sys
+            from pathlib import Path
+            from inkflow_pdf.ipc.protocol import (
+                MessageType, decode_line, encode_message, make_pong_event, make_ready_event
+            )
+            dump = {{
+                k: os.environ.get(k)
+                for k in (
+                    "_PYI_APPLICATION_HOME_DIR",
+                    "_PYI_ARCHIVE_FILE",
+                    "_PYI_PARENT_PROCESS_LEVEL",
+                    "PYINSTALLER_RESET_ENVIRONMENT",
+                )
+            }}
+            Path({str(env_dump)!r}).write_text(json.dumps(dump), encoding="utf-8")
+            sys.stdout.write(encode_message(make_ready_event(pid=os.getpid(), rss_mb=20.0)))
+            sys.stdout.flush()
+            for line in sys.stdin:
+                msg = decode_line(line)
+                if msg is None:
+                    continue
+                if msg.type == MessageType.SHUTDOWN:
+                    break
+                if msg.type == MessageType.PING:
+                    sys.stdout.write(encode_message(make_pong_event(msg.request_id, rss_mb=21.0)))
+                    sys.stdout.flush()
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with WorkerManager(
+        max_workers=1,
+        worker_cmd=[sys.executable, str(probe_worker)],
+        log_path=tmp_path / "pyi_env_worker.log",
+    ) as wm:
+        assert wm.ping(timeout=5.0) == 21.0
+        pids = wm.active_pids()
+        assert len(pids) == 1
+        worker_pid = pids[0]
+
+        if sys.platform == "win32":
+            assert wm.has_job_object is True
+            assert wm.is_pid_in_job(worker_pid) is True
+            # CRITICAL: GUI / parent process itself must NEVER be inside the KILL_ON_JOB_CLOSE job!
+            assert wm.is_pid_in_job(os.getpid()) is False
+
+    observed = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert observed["_PYI_APPLICATION_HOME_DIR"] == r"C:\Temp\_MEI123456"
+    assert observed["_PYI_ARCHIVE_FILE"] == r"C:\Apps\EdiTool.exe"
+    assert observed["_PYI_PARENT_PROCESS_LEVEL"] == "1"
+    assert observed["PYINSTALLER_RESET_ENVIRONMENT"] is None
+
+
+def test_worker_manager_close_during_spawn_race_leaves_zero_orphans(tmp_path: Path) -> None:
+    """Regression test for lock-outside _spawn_slot() race: shutting down while a
+    worker is still starting up must immediately terminate the newcomer and leave 0 orphans."""
+    pid_file = tmp_path / "slow_spawn_pid.txt"
+    slow_worker = tmp_path / "slow_spawn_worker.py"
+    slow_worker.write_text(
+        textwrap.dedent(
+            f"""
+            import os, sys, time
+            from pathlib import Path
+            from inkflow_pdf.ipc.protocol import encode_message, make_ready_event
+            Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+            time.sleep(0.45)
+            sys.stdout.write(encode_message(make_ready_event(pid=os.getpid(), rss_mb=18.0)))
+            sys.stdout.flush()
+            time.sleep(10.0)
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    wm = WorkerManager(
+        max_workers=1,
+        worker_cmd=[sys.executable, str(slow_worker)],
+        log_path=tmp_path / "race_worker.log",
+    )
+    err_box: list[BaseException] = []
+
+    def _bg_ping() -> None:
+        try:
+            wm.ping(timeout=5.0)
+        except BaseException as exc:
+            err_box.append(exc)
+
+    th = threading.Thread(target=_bg_ping)
+    th.start()
+
+    # Wait until Popen has started the child inside _spawn_slot() (before READY)
+    deadline = time.monotonic() + 5.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert pid_file.exists(), "Slow worker failed to start"
+    spawned_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    # Trigger shutdown right in the middle of lock-outside _spawn_slot()!
+    wm.shutdown(timeout=1.5)
+    th.join(timeout=3.0)
+    assert not th.is_alive()
+    assert len(err_box) == 1
+    assert isinstance(err_box[0], RuntimeError)
+    assert wm.active_pids() == []
+
+    # Confirm the half-spawned process was killed and reaped (zero orphan)
+    wait_deadline = time.monotonic() + 1.5
+    while _is_win_pid_alive(spawned_pid) and time.monotonic() < wait_deadline:
+        time.sleep(0.05)
+    assert not _is_win_pid_alive(spawned_pid)
+
+
+def test_worker_manager_preflight_interrupts_fast_on_shutdown(tmp_path: Path) -> None:
+    """Verify preflight() aborts within <0.8s when shutdown() is called instead of hanging."""
+    mock_script = _write_mock_worker(tmp_path)
+    wm = WorkerManager(
+        max_workers=1,
+        worker_cmd=[sys.executable, str(mock_script)],
+        log_path=tmp_path / "pf_abort.log",
+    )
+    pf_box: list[FilePreflight] = []
+
+    def _run_pf() -> None:
+        pf_box.append(wm.preflight(tmp_path / "slow_preflight.pdf", timeout=20.0))
+
+    th = threading.Thread(target=_run_pf)
+    th.start()
+
+    deadline = time.monotonic() + 5.0
+    while not wm.active_pids() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    worker_pid = wm.active_pids()[0]
+    time.sleep(0.1)
+
+    t0 = time.perf_counter()
+    wm.shutdown(timeout=2.0)
+    elapsed = time.perf_counter() - t0
+    th.join(timeout=2.0)
+
+    assert not th.is_alive()
+    assert elapsed < 0.8, f"shutdown() during preflight took too long: {elapsed:.2f}s"
+    assert len(pf_box) == 1
+    assert pf_box[0].error_code == ErrorCode.ERR_CANCELLED
+    assert wm.crash_count == 0
+    assert not _is_win_pid_alive(worker_pid)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 Job Object test")
+def test_win32_job_object_kills_worker_when_parent_abruptly_killed(tmp_path: Path) -> None:
+    """Prove that if a parent process hosting WorkerManager is forcefully killed
+    (TerminateProcess / Task Manager), the Windows kernel immediately terminates its worker."""
+    mock_script = _write_mock_worker(tmp_path)
+    host_script = tmp_path / "job_host.py"
+    host_script.write_text(
+        textwrap.dedent(
+            f"""
+            import sys, time
+            from inkflow_pdf.ipc.worker_manager import WorkerManager
+            wm = WorkerManager(
+                max_workers=1,
+                worker_cmd=[sys.executable, {str(mock_script)!r}],
+                log_path={str(tmp_path / 'job_host_worker.log')!r},
+            )
+            wm.ping(timeout=5.0)
+            w_pid = wm.active_pids()[0]
+            print(f"WORKER_PID={{w_pid}}", flush=True)
+            time.sleep(30.0)
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    repo_src = str(Path(__file__).resolve().parents[2] / "src")
+    env["PYTHONPATH"] = repo_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    host_proc = subprocess.Popen(
+        [sys.executable, str(host_script)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    )
+    try:
+        assert host_proc.stdout is not None
+        line = host_proc.stdout.readline().strip()
+        assert line.startswith("WORKER_PID="), f"Unexpected host output: {line!r}"
+        worker_pid = int(line.split("=", 1)[1])
+        assert _is_win_pid_alive(worker_pid)
+
+        # Hard-kill parent (bypasses all Python finally / atexit handlers!)
+        host_proc.kill()
+        host_proc.wait(timeout=3.0)
+
+        # Kernel Job Object must reap worker_pid automatically
+        deadline = time.monotonic() + 2.0
+        while _is_win_pid_alive(worker_pid) and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert not _is_win_pid_alive(worker_pid), (
+            f"Orphan worker PID {worker_pid} survived parent kill — Job Object failed!"
+        )
+    finally:
+        if host_proc.poll() is None:
+            host_proc.kill()
+            host_proc.wait(timeout=2.0)
 
 
