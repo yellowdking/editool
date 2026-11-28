@@ -1,7 +1,7 @@
 """Versioned JSON configuration persistence for EdiTool.
 
-Stores user preferences under ``%LOCALAPPDATA%\EdiTool\config.json`` (or
-``EdiTool_Data\config.json`` when ``portable.flag`` is active) with atomic
+Stores user preferences under ``%LOCALAPPDATA%\\EdiTool\\config.json`` (or
+``EdiTool_Data\\config.json`` when ``portable.flag`` is active) with atomic
 writes, resilient fallback on corruption, and test-injectable path override.
 Enforces conservative concurrency (default ``max_workers=1``, upper bound ``2``).
 """
@@ -358,4 +358,3 @@ __all__ = [
     "load_config",
     "save_config",
 ]
-
