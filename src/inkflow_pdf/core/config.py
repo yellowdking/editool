@@ -81,6 +81,8 @@ class AppConfig:
     enhance_tables: bool = True
     merge_cross_page_tables: bool = True
     multi_column_strict: bool = False
+    body_only: bool = False
+    body_only_keep_toc: bool = False
     after_convert_action: str = "none"
     open_output_after_convert: bool = False
     window_geometry: dict[str, int] = field(default_factory=dict)
@@ -133,6 +135,8 @@ class AppConfig:
             enhance_tables=self.enhance_tables,
             merge_cross_page_tables=self.merge_cross_page_tables,
             multi_column_strict=self.multi_column_strict,
+            body_only=self.body_only,
+            body_only_keep_toc=self.body_only_keep_toc,
             conflict_policy=self.conflict_policy,
             output_dir=output_dir,
         )
@@ -149,6 +153,8 @@ class AppConfig:
         self.enhance_tables = options.enhance_tables
         self.merge_cross_page_tables = options.merge_cross_page_tables
         self.multi_column_strict = options.multi_column_strict
+        self.body_only = bool(options.body_only)
+        self.body_only_keep_toc = bool(options.body_only_keep_toc)
         self.conflict_policy = options.conflict_policy
         if options.output_dir:
             self.use_source_dir = False
@@ -182,6 +188,8 @@ class AppConfig:
             "enhance_tables": bool(self.enhance_tables),
             "merge_cross_page_tables": bool(self.merge_cross_page_tables),
             "multi_column_strict": bool(self.multi_column_strict),
+            "body_only": bool(self.body_only),
+            "body_only_keep_toc": bool(self.body_only_keep_toc),
             "after_convert_action": _normalize_after_convert_action(self.after_convert_action),
             "open_output_after_convert": bool(self.open_output_after_convert),
             "window_geometry": {
@@ -253,6 +261,8 @@ class AppConfig:
             enhance_tables=bool(data.get("enhance_tables", True)),
             merge_cross_page_tables=bool(data.get("merge_cross_page_tables", True)),
             multi_column_strict=bool(data.get("multi_column_strict", False)),
+            body_only=bool(data.get("body_only", False)),
+            body_only_keep_toc=bool(data.get("body_only_keep_toc", False)),
             after_convert_action=action,
             open_output_after_convert=open_after,
             window_geometry=geom,

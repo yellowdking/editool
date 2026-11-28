@@ -3,7 +3,8 @@
 Usage:
     editool convert <paths...> [-o <dir>] [--mode flowing|exact]
         [--preset general|academic|table|scan] [--pages 1-5]
-        [--ocr auto|force|off] [--password <pw>] [--json-report <file>]
+        [--ocr auto|force|off] [--body-only] [--keep-toc-in-body]
+        [--password <pw>] [--json-report <file>]
 
 Exit codes:
     0 — All files converted successfully (or skipped by conflict policy).
@@ -113,6 +114,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="重名处理策略: auto_rename / overwrite / skip（默认 auto_rename）",
     )
     conv.add_argument(
+        "--body-only",
+        action="store_true",
+        help="专注正文模式：自动过滤封面、版权页、扉页、致谢/前言、空白页与书脊护封等非正文页",
+    )
+    conv.add_argument(
+        "--keep-toc-in-body",
+        action="store_true",
+        help="配合 --body-only 使用：保留目录页并以 Word 制表位高保真排版",
+    )
+    conv.add_argument(
         "--password",
         default="",
         help="加密 PDF 打开密码（仅驻留内存，绝不落盘）",
@@ -168,6 +179,7 @@ def _write_json_report(
     target.parent.mkdir(parents=True, exist_ok=True)
     succeeded = sum(1 for r in reports if r.is_success)
     failed = len(reports) - succeeded
+    skipped_non_body_pages = sum(int(r.skipped_non_body_pages) for r in reports)
     payload = {
         "app": APP_NAME,
         "version": __version__,
@@ -176,6 +188,7 @@ def _write_json_report(
             "total": len(reports),
             "succeeded": succeeded,
             "failed": failed,
+            "skipped_non_body_pages": skipped_non_body_pages,
             "elapsed_sec": round(elapsed_sec, 3),
         },
         "results": [r.to_dict() for r in reports],
@@ -221,6 +234,10 @@ def run_cli(
     options.conflict_policy = ConflictPolicy(args.conflict)
     options.output_dir = args.output_dir or ""
     options.page_range = args.pages or ""
+    if args.body_only:
+        options.body_only = True
+    if args.keep_toc_in_body:
+        options.body_only_keep_toc = True
 
     inputs = _expand_input_paths(args.paths)
     if not inputs:
@@ -296,9 +313,14 @@ def run_cli(
                 sys.stdout.write("\n")
             if report.is_success:
                 if not args.quiet:
+                    skip_note = (
+                        f", 已过滤非正文 {report.skipped_non_body_pages} 页"
+                        if report.skipped_non_body_pages > 0
+                        else ""
+                    )
                     sys.stdout.write(
                         f"[OK]   {src.name} -> {report.output_path} "
-                        f"({report.converted_pages}/{report.total_pages} 页, {report.elapsed_sec:.2f}s)\n"
+                        f"({report.converted_pages}/{report.total_pages} 页{skip_note}, {report.elapsed_sec:.2f}s)\n"
                     )
             else:
                 sys.stderr.write(
