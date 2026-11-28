@@ -633,9 +633,14 @@ def test_ocr_routing_fallback_and_exception_isolation(tmp_path: Path, monkeypatc
     pdf_path = tmp_path / "scanned_and_native.pdf"
     pdf = pymupdf.open()
 
-    # Page 1: Pure image (SCANNED)
+    # Page 1: Pure image (SCANNED) with simulated dark text bars (non-blank scan)
     p1 = pdf.new_page(width=595, height=842)
     scan_im = Image.new("RGB", (600, 850), (255, 255, 255))
+    s_px = scan_im.load()
+    for ry in range(120, 420, 48):
+        for y in range(ry, ry + 14):
+            for x in range(60, 520):
+                s_px[x, y] = (24, 24, 24)
     sb = io.BytesIO()
     scan_im.save(sb, format="PNG")
     p1.insert_image(p1.rect, stream=sb.getvalue())
@@ -1246,13 +1251,492 @@ def test_v11_smart_image_downsampling_and_scanned_fallback_compression(tmp_path:
         f"Expected >70% size drop: docx={scan_docx.stat().st_size} vs raw_png={raw_scan_png_size}"
     )
 
-    # 3. Verify zero cv2 import in flowing/table/cjk/ir modules
+    # 3. Verify zero cv2 import in flowing/table/cjk/ir/book_filter modules
     for mod_name in (
         "inkflow_pdf.engine.ir",
         "inkflow_pdf.engine.cjk_fonts",
         "inkflow_pdf.engine.table_enhancer",
         "inkflow_pdf.engine.flowing_converter",
+        "inkflow_pdf.engine.book_filter",
     ):
         mod = sys.modules[mod_name]
         assert "cv2" not in mod.__dict__
 
+
+# ---------------------------------------------------------------------------
+# 15. V1.2 BookPageRole Filtering (Pass A Pre-OCR & Pass B State Machine)
+# ---------------------------------------------------------------------------
+
+
+def _make_ocr_para(
+    text: str,
+    *,
+    x0: float = 54.0,
+    y0: float = 100.0,
+    x1: float = 350.0,
+    y1: float = 116.0,
+    fs: float = 10.5,
+    align: str = "left",
+    heading_level: int = 0,
+    first_line_indent_pt: float = 0.0,
+    left_indent_pt: float = 0.0,
+    is_toc_entry: bool = False,
+    is_toc_subtitle: bool = False,
+    is_footnote: bool = False,
+    tab_stops: list[tuple[float, str, str]] | None = None,
+) -> Any:
+    from inkflow_pdf.engine.ir import ParagraphBlock, TextSpan
+
+    return ParagraphBlock(
+        text=text,
+        bbox=(x0, y0, x1, y1),
+        spans=[TextSpan(text=text, font_size_pt=fs)],
+        font_size_pt=fs,
+        alignment=align,
+        heading_level=heading_level,
+        first_line_indent_pt=first_line_indent_pt,
+        left_indent_pt=left_indent_pt,
+        is_toc_entry=is_toc_entry,
+        is_toc_subtitle=is_toc_subtitle,
+        is_footnote=is_footnote,
+        tab_stops=list(tab_stops or []),
+    )
+
+
+def test_v12_book_filter_pass_a_cover_spine_blank() -> None:
+    import numpy as np
+
+    from inkflow_pdf.engine.book_filter import (
+        BookPageRole,
+        classify_pre_ocr_role,
+        should_skip_page_before_ocr,
+    )
+
+    body_geom = PageGeometry(page_index=0, width_pt=405.0, height_pt=595.0)
+    spine_geom = PageGeometry(page_index=11, width_pt=60.0, height_pt=594.0)
+    jacket_geom = PageGeometry(page_index=12, width_pt=596.0, height_pt=1460.0)
+
+    # 1. Pure white blank image -> BLANK (always skipped even when body_only=False!)
+    white_img = np.full((300, 200, 3), 255, dtype=np.uint8)
+    assert classify_pre_ocr_role(2, 13, body_geom, white_img, median_geom=body_geom) == BookPageRole.BLANK
+    skip_default, role_default = should_skip_page_before_ocr(
+        2, 13, body_geom, 405.0, 595.0, white_img, [], ConvertOptions(body_only=False)
+    )
+    assert skip_default is True and role_default == BookPageRole.BLANK
+
+    # 2. Abnormal-size spine & unfolded dust jacket -> SPINE_JACKET
+    assert classify_pre_ocr_role(11, 13, spine_geom, None, median_geom=(405.0, 595.0)) == BookPageRole.SPINE_JACKET
+    assert classify_pre_ocr_role(12, 13, jacket_geom, None, median_geom=(405.0, 595.0)) == BookPageRole.SPINE_JACKET
+
+    # Under body_only=False, spine is NOT skipped; under body_only=True, spine IS skipped
+    assert should_skip_page_before_ocr(
+        11, 13, spine_geom, 405.0, 595.0, None, [], ConvertOptions(body_only=False)
+    )[0] is False
+    skip_spine, role_spine = should_skip_page_before_ocr(
+        11, 13, spine_geom, 405.0, 595.0, None, [], ConvertOptions(body_only=True)
+    )
+    assert skip_spine is True and role_spine == BookPageRole.SPINE_JACKET
+
+    # 3. High-saturation color cover & back cover in first/last 3 pages
+    color_cover = np.full((300, 200, 3), (35, 110, 195), dtype=np.uint8)
+    assert classify_pre_ocr_role(0, 13, body_geom, color_cover, median_geom=body_geom) == BookPageRole.COVER
+    assert classify_pre_ocr_role(12, 13, body_geom, color_cover, median_geom=body_geom) == BookPageRole.BACK_COVER
+
+    # 4. Normal white-paper body text page on p.1 is NOT flagged as cover
+    text_page = np.full((300, 200, 3), 252, dtype=np.uint8)
+    for ry in range(30, 270, 22):
+        text_page[ry : ry + 4, 25:175, :] = 30
+    assert classify_pre_ocr_role(0, 13, body_geom, text_page, median_geom=body_geom) is None
+
+    # 5. Bookmark cue for cover / back cover
+    assert classify_pre_ocr_role(0, 13, body_geom, None, toc_title="外封面", median_geom=body_geom) == BookPageRole.COVER
+    assert classify_pre_ocr_role(12, 13, body_geom, None, toc_title="内封底", median_geom=body_geom) == BookPageRole.BACK_COVER
+
+
+def test_v12_book_filter_pass_b_roles_toc_switch_and_body_only_false() -> None:
+    from inkflow_pdf.engine.book_filter import BookPageRole, filter_and_refine_ocr_pages
+    from inkflow_pdf.engine.ir import PageIR, TocSpec
+
+    def _geom(idx: int) -> PageGeometry:
+        return PageGeometry(page_index=idx, width_pt=405.0, height_pt=595.0, margin_left_pt=48.0, margin_right_pt=48.0)
+
+    def _build_book_pages() -> list[PageIR]:
+        return [
+            # p0: Title page (before TOC/body)
+            PageIR(
+                page_index=0,
+                geometry=_geom(0),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("通用理论导论", y0=140, y1=164, fs=18.0, align="center"),
+                    _make_ocr_para("[美] 某学者 著  张明 译", y0=200, y1=214, fs=11.0, align="center"),
+                    _make_ocr_para("某科学出版社", y0=500, y1=514, fs=11.0, align="center"),
+                ],
+            ),
+            # p1: TOC page
+            PageIR(
+                page_index=1,
+                geometry=_geom(1),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("目 录", y0=60, y1=80, fs=15.0, align="center", heading_level=1),
+                    _make_ocr_para("第一章 核心概念\t001", y0=120, y1=134, is_toc_entry=True),
+                    _make_ocr_para("第二章 方法分析\t045", y0=145, y1=159, is_toc_entry=True),
+                ],
+            ),
+            # p2: Front matter p1 (Acknowledgments + Roman I)
+            PageIR(
+                page_index=2,
+                geometry=_geom(2),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("致 谢", y0=70, y1=88, fs=14.0, align="center"),
+                    _make_ocr_para("本书得以完成要感谢许多同行与机构在研究期间给予的慷慨支持和宝贵建议。", y0=130, y1=180),
+                    _make_ocr_para("I", y0=540, y1=552, fs=9.0, align="center"),
+                ],
+            ),
+            # p3: Front matter p2 continuation (Roman II, no heading)
+            PageIR(
+                page_index=3,
+                geometry=_geom(3),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("同时也要感谢家人在漫长写作过程中的理解与陪伴，谨以此书献给所有读者。", y0=80, y1=140),
+                    _make_ocr_para("II", y0=540, y1=552, fs=9.0, align="center"),
+                ],
+            ),
+            # p4: Chapter divider (kept & normalized to Heading 1!)
+            PageIR(
+                page_index=4,
+                geometry=_geom(4),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("第一章", y0=200, y1=224, fs=18.0, align="center"),
+                    _make_ocr_para("核心概念与理论框架", y0=240, y1=262, fs=16.0, align="center"),
+                ],
+            ),
+            # p5: Body page 1 (Arabic 001)
+            PageIR(
+                page_index=5,
+                geometry=_geom(5),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("本章从历史语境出发系统梳理核心概念的演变脉络，分析制度变迁与日常经验之间的张力。", y0=90, y1=160),
+                    _make_ocr_para("001", y0=540, y1=552, fs=9.0, align="center"),
+                ],
+            ),
+            # p6: Notes / References (kept by default!)
+            PageIR(
+                page_index=6,
+                geometry=_geom(6),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("参考文献", y0=70, y1=88, fs=14.0, align="center"),
+                    _make_ocr_para("Smith, J. (2018). Structural Analysis of Modern Texts. Academic Press.", y0=120, y1=150),
+                ],
+            ),
+            # p7: Copyright / CIP page (skipped!)
+            PageIR(
+                page_index=7,
+                geometry=_geom(7),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("图书在版编目（CIP）数据", y0=90, y1=104),
+                    _make_ocr_para("ISBN 978-7-0000-0000-0", y0=120, y1=134),
+                    _make_ocr_para("出版发行：某出版社  责任编辑：李华", y0=150, y1=164),
+                    _make_ocr_para("开本：880×1230  印张：14.5  定价：68.00元", y0=180, y1=194),
+                    _make_ocr_para("版权所有 翻印必究", y0=210, y1=224),
+                ],
+            ),
+            # p8: Back matter (Afterword in last 15%, skipped!)
+            PageIR(
+                page_index=8,
+                geometry=_geom(8),
+                source_kind="ocr",
+                blocks=[
+                    _make_ocr_para("译后记", y0=70, y1=88, fs=14.0, align="center"),
+                    _make_ocr_para("在翻译本书的过程中，译者反复斟酌专业术语的中文表达，力求忠实通顺。", y0=120, y1=170),
+                ],
+            ),
+        ]
+
+    meta = PreprocessMeta(toc=[TocSpec(level=1, title="第一章 核心概念与理论框架", page_index=4)])
+
+    # (A) body_only=False -> ZERO pages skipped!
+    kept_default, skip_default = filter_and_refine_ocr_pages(_build_book_pages(), meta, ConvertOptions(body_only=False))
+    assert skip_default == 0
+    assert len(kept_default) == 9
+
+    # (B) body_only=True, body_only_keep_toc=False -> keeps ONLY chapter divider (p4), body (p5), notes/refs (p6)
+    kept_body, skip_body = filter_and_refine_ocr_pages(
+        _build_book_pages(), meta, ConvertOptions(body_only=True, body_only_keep_toc=False)
+    )
+    assert skip_body == 6
+    assert [p.page_index for p in kept_body] == [4, 5, 6]
+    assert kept_body[0].page_role == BookPageRole.CHAPTER_DIVIDER.value
+    # Chapter divider merged cleanly into Heading 1
+    assert len(kept_body[0].blocks) == 1
+    assert kept_body[0].blocks[0].heading_level == 1
+    assert "第一章 核心概念与理论框架" in kept_body[0].blocks[0].text
+    assert kept_body[1].page_role == BookPageRole.BODY.value
+    assert kept_body[2].page_role == BookPageRole.NOTES_REFS.value
+
+    # (C) body_only=True, body_only_keep_toc=True -> also preserves TOC (p1)
+    kept_with_toc, skip_with_toc = filter_and_refine_ocr_pages(
+        _build_book_pages(), meta, ConvertOptions(body_only=True, body_only_keep_toc=True)
+    )
+    assert skip_with_toc == 5
+    assert [p.page_index for p in kept_with_toc] == [1, 4, 5, 6]
+    assert kept_with_toc[0].page_role == BookPageRole.TOC.value
+
+
+# ---------------------------------------------------------------------------
+# 16. V1.2 Blank Scanned Page Zero-JPEG Interception
+# ---------------------------------------------------------------------------
+
+
+def test_v12_blank_scanned_page_never_embeds_white_jpeg(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "blank_and_text_scan.pdf"
+    pdf = pymupdf.open()
+
+    # Page 1: Pure white 1-bit/RGB blank scan page
+    p1 = pdf.new_page(width=405, height=595)
+    blank_buf = io.BytesIO()
+    Image.new("RGB", (500, 720), (255, 255, 255)).save(blank_buf, format="PNG")
+    p1.insert_image(p1.rect, stream=blank_buf.getvalue())
+
+    # Page 2: Non-blank scanned page with dark simulated text bars
+    p2 = pdf.new_page(width=405, height=595)
+    txt_im = Image.new("RGB", (500, 720), (255, 255, 255))
+    tpx = txt_im.load()
+    for ry in range(100, 500, 44):
+        for y in range(ry, ry + 12):
+            for x in range(50, 440):
+                tpx[x, y] = (20, 20, 20)
+    txt_buf = io.BytesIO()
+    txt_im.save(txt_buf, format="PNG")
+    p2.insert_image(p2.rect, stream=txt_buf.getvalue())
+
+    pdf.save(str(pdf_path))
+    pdf.close()
+
+    mock_ocr = _MockOCRBackend(
+        lines=[
+            OCRLine(
+                text="第二页有效正文内容完整保留。",
+                bbox=(60.0, 100.0, 420.0, 140.0),
+                words=[OCRWord(text="第二页有效正文内容完整保留。", bbox=(60.0, 100.0, 420.0, 140.0))],
+            )
+        ]
+    )
+
+    # (A) Default body_only=False: blank scan page still emits ZERO fallback JPEG!
+    opts_default = ConvertOptions(ocr_mode=OCRMode.AUTO, body_only=False)
+    pre = preprocess_pdf(pdf_path, opts_default)
+    doc_def, stats_def = convert_flowing(pre, opts_default, mock_ocr)
+    assert stats_def.blank_pages == 1
+    assert stats_def.ocr_pages == 1
+    assert stats_def.fallback_pages == 0
+    assert stats_def.images_embedded == 0
+    assert stats_def.skipped_non_body_pages == 0
+    with zipfile.ZipFile(io.BytesIO(_save_doc_bytes(doc_def)), "r") as zf:
+        assert not [n for n in zf.namelist() if n.startswith("word/media/")]
+
+    # (B) Even with NullOCRBackend, blank scan page emits ZERO blank JPEG (only real page 2 falls back)
+    doc_null, stats_null = convert_flowing(pre, opts_default, NullOCRBackend())
+    assert stats_null.blank_pages == 1
+    assert stats_null.fallback_pages == 1
+    assert stats_null.images_embedded == 1
+
+    # (C) body_only=True counts blank scan page in skipped_non_body_pages
+    opts_body = ConvertOptions(ocr_mode=OCRMode.AUTO, body_only=True)
+    doc_body, stats_body = convert_flowing(pre, opts_body, mock_ocr)
+    assert stats_body.blank_pages == 1
+    assert stats_body.skipped_non_body_pages == 1
+    assert stats_body.images_embedded == 0
+    assert "第二页有效正文内容完整保留" in "\n".join(p.text for p in doc_body.paragraphs)
+
+
+# ---------------------------------------------------------------------------
+# 17. V1.2 OCR Cross-Page Header/Footer Stripping & Cross-Page Continuation + Footnote Deferral
+# ---------------------------------------------------------------------------
+
+
+def test_v12_ocr_cross_page_hf_stripping_and_continuation_with_footnote_deferral() -> None:
+    from inkflow_pdf.core.models import HeaderFooterMode
+    from inkflow_pdf.engine.book_filter import filter_and_refine_ocr_pages
+    from inkflow_pdf.engine.ir import PageIR
+
+    g0 = PageGeometry(page_index=0, width_pt=405.0, height_pt=595.0, margin_left_pt=45.0, margin_right_pt=45.0)
+    g1 = PageGeometry(page_index=1, width_pt=405.0, height_pt=595.0, margin_left_pt=45.0, margin_right_pt=45.0)
+    g2 = PageGeometry(page_index=2, width_pt=405.0, height_pt=595.0, margin_left_pt=45.0, margin_right_pt=45.0)
+
+    pages = [
+        PageIR(
+            page_index=0,
+            geometry=g0,
+            source_kind="ocr",
+            blocks=[
+                _make_ocr_para("这是一段跨页未完结的自然段上半部分，用于验证在页底没有句末终止标点且", x0=45, y0=90, x1=355, y1=140, fs=10.5),
+                # Page-bottom footnote (must NOT wedge inside the merged sentence!)
+                _make_ocr_para("① 译注：此处术语在原文中具有多重语境含义，详见导论讨论。", x0=45, y0=470, x1=340, y1=490, fs=8.5),
+                # Running footer with book title + page number
+                _make_ocr_para("002 现代情感结构研究", x0=45, y0=548, x1=220, y1=560, fs=8.5),
+            ],
+        ),
+        PageIR(
+            page_index=1,
+            geometry=g1,
+            source_kind="ocr",
+            blocks=[
+                # Unindented continuation of page 0's sentence
+                _make_ocr_para("下一页首行没有首行缩进时，能够被无缝拼接为完整的一段正文。", x0=45, y0=85, x1=350, y1=120, fs=10.5, first_line_indent_pt=0.0),
+                # New indented paragraph (must stay separate)
+                _make_ocr_para("接下来是一个带首行缩进的新段落，应当独立成段保存。", x0=45, y0=135, x1=340, y1=165, fs=10.5, first_line_indent_pt=21.0),
+                # Odd-page running footer with slight OCR typo (Jaccard >= 0.65)
+                _make_ocr_para("003 现代情感结〗构研究", x0=45, y0=548, x1=225, y1=560, fs=8.5),
+            ],
+        ),
+        PageIR(
+            page_index=2,
+            geometry=g2,
+            source_kind="ocr",
+            blocks=[
+                # Indented paragraph after finished sentence -> must NOT merge into page 1
+                _make_ocr_para("第三页的独立新段落保留自身段落边界。", x0=45, y0=85, x1=340, y1=115, fs=10.5, first_line_indent_pt=21.0),
+                _make_ocr_para("004 现代情感结构研究", x0=45, y0=548, x1=220, y1=560, fs=8.5),
+            ],
+        ),
+    ]
+
+    meta = PreprocessMeta()
+    opts = ConvertOptions(hf_mode=HeaderFooterMode.NATIVE, body_only=False)
+    refined, skipped = filter_and_refine_ocr_pages(pages, meta, opts)
+
+    assert skipped == 0
+    assert len(refined) == 3
+
+    # 1. All 3 running footers (including the noisy OCR typo one) were stripped from body blocks
+    all_texts = [b.text for p in refined for b in p.blocks]
+    assert not any("现代情感结构研究" in t or "现代情感结〗构研究" in t for t in all_texts)
+    # Native H/F metadata was backfilled for Stage-6 Word footer injection
+    assert meta.header_footer.has_footer is True
+    assert meta.header_footer.has_page_number is True
+    assert meta.header_footer.page_number_in_footer is True
+
+    # 2. Cross-page sentence merged seamlessly AND footnote stayed AFTER the completed sentence!
+    p0_texts = [b.text for b in refined[0].blocks]
+    assert len(p0_texts) == 2
+    assert p0_texts[0].startswith("这是一段跨页未完结的自然段上半部分")
+    assert p0_texts[0].endswith("能够被无缝拼接为完整的一段正文。")
+    assert p0_texts[1].startswith("① 译注：")
+    assert refined[0].blocks[1].is_footnote is True
+    assert getattr(refined[1], "_suppress_page_break", False) is True
+
+    # 3. Remaining paragraphs on page 1 and page 2 preserved intact
+    assert [b.text for b in refined[1].blocks] == ["接下来是一个带首行缩进的新段落，应当独立成段保存。"]
+    assert [b.text for b in refined[2].blocks] == ["第三页的独立新段落保留自身段落边界。"]
+
+
+# ---------------------------------------------------------------------------
+# 18. V1.2 TOC Right-Aligned Dot-Leader Tab Stops OOXML & Pipeline Skipped Summary
+# ---------------------------------------------------------------------------
+
+
+def test_v12_toc_tab_stops_ooxml_and_pipeline_skipped_non_body_report(tmp_path: Path) -> None:
+    from tests.benchmark.verify_docx import check_layer1_opc
+    from inkflow_pdf.engine.flowing_converter import _write_page_ir_to_doc
+    from inkflow_pdf.engine.ir import ConvertStats, PageIR
+
+    # (A) TOC right-aligned dot-leader <w:tabs><w:tab w:val="right" w:leader="dot" w:pos="..."/></w:tabs> + <w:tab/>
+    geom = PageGeometry(page_index=0, width_pt=405.0, height_pt=595.0, margin_left_pt=45.0, margin_right_pt=45.0)
+    toc_ir = PageIR(
+        page_index=0,
+        geometry=geom,
+        source_kind="ocr",
+        blocks=[
+            _make_ocr_para("目 录", y0=60, y1=80, fs=15.0, align="center", heading_level=1),
+            _make_ocr_para(
+                "第一章 理论起点\t001",
+                y0=110,
+                y1=124,
+                fs=10.5,
+                is_toc_entry=True,
+                tab_stops=[(315.0, "right", "dot")],
+            ),
+            _make_ocr_para(
+                "历史与情感性事件",
+                y0=130,
+                y1=142,
+                fs=9.5,
+                is_toc_subtitle=True,
+                left_indent_pt=24.0,
+            ),
+            _make_ocr_para(
+                "第二章 实证分析\t045",
+                y0=155,
+                y1=169,
+                fs=10.5,
+                is_toc_entry=True,  # Auto-computes printable width right dot tab when tab_stops empty
+            ),
+        ],
+    )
+
+    doc = Document()
+    stats = ConvertStats()
+    _write_page_ir_to_doc(doc, toc_ir, ConvertOptions(), stats)
+    out_toc = tmp_path / "toc_tabs_v12.docx"
+    doc.save(str(out_toc))
+    assert check_layer1_opc(out_toc).passed
+
+    reloaded = Document(str(out_toc))
+    p_ch1 = next(p for p in reloaded.paragraphs if "第一章 理论起点" in p.text)
+    p_sub = next(p for p in reloaded.paragraphs if "历史与情感性事件" in p.text)
+    p_ch2 = next(p for p in reloaded.paragraphs if "第二章 实证分析" in p.text)
+
+    # Original \t preserved in text and emitted as <w:tab/>
+    assert "\t001" in p_ch1.text
+    assert "\t045" in p_ch2.text
+
+    xml_ch1 = etree.tostring(p_ch1._p, encoding="unicode")
+    xml_ch2 = etree.tostring(p_ch2._p, encoding="unicode")
+    assert 'w:val="right"' in xml_ch1 and 'w:leader="dot"' in xml_ch1 and "<w:tab/>" in xml_ch1
+    assert 'w:pos="6300"' in xml_ch1  # 315.0 pt * 20 twips/pt
+    assert 'w:val="right"' in xml_ch2 and 'w:leader="dot"' in xml_ch2 and "<w:tab/>" in xml_ch2
+
+    # Subtitle left indent cleanly applied
+    assert p_sub.paragraph_format.left_indent is not None
+    assert abs(p_sub.paragraph_format.left_indent.pt - 24.0) < 0.5
+
+    # (B) End-to-end pipeline.run_conversion propagates skipped_non_body_pages & info notice
+    book_pdf = tmp_path / "mini_book_body_only.pdf"
+    pdf = pymupdf.open()
+    # p1: Spine (narrow 60pt width -> Pass A SPINE_JACKET)
+    p_spine = pdf.new_page(width=60, height=595)
+    p_spine.insert_text((10, 100), "书脊", fontsize=10, **_cjk_font_kwargs())
+    # p2: Copyright / CIP page -> Pass B COPYRIGHT
+    p_cip = pdf.new_page(width=405, height=595)
+    p_cip.insert_text((45, 100), "图书在版编目（CIP）数据", fontsize=10, **_cjk_font_kwargs())
+    p_cip.insert_text((45, 125), "ISBN 978-7-0000-1234-5", fontsize=10, **_cjk_font_kwargs())
+    p_cip.insert_text((45, 150), "出版发行：通用出版社  责任编辑：王明", fontsize=10, **_cjk_font_kwargs())
+    p_cip.insert_text((45, 175), "印张：12.5  定价：59.00元  版权所有 翻印必究", fontsize=10, **_cjk_font_kwargs())
+    # p3..p6: Body pages
+    for i in range(4):
+        pb = pdf.new_page(width=405, height=595)
+        pb.insert_text((45, 90), f"第{i + 1}章 正文核心论述内容完整保留，用于验证专注正文模式精准输出。", fontsize=11, **_cjk_font_kwargs())
+    pdf.save(str(book_pdf))
+    pdf.close()
+
+    out_body = tmp_path / "mini_book_body_only.docx"
+    rep = run_conversion(book_pdf, out_body, ConvertOptions(body_only=True))
+    assert rep.is_success
+    assert rep.skipped_non_body_pages == 2
+    assert any("专注正文模式已自动跳过 2 页" in w for w in rep.warnings)
+    assert check_layer1_opc(out_body).passed
+
+    body_doc = Document(str(out_body))
+    joined_body = "\n".join(p.text for p in body_doc.paragraphs)
+    assert "正文核心论述内容完整保留" in joined_body
+    assert "ISBN" not in joined_body
+    # Abnormal spine section was never created!
+    assert len(body_doc.sections) == 1
