@@ -36,3 +36,5 @@ Thumbs.db
 *.log
 *.docx
 !tests/**/expected/*.docx
+EdiTool_Data/
+portable.flag
