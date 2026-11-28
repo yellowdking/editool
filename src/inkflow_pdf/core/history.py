@@ -1,7 +1,7 @@
 """SQLite conversion history store with 500-record rolling retention.
 
-Persists metadata under ``%LOCALAPPDATA%\EdiTool\history.db`` (or
-``EdiTool_Data\history.db`` when ``portable.flag`` is active; injectable for
+Persists metadata under ``%LOCALAPPDATA%\\EdiTool\\history.db`` (or
+``EdiTool_Data\\history.db`` when ``portable.flag`` is active; injectable for
 tests). Strictly prohibits persisting passwords or document body text, and
 explicitly closes SQLite connections after every transaction for zero handle leaks.
 """
