@@ -22,19 +22,17 @@ import pdfplumber
 import pymupdf
 
 from inkflow_pdf.core.models import ConvertOptions
+from inkflow_pdf.engine.cjk_fonts import clean_cjk_fake_spaces, strip_subset_prefix
 from inkflow_pdf.engine.ir import BBox, EnhancedCell, EnhancedTable, PageGeometry
 
 logger = logging.getLogger(__name__)
 
 MAX_WORD_TABLE_COLS = 63
 DEFAULT_CROSS_PAGE_OVERLAP = 0.85
+_FAST_TEXT_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 # Illegal XML 1.0 control characters (keep \t \n \r and all valid astral Unicode like 𠮷/𠀀)
 _ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-# Internal CJK fake space between two CJK / fullwidth chars (including Ext B-G)
-_CJK_CLASS = r"[\u3000-\u303F\u3040-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\U00020000-\U000323AF]"
-_CJK_FAKE_SPACE_RE = re.compile(rf"(?<={_CJK_CLASS})[ \t]+(?={_CJK_CLASS})")
 _NUMERIC_TOKEN_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[%‰℃°万元亿$¥€]?$")
 
 
@@ -122,7 +120,7 @@ def _is_cjk_char(ch: str) -> bool:
 def _clean_cell_line_text(text: str) -> str:
     cleaned = text.replace("\u00a0", " ")
     cleaned = _ILLEGAL_XML_CTRL_RE.sub("", cleaned)
-    cleaned = _CJK_FAKE_SPACE_RE.sub("", cleaned)
+    cleaned = clean_cjk_fake_spaces(cleaned)
     return cleaned.strip()
 
 
@@ -153,7 +151,7 @@ def _join_spans_on_line(spans: list[dict[str, Any]]) -> str:
             curr_ch = stripped[0]
             if _is_cjk_char(prev_ch) and _is_cjk_char(curr_ch):
                 if gap > max(prev_fs, fs) * 1.6:
-                    parts.append(" ")
+                    parts.append("   ")
             elif _is_cjk_char(prev_ch) or _is_cjk_char(curr_ch):
                 if gap > max(prev_fs, fs) * 0.7:
                     parts.append(" ")
@@ -175,15 +173,118 @@ def _rgb_tuple_to_hex(color: Any) -> str | None:
     if isinstance(color, (tuple, list)):
         if len(color) == 3:
             r, g, b = (int(round(max(0.0, min(1.0, float(c))) * 255)) for c in color)
-            if r >= 250 and g >= 250 and b >= 250:
+            if r >= 253 and g >= 253 and b >= 253:
                 return None
             return f"{r:02X}{g:02X}{b:02X}"
         if len(color) == 1:
             g = int(round(max(0.0, min(1.0, float(color[0]))) * 255))
-            if g >= 250:
+            if g >= 253:
                 return None
             return f"{g:02X}{g:02X}{g:02X}"
     return None
+
+
+def _hex_luminance(hex_color: str | None) -> float:
+    if not hex_color or len(hex_color) != 6:
+        return 255.0
+    try:
+        r = int(hex_color[0:2], 16)
+        g = int(hex_color[2:4], 16)
+        b = int(hex_color[4:6], 16)
+        return 0.299 * r + 0.587 * g + 0.114 * b
+    except Exception:
+        return 255.0
+
+
+def _int_color_to_cell_hex(color_val: Any, bg_color: str | None = None) -> str | None:
+    """Convert PyMuPDF 24-bit span color integer to meaningful cell hex color (None for standard black ink)."""
+    if color_val is None:
+        return None
+    try:
+        ci = int(color_val) & 0xFFFFFF
+    except Exception:
+        return None
+    r = (ci >> 16) & 0xFF
+    g = (ci >> 8) & 0xFF
+    b = ci & 0xFF
+    # Standard dark gray/black text -> leave None so default theme/automatic dark ink applies
+    if r <= 42 and g <= 42 and b <= 42 and (max(r, g, b) - min(r, g, b)) <= 18:
+        return None
+    # Near-white text is only valid on dark header/cell backgrounds (prevent white-on-white invisibility)
+    if r >= 242 and g >= 242 and b >= 242:
+        if bg_color and _hex_luminance(bg_color) < 145.0:
+            return f"{r:02X}{g:02X}{b:02X}"
+        return None
+    return f"{r:02X}{g:02X}{b:02X}"
+
+
+def _summarize_cell_color_and_font(
+    spans: Sequence[dict[str, Any]],
+    bg_color: str | None = None,
+) -> tuple[str | None, str]:
+    """Select dominant text color hex (prioritizing semantic red/green/accent ink) and font name."""
+    if not spans:
+        return None, ""
+    color_weights: dict[str, int] = {}
+    chromatic_weights: dict[str, int] = {}
+    font_weights: dict[str, int] = {}
+    total_w = 0
+
+    for sp in spans:
+        w = max(1, len(str(sp.get("text") or "").strip()))
+        total_w += w
+        fn = str(sp.get("font") or "").strip()
+        if fn:
+            font_weights[fn] = font_weights.get(fn, 0) + w
+        chex = _int_color_to_cell_hex(sp.get("color"), bg_color=bg_color)
+        if chex:
+            color_weights[chex] = color_weights.get(chex, 0) + w
+            r = int(chex[0:2], 16)
+            g = int(chex[2:4], 16)
+            b = int(chex[4:6], 16)
+            if max(r, g, b) - min(r, g, b) >= 36:
+                chromatic_weights[chex] = chromatic_weights.get(chex, 0) + w
+
+    best_font = max(font_weights.items(), key=lambda kv: kv[1])[0] if font_weights else ""
+    best_color: str | None = None
+    if chromatic_weights:
+        top_c, top_cw = max(chromatic_weights.items(), key=lambda kv: kv[1])
+        if top_cw >= max(1, int(total_w * 0.40)):
+            best_color = top_c
+    if best_color is None and color_weights:
+        top_c, top_cw = max(color_weights.items(), key=lambda kv: kv[1])
+        if top_cw >= max(1, int(total_w * 0.55)):
+            best_color = top_c
+    return best_color, best_font
+
+
+def _match_cell_bg_color(
+    cell_bbox: BBox,
+    fill_rects: Sequence[tuple[BBox, str]] | None,
+    row_band: tuple[float, float] | None = None,
+) -> str | None:
+    """Match a cell (or its full row band) against non-white background fill rectangles."""
+    if not fill_rects:
+        return None
+    cell_area = max(_bbox_area(cell_bbox), 1.0)
+    best_hex: str | None = None
+    best_ratio = 0.0
+    for fbbox, fhex in fill_rects:
+        ratio = _bbox_intersection_area(cell_bbox, fbbox) / cell_area
+        if ratio >= 0.48 and ratio > best_ratio:
+            best_ratio = ratio
+            best_hex = fhex
+    if best_hex is not None:
+        return best_hex
+    if row_band is not None:
+        band_box: BBox = (cell_bbox[0], row_band[0], cell_bbox[2], row_band[1])
+        band_area = max(_bbox_area(band_box), 1.0)
+        for fbbox, fhex in fill_rects:
+            ratio = _bbox_intersection_area(band_box, fbbox) / band_area
+            if ratio >= 0.50 and ratio > best_ratio:
+                best_ratio = ratio
+                best_hex = fhex
+    return best_hex
 
 
 def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
@@ -191,7 +292,7 @@ def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
     rect = fitz_page.rect
     spans_out: list[dict[str, Any]] = []
     try:
-        tdict = fitz_page.get_text("dict", clip=rect)
+        tdict = fitz_page.get_text("dict", clip=rect, flags=_FAST_TEXT_DICT_FLAGS)
     except Exception:
         return spans_out
 
@@ -215,10 +316,11 @@ def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
                 sr = pymupdf.Rect(sb) & rect
                 if sr.is_empty:
                     continue
-                font_name = str(sp.get("font") or "")
+                raw_font = str(sp.get("font") or "")
+                font_name = strip_subset_prefix(raw_font)
                 flags = int(sp.get("flags", 0))
                 is_bold = bool(flags & 16) or any(
-                    k in font_name.lower() for k in ("bold", "heavy", "black", "demi", "msyhbd")
+                    k in raw_font.lower() for k in ("bold", "heavy", "black", "demi", "msyhbd", "simhei", "fzht")
                 )
                 spans_out.append(
                     {
@@ -229,6 +331,7 @@ def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
                         "size": float(sp.get("size", 10.0) or 10.0),
                         "bold": is_bold,
                         "font": font_name,
+                        "color": sp.get("color"),
                     }
                 )
     return spans_out
@@ -238,8 +341,8 @@ def _extract_cell_content(
     page_spans: list[dict[str, Any]],
     cell_bbox: BBox,
     fill_rects: list[tuple[BBox, str]] | None = None,
-) -> tuple[str, bool, float, str, str | None]:
-    """Extract text, bold, font_size, alignment, and background hex for a single cell bbox."""
+) -> tuple[str, bool, float, str, str | None, str | None, str]:
+    """Extract text, bold, font_size, alignment, bg_color, color_hex, and font_name for a cell bbox."""
     cx0, cy0, cx1, cy1 = cell_bbox
     pad_x = 1.5
     pad_y = 1.5
@@ -248,16 +351,10 @@ def _extract_cell_content(
         if (cx0 - pad_x) <= sp["cx"] <= (cx1 + pad_x) and (cy0 - pad_y) <= sp["cy"] <= (cy1 + pad_y):
             matched.append(sp)
 
-    bg_color: str | None = None
-    if fill_rects:
-        cell_area = max(_bbox_area(cell_bbox), 1.0)
-        for fbbox, fhex in fill_rects:
-            if _bbox_intersection_area(cell_bbox, fbbox) / cell_area >= 0.55:
-                bg_color = fhex
-                break
+    bg_color = _match_cell_bg_color(cell_bbox, fill_rects)
 
     if not matched:
-        return "", False, 10.0, "left", bg_color
+        return "", False, 10.0, "left", bg_color, None, ""
 
     # Group matched spans into visual lines by Y overlap
     matched.sort(key=lambda s: (s["cy"], s["bbox"][0]))
@@ -288,6 +385,7 @@ def _extract_cell_content(
     is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.60
     sizes = [s["size"] for s in matched]
     avg_fs = round(max(6.0, min(28.0, statistics.median(sizes))), 1) if sizes else 10.0
+    color_hex, font_name = _summarize_cell_color_and_font(matched, bg_color=bg_color)
 
     # Alignment inference inside cell
     cell_w = max(cx1 - cx0, 1.0)
@@ -304,7 +402,7 @@ def _extract_cell_content(
         elif right_gap < left_gap * 0.45 and left_gap > 6.0:
             alignment = "right"
 
-    return full_text, is_bold, avg_fs, alignment, bg_color
+    return full_text, is_bold, avg_fs, alignment, bg_color, color_hex, font_name
 
 
 def _extract_fill_rects(fitz_page: pymupdf.Page) -> list[tuple[BBox, str]]:
@@ -387,6 +485,8 @@ def clamp_table_columns(
                 "bold": cell.bold,
                 "font_size_pt": cell.font_size_pt,
                 "bg_color": cell.bg_color,
+                "color_hex": cell.color_hex,
+                "font_name": cell.font_name,
             }
         )
 
@@ -476,6 +576,8 @@ def clamp_table_columns(
         has_borders=table.has_borders,
         is_three_line=table.is_three_line,
         has_header_row=table.has_header_row,
+        header_rows=table.header_rows,
+        has_inside_h=table.has_inside_h,
         source=table.source,
         continued_from_prev=table.continued_from_prev,
         merged_page_indices=list(table.merged_page_indices),
@@ -490,6 +592,7 @@ def _finalize_cell_grid(
     """Produce a conflict-free cell list covering the full n_rows x n_cols grid."""
     occupied: list[list[bool]] = [[False] * n_cols for _ in range(n_rows)]
     cells_out: list[EnhancedCell] = []
+    row_bg_colors: dict[int, list[str | None]] = {r: [] for r in range(n_rows)}
 
     for a in sorted(anchors, key=lambda x: (x["row"], x["col"])):
         r0 = max(0, min(n_rows - 1, int(a["row"])))
@@ -514,6 +617,10 @@ def _finalize_cell_grid(
                 break
             actual_rs += 1
 
+        bg_val = a.get("bg_color")
+        if actual_rs == 1:
+            row_bg_colors[r0].append(bg_val)
+
         cells_out.append(
             EnhancedCell(
                 row=r0,
@@ -525,7 +632,9 @@ def _finalize_cell_grid(
                 alignment=str(a.get("alignment", "left")),
                 bold=bool(a.get("bold", False)),
                 font_size_pt=float(a.get("font_size_pt", 10.0)),
-                bg_color=a.get("bg_color"),
+                bg_color=bg_val,
+                color_hex=a.get("color_hex"),
+                font_name=str(a.get("font_name", "")),
                 is_merged_continuation=False,
             )
         )
@@ -541,15 +650,25 @@ def _finalize_cell_grid(
                             col_span=1,
                             text="",
                             bbox=a.get("bbox", (0.0, 0.0, 0.0, 0.0)),
+                            bg_color=bg_val,
                             is_merged_continuation=True,
                         )
                     )
+
+    # Propagate uniform row-band background color (e.g. zebra stripes) to any empty cells on that row
+    uniform_row_bg: dict[int, str | None] = {}
+    for r, bgs in row_bg_colors.items():
+        non_null = [b for b in bgs if b]
+        if non_null and len(non_null) == len(bgs) and len(set(non_null)) == 1:
+            uniform_row_bg[r] = non_null[0]
+        else:
+            uniform_row_bg[r] = None
 
     # Fill any gaps with empty cells
     for r in range(n_rows):
         for c in range(n_cols):
             if not occupied[r][c]:
-                cells_out.append(EnhancedCell(row=r, col=c, text=""))
+                cells_out.append(EnhancedCell(row=r, col=c, text="", bg_color=uniform_row_bg.get(r)))
 
     cells_out.sort(key=lambda cell: (cell.row, cell.col))
     return cells_out
@@ -618,7 +737,9 @@ def _build_table_from_cell_bboxes(
         cs = max(1, min(c1 - c0, n_cols - c0))
         rs = max(1, min(r1 - r0, n_rows - r0))
 
-        text, is_bold, fs, align, bg_color = _extract_cell_content(page_spans, cb, fill_rects)
+        text, is_bold, fs, align, bg_color, color_hex, font_name = _extract_cell_content(
+            page_spans, cb, fill_rects
+        )
         if text.strip():
             non_empty_cells += 1
 
@@ -635,6 +756,8 @@ def _build_table_from_cell_bboxes(
                 "bold": is_bold,
                 "font_size_pt": fs,
                 "bg_color": bg_color,
+                "color_hex": color_hex,
+                "font_name": font_name,
             }
 
     if non_empty_cells < 2:
@@ -643,13 +766,29 @@ def _build_table_from_cell_bboxes(
     cells = _finalize_cell_grid(n_rows, n_cols, list(anchors_map.values()))
     col_widths = [round(col_bounds[i + 1] - col_bounds[i], 2) for i in range(n_cols)]
 
-    # Detect header row heuristic (row 0 bold, shaded, or spans across columns)
+    # Detect header row(s) heuristic (supporting multi-row composite headers like rowspan+colspan)
     row0_anchors = [c for c in cells if c.row == 0 and not c.is_merged_continuation]
     has_header = bool(
         is_three_line
         or any(c.bold or c.bg_color or c.col_span > 1 for c in row0_anchors)
         or (n_rows >= 2 and all(c.text.strip() for c in row0_anchors))
     )
+    hdr_rows = 1 if has_header else 0
+    if has_header and n_rows >= 3 and row0_anchors:
+        max_r0_span = max((c.row_span for c in row0_anchors if c.row_span < n_rows), default=1)
+        if max_r0_span > 1 and any(c.row_span == 1 for c in row0_anchors):
+            hdr_rows = min(3, max_r0_span)
+        elif any(c.col_span > 1 for c in row0_anchors):
+            row1_anchors = [c for c in cells if c.row == 1 and not c.is_merged_continuation]
+            row2_anchors = [c for c in cells if c.row == 2 and not c.is_merged_continuation]
+            r0_bgs = {c.bg_color for c in row0_anchors if c.bg_color}
+            r1_bgs = {c.bg_color for c in row1_anchors if c.bg_color}
+            r2_bgs = {c.bg_color for c in row2_anchors if c.bg_color}
+            if row1_anchors and (
+                (r0_bgs and r1_bgs == r0_bgs and r2_bgs != r0_bgs)
+                or (all(c.bold for c in row1_anchors) and not all(c.bold for c in row2_anchors))
+            ):
+                hdr_rows = 2
 
     tb = EnhancedTable(
         page_index=page_index,
@@ -662,6 +801,7 @@ def _build_table_from_cell_bboxes(
         has_borders=has_borders,
         is_three_line=is_three_line,
         has_header_row=has_header,
+        header_rows=max(1, hdr_rows) if has_header else 0,
         source=source,
         merged_page_indices=[page_index],
     )
@@ -1048,14 +1188,14 @@ def _detect_three_line_tables(
                 continue
             tx0 = min(r[0] for r in sg)
             tx1 = max(r[2] for r in sg)
-            ty_top = sg[0][1]
-            ty_hdr = sg[1][1]
-            ty_bot = sg[-1][1]
+            tw = max(1.0, tx1 - tx0)
+            full_rules = [r for r in sg if (r[2] - r[0]) >= tw * 0.82]
+            if len(full_rules) < 3:
+                full_rules = sg
 
+            ty_top = full_rules[0][1]
+            ty_bot = full_rules[-1][1]
             if ty_bot - ty_top < 24.0:
-                continue
-            # Header band sanity check
-            if ty_hdr - ty_top < 8.0 or ty_hdr - ty_top > 120.0:
                 continue
 
             table_bbox = _clamp_bbox((tx0, ty_top, tx1, ty_bot), page_rect)
@@ -1072,6 +1212,32 @@ def _detect_three_line_tables(
                 and (ty_top - 2.0) <= sp["cy"] <= (ty_bot + 2.0)
             ]
             if len(t_spans) < 4:
+                continue
+
+            # Distinguish classic academic three-line table (3-4 rules, unlined body) vs modern
+            # horizontal-line report table (no vertical lines, horizontal separator rules between rows)
+            band_vis_counts: list[int] = []
+            for bi in range(len(full_rules) - 1):
+                by0, by1 = full_rules[bi][1], full_rules[bi + 1][1]
+                bspans = [sp for sp in t_spans if (by0 - 1.5) < sp["cy"] <= (by1 + 1.5)]
+                band_vis_counts.append(len(_extract_visual_row_fragments(bspans)))
+
+            is_modern_hline = False
+            if len(full_rules) >= 5:
+                is_modern_hline = True
+            elif len(full_rules) == 4 and band_vis_counts == [1, 1, 1]:
+                outer_th = max(full_rules[0][3], full_rules[-1][3])
+                inner_th = min(full_rules[1][3], full_rules[2][3])
+                if outer_th <= inner_th * 1.35:
+                    is_modern_hline = True
+
+            # Determine header divider rule Y
+            ty_hdr = full_rules[1][1]
+            if not is_modern_hline and len(full_rules) == 4:
+                if band_vis_counts[0] == 1 and band_vis_counts[1] == 1 and band_vis_counts[2] >= 2:
+                    ty_hdr = full_rules[2][1]
+
+            if ty_hdr - ty_top < 8.0 or ty_hdr - ty_top > 140.0:
                 continue
 
             hdr_spans = [sp for sp in t_spans if sp["cy"] <= ty_hdr + 1.5]
@@ -1094,7 +1260,7 @@ def _detect_three_line_tables(
             if n_cols < 2:
                 continue
 
-            # Verify multi-column density: at least 50% of rows must occupy >= 2 columns
+            # Verify multi-column density: at least 45% of rows must occupy >= 2 columns
             all_vis_rows = hdr_rows + body_rows
             multi_col_rows = 0
             for vr in all_vis_rows:
@@ -1108,38 +1274,76 @@ def _detect_three_line_tables(
             if multi_col_rows < max(2, int(len(all_vis_rows) * 0.45)):
                 continue
 
-            # Group body visual rows into logical rows (merging wrapped multi-line cells!)
             logical_hdr_rows = _assign_rows_to_grid(hdr_rows, col_bounds, merge_wrapped=False)
-            logical_body_rows = _assign_rows_to_grid(body_rows, col_bounds, merge_wrapped=True)
+            if is_modern_hline:
+                logical_body_rows = []
+                for bi in range(1, len(full_rules) - 1):
+                    by0, by1 = full_rules[bi][1], full_rules[bi + 1][1]
+                    bspans = [sp for sp in t_spans if (by0 + 1.0) < sp["cy"] <= (by1 + 1.5)]
+                    bvis = _extract_visual_row_fragments(bspans)
+                    if not bvis:
+                        continue
+                    mapped_band = _assign_rows_to_grid(bvis, col_bounds, merge_wrapped=False)
+                    if len(mapped_band) == 1:
+                        logical_body_rows.append(mapped_band[0])
+                    else:
+                        # Coalesce multi-line wrapped cells strictly inside one explicit horizontal rule band
+                        comb: dict[int, dict[str, Any]] = {}
+                        for rdict in mapped_band:
+                            for c_idx, c_val in rdict.items():
+                                if c_idx in comb:
+                                    comb[c_idx]["text"] = f"{comb[c_idx]['text']}\n{c_val['text']}"
+                                    comb[c_idx]["y1"] = max(comb[c_idx]["y1"], c_val["y1"])
+                                else:
+                                    comb[c_idx] = dict(c_val)
+                        if comb:
+                            logical_body_rows.append(comb)
+            else:
+                logical_body_rows = _assign_rows_to_grid(body_rows, col_bounds, merge_wrapped=True)
+
             logical_rows = logical_hdr_rows + logical_body_rows
             n_rows = len(logical_rows)
             if n_rows < 2:
                 continue
 
-            # Build EnhancedCells (supporting spanned super-headers if a header fragment covers >=2 cols!)
+            hdr_row_count = max(1, len(logical_hdr_rows))
+            # Auto-merge vertically unsplit single-column headers alongside spanned super-headers
+            has_super_hdr = hdr_row_count >= 2 and any(
+                cd["col_span"] > 1 for cd in logical_rows[0].values()
+            )
+
+            # Build EnhancedCells (supporting spanned super-headers & multi-row headers)
             anchors: list[dict[str, Any]] = []
             for r_idx, row_cells in enumerate(logical_rows):
-                is_hdr_row = r_idx < len(logical_hdr_rows)
+                is_hdr_row = r_idx < hdr_row_count
+                row_y0 = min((cd["y0"] for cd in row_cells.values()), default=ty_top)
+                row_y1 = max((cd["y1"] for cd in row_cells.values()), default=ty_bot)
                 for c_idx, cell_data in sorted(row_cells.items()):
                     c_span = cell_data["col_span"]
+                    r_span = 1
+                    if has_super_hdr and r_idx == 0 and c_span == 1 and hdr_row_count == 2:
+                        # Check if column c_idx is empty in header row 1 and not covered by another span
+                        col_covered_r1 = any(
+                            k <= c_idx < k + v["col_span"] for k, v in logical_rows[1].items()
+                        )
+                        if not col_covered_r1:
+                            r_span = 2
+
                     cell_bbox = (
                         col_bounds[c_idx],
                         cell_data["y0"],
                         col_bounds[min(n_cols, c_idx + c_span)],
                         cell_data["y1"],
                     )
-                    bg_color = None
-                    if fill_rects:
-                        ca = max(_bbox_area(cell_bbox), 1.0)
-                        for fb, fhex in fill_rects:
-                            if _bbox_intersection_area(cell_bbox, fb) / ca >= 0.5:
-                                bg_color = fhex
-                                break
+                    bg_color = _match_cell_bg_color(cell_bbox, fill_rects, row_band=(row_y0 - 2.0, row_y1 + 2.0))
+                    color_hex = cell_data.get("color_hex")
+                    if color_hex and color_hex in ("FFFFFF", "FEFEFE") and not (bg_color and _hex_luminance(bg_color) < 145.0):
+                        color_hex = None
                     anchors.append(
                         {
                             "row": r_idx,
                             "col": c_idx,
-                            "row_span": 1,
+                            "row_span": r_span,
                             "col_span": c_span,
                             "text": cell_data["text"],
                             "bbox": _clamp_bbox(cell_bbox, page_rect),
@@ -1147,6 +1351,8 @@ def _detect_three_line_tables(
                             "bold": cell_data["bold"] or is_hdr_row,
                             "font_size_pt": cell_data["font_size_pt"],
                             "bg_color": bg_color,
+                            "color_hex": color_hex,
+                            "font_name": cell_data.get("font_name", ""),
                         }
                     )
 
@@ -1161,8 +1367,10 @@ def _detect_three_line_tables(
                 col_widths_pt=col_widths,
                 col_boundaries_pt=col_bounds,
                 has_borders=False,
-                is_three_line=True,
+                is_three_line=not is_modern_hline,
                 has_header_row=True,
+                header_rows=hdr_row_count,
+                has_inside_h=is_modern_hline,
                 source="pdfplumber",
                 merged_page_indices=[page_index],
             )
@@ -1175,12 +1383,13 @@ def _split_rule_group_by_prose(
     grp: list[tuple[float, float, float, float]],
     page_spans: list[dict[str, Any]],
 ) -> list[list[tuple[float, float, float, float]]]:
-    """Split a vertical sequence of aligned horizontal rules into separate three-line tables if prose separates them."""
+    """Split a vertical sequence of aligned horizontal rules into separate tables when prose/headings separate them."""
     if len(grp) <= 3:
         return [grp]
 
-    # Look for consecutive rule pairs where there are 3+ full-width prose lines between them
+    grp_w = max(1.0, max(r[2] for r in grp) - min(r[0] for r in grp))
     sub_groups: list[list[tuple[float, float, float, float]]] = [[grp[0]]]
+
     for k in range(1, len(grp)):
         prev_r = grp[k - 1]
         curr_r = grp[k]
@@ -1188,9 +1397,10 @@ def _split_rule_group_by_prose(
         tx1 = max(prev_r[2], curr_r[2])
         tw = max(tx1 - tx0, 1.0)
         gap_y = curr_r[1] - prev_r[1]
+        full_rules_so_far = sum(1 for r in sub_groups[-1] if (r[2] - r[0]) >= grp_w * 0.80)
 
-        # If we already have >= 3 rules in current subgroup AND there is a prose-like gap or wide continuous text
-        if len(sub_groups[-1]) >= 3 and gap_y >= 24.0:
+        # Once current subgroup already forms a complete >=3-full-rule table, check if a non-tabular gap separates a new table
+        if len(sub_groups[-1]) >= 3 and full_rules_so_far >= 3 and gap_y >= 24.0:
             between = [
                 sp
                 for sp in page_spans
@@ -1198,15 +1408,31 @@ def _split_rule_group_by_prose(
                 and (prev_r[1] + 2.0) < sp["cy"] < (curr_r[1] - 2.0)
             ]
             between_rows = _extract_visual_row_fragments(between)
-            # Check if between_rows looks like a single-column title/prose separator (1 wide fragment per line)
+            if not between_rows:
+                sub_groups.append([curr_r])
+                continue
+
+            all_single_col = all(len(r) == 1 for r in between_rows)
             single_wide = sum(
                 1 for r in between_rows if len(r) == 1 and (r[0]["x1"] - r[0]["x0"]) > tw * 0.45
             )
-            caption_like = any(
-                len(r) == 1 and re.match(r"^(?:表|Table|图|Fig|注[:：]|备注)", r[0]["text"].strip(), re.I)
+            heading_or_caption_like = any(
+                len(r) == 1
+                and re.match(
+                    r"^(?:表|Table|图|Fig|注[:：]|备注"
+                    r"|[一二三四五六七八九十]+[、.．]"
+                    r"|[（(][一二三四五六七八九十0-9A-Za-z]+[)）]"
+                    r"|\d{1,3}(?:\.\d{1,3})*(?:[.、)）]|\s+\S)"
+                    r"|第[一二三四五六七八九十百千0-9]+[章节条款节篇部])",
+                    r[0]["text"].strip(),
+                    re.I,
+                )
                 for r in between_rows
             )
-            if not between_rows or caption_like or (len(between_rows) >= 2 and single_wide >= len(between_rows) * 0.6):
+            if (
+                (all_single_col and (heading_or_caption_like or single_wide >= 1 or gap_y >= 40.0))
+                or (len(between_rows) >= 2 and single_wide >= len(between_rows) * 0.6)
+            ):
                 sub_groups.append([curr_r])
                 continue
 
@@ -1261,6 +1487,8 @@ def _assign_rows_to_grid(
             tot_cnt = max(1, sum(len(s["text"].strip()) for s in sp_list))
             is_bold = (bold_cnt / tot_cnt) >= 0.6
             fs = round(statistics.median([s["size"] for s in sp_list]), 1)
+            # Pass temporary dark bg hint so white text on dark header bands survives
+            color_hex, font_name = _summarize_cell_color_and_font(sp_list, bg_color="000000")
 
             # Infer alignment in column
             cw = max(1.0, col_bounds[min(n_cols, c_start + col_span)] - col_bounds[c_start])
@@ -1279,6 +1507,10 @@ def _assign_rows_to_grid(
                 prev_c["col_span"] = max(prev_c["col_span"], col_span)
                 prev_c["y0"] = min(prev_c["y0"], f["y0"])
                 prev_c["y1"] = max(prev_c["y1"], f["y1"])
+                if not prev_c.get("color_hex") and color_hex:
+                    prev_c["color_hex"] = color_hex
+                if not prev_c.get("font_name") and font_name:
+                    prev_c["font_name"] = font_name
             else:
                 row_dict[c_start] = {
                     "text": f["text"],
@@ -1288,6 +1520,8 @@ def _assign_rows_to_grid(
                     "bold": is_bold,
                     "font_size_pt": fs,
                     "alignment": align,
+                    "color_hex": color_hex,
+                    "font_name": font_name,
                 }
         if row_dict:
             mapped_rows.append((row_y0, row_y1, row_dict))
@@ -1394,6 +1628,10 @@ def _detect_stream_tables(
     vis_rows = _extract_visual_row_fragments(remaining_spans)
     tabular_rows = [r for r in vis_rows if len(r) >= 3]
     if len(tabular_rows) < 3:
+        if fill_rects and len(vis_rows) >= 3 and len(tabular_rows) >= 2:
+            return _detect_shaded_borderless_tables(
+                page_rect, page_index, remaining_spans, fill_rects, existing_tables
+            )
         return []
 
     try:
@@ -1474,6 +1712,8 @@ def _detect_stream_tables(
 
         anchors: list[dict[str, Any]] = []
         for r_idx, row_cells in enumerate(logical_rows):
+            row_y0 = min((cd["y0"] for cd in row_cells.values()), default=tb_bbox[1])
+            row_y1 = max((cd["y1"] for cd in row_cells.values()), default=tb_bbox[3])
             for c_idx, cell_data in sorted(row_cells.items()):
                 c_span = cell_data["col_span"]
                 cb = (
@@ -1482,6 +1722,10 @@ def _detect_stream_tables(
                     col_bounds[min(n_cols, c_idx + c_span)],
                     cell_data["y1"],
                 )
+                bg_color = _match_cell_bg_color(cb, fill_rects, row_band=(row_y0 - 2.0, row_y1 + 2.0))
+                color_hex = cell_data.get("color_hex")
+                if color_hex and color_hex in ("FFFFFF", "FEFEFE") and not (bg_color and _hex_luminance(bg_color) < 145.0):
+                    color_hex = None
                 anchors.append(
                     {
                         "row": r_idx,
@@ -1493,7 +1737,9 @@ def _detect_stream_tables(
                         "alignment": cell_data["alignment"],
                         "bold": cell_data["bold"] or (r_idx == 0),
                         "font_size_pt": cell_data["font_size_pt"],
-                        "bg_color": None,
+                        "bg_color": bg_color,
+                        "color_hex": color_hex,
+                        "font_name": cell_data.get("font_name", ""),
                     }
                 )
 
@@ -1509,12 +1755,166 @@ def _detect_stream_tables(
             has_borders=False,
             is_three_line=False,
             has_header_row=True,
+            header_rows=1,
             source="pdfplumber",
             merged_page_indices=[page_index],
         )
         results.append(clamp_table_columns(et, MAX_WORD_TABLE_COLS))
 
+    # Fallback for shaded/zebra borderless tables when pdfplumber text-strategy misses CJK/compact rows
+    if fill_rects:
+        results.extend(
+            _detect_shaded_borderless_tables(
+                page_rect,
+                page_index,
+                remaining_spans,
+                fill_rects,
+                list(existing_tables) + results,
+            )
+        )
+
     return results
+
+
+def _detect_shaded_borderless_tables(
+    page_rect: pymupdf.Rect,
+    page_index: int,
+    spans: list[dict[str, Any]],
+    fill_rects: list[tuple[BBox, str]],
+    existing_tables: Sequence[EnhancedTable],
+) -> list[EnhancedTable]:
+    """Detect modern borderless tables defined by full-width header/zebra background fill bands."""
+    page_w = max(float(page_rect.width), 1.0)
+    # Candidate row-shading bands: wide horizontal filled bars (12..54pt tall, >= 35% of page width)
+    bands = [
+        (fb, fhex)
+        for fb, fhex in fill_rects
+        if (fb[2] - fb[0]) >= page_w * 0.35
+        and 10.0 <= (fb[3] - fb[1]) <= 56.0
+        and not any(_bbox_overlap_min(fb, t.bbox) > 0.30 for t in existing_tables)
+    ]
+    if not bands:
+        return []
+
+    bands.sort(key=lambda item: item[0][1])
+    band_x0 = min(b[0][0] for b in bands)
+    band_x1 = max(b[0][2] for b in bands)
+    if band_x1 - band_x0 < page_w * 0.35:
+        return []
+
+    # Group spans that fall horizontally within [band_x0, band_x1] and near the vertical span of bands
+    top_y = bands[0][0][1] - 4.0
+    bot_y = max(b[0][3] for b in bands) + 60.0
+    cand_spans = [
+        sp
+        for sp in spans
+        if (band_x0 - 4.0) <= sp["cx"] <= (band_x1 + 4.0)
+        and top_y <= sp["cy"] <= bot_y
+        and not any(
+            t.bbox[0] - 3 <= sp["cx"] <= t.bbox[2] + 3 and t.bbox[1] - 3 <= sp["cy"] <= t.bbox[3] + 3
+            for t in existing_tables
+        )
+    ]
+    vis_rows = _extract_visual_row_fragments(cand_spans)
+    # Trim trailing non-tabular prose rows below the table
+    kept_vis_rows: list[list[dict[str, Any]]] = []
+    for vr in vis_rows:
+        ry0 = min(f["y0"] for f in vr)
+        ry1 = max(f["y1"] for f in vr)
+        in_shaded = any(
+            min(ry1, fb[3]) - max(ry0, fb[1]) >= min(ry1 - ry0, fb[3] - fb[1]) * 0.40
+            for fb, _ in bands
+        )
+        if len(vr) >= 2 or in_shaded:
+            if kept_vis_rows:
+                prev_y1 = max(f["y1"] for f in kept_vis_rows[-1])
+                if ry0 - prev_y1 > 28.0 and not in_shaded:
+                    break
+            kept_vis_rows.append(vr)
+        elif kept_vis_rows:
+            break
+
+    if len(kept_vis_rows) < 3 or sum(1 for r in kept_vis_rows if len(r) >= 3) < 2:
+        return []
+
+    tx0 = min(band_x0, min(f["x0"] for r in kept_vis_rows for f in r))
+    tx1 = max(band_x1, max(f["x1"] for r in kept_vis_rows for f in r))
+    ty0 = min(bands[0][0][1], min(f["y0"] for f in kept_vis_rows[0]))
+    ty1 = max(
+        max(f["y1"] for f in kept_vis_rows[-1]) + 4.0,
+        max((fb[3] for fb, _ in bands if fb[1] <= max(f["y1"] for f in kept_vis_rows[-1])), default=0.0),
+    )
+    tb_bbox = _clamp_bbox((tx0, ty0, tx1, ty1), page_rect)
+    if any(_bbox_overlap_min(tb_bbox, t.bbox) > 0.30 for t in existing_tables):
+        return []
+
+    col_bounds = _project_column_boundaries(kept_vis_rows, tx0, tx1, min_gutter_pt=4.5)
+    n_cols = len(col_bounds) - 1
+    if n_cols < 3:
+        return []
+
+    logical_rows = _assign_rows_to_grid(kept_vis_rows, col_bounds, merge_wrapped=True)
+    if len(logical_rows) < 3:
+        return []
+
+    col_widths = [round(col_bounds[i + 1] - col_bounds[i], 2) for i in range(n_cols)]
+    grid_texts = [[cd["text"] for _, cd in sorted(rc.items())] for rc in logical_rows]
+    if _looks_like_prose_two_col(grid_texts, col_widths, page_w):
+        return []
+
+    anchors: list[dict[str, Any]] = []
+    for r_idx, row_cells in enumerate(logical_rows):
+        row_y0 = min((cd["y0"] for cd in row_cells.values()), default=tb_bbox[1])
+        row_y1 = max((cd["y1"] for cd in row_cells.values()), default=tb_bbox[3])
+        for c_idx, cell_data in sorted(row_cells.items()):
+            c_span = cell_data["col_span"]
+            cb = (
+                col_bounds[c_idx],
+                cell_data["y0"],
+                col_bounds[min(n_cols, c_idx + c_span)],
+                cell_data["y1"],
+            )
+            bg_color = _match_cell_bg_color(cb, fill_rects, row_band=(row_y0 - 2.0, row_y1 + 2.0))
+            color_hex = cell_data.get("color_hex")
+            if color_hex and color_hex in ("FFFFFF", "FEFEFE") and not (bg_color and _hex_luminance(bg_color) < 145.0):
+                color_hex = None
+            anchors.append(
+                {
+                    "row": r_idx,
+                    "col": c_idx,
+                    "row_span": 1,
+                    "col_span": c_span,
+                    "text": cell_data["text"],
+                    "bbox": _clamp_bbox(cb, page_rect),
+                    "alignment": cell_data["alignment"],
+                    "bold": cell_data["bold"] or (r_idx == 0),
+                    "font_size_pt": cell_data["font_size_pt"],
+                    "bg_color": bg_color,
+                    "color_hex": color_hex,
+                    "font_name": cell_data.get("font_name", ""),
+                }
+            )
+
+    cells = _finalize_cell_grid(len(logical_rows), n_cols, anchors)
+    if not any(c.bg_color for c in cells):
+        return []
+
+    et = EnhancedTable(
+        page_index=page_index,
+        bbox=tb_bbox,
+        rows=len(logical_rows),
+        cols=n_cols,
+        cells=cells,
+        col_widths_pt=col_widths,
+        col_boundaries_pt=col_bounds,
+        has_borders=False,
+        is_three_line=False,
+        has_header_row=True,
+        header_rows=1,
+        source="pdfplumber",
+        merged_page_indices=[page_index],
+    )
+    return [clamp_table_columns(et, MAX_WORD_TABLE_COLS)]
 
 
 # ---------------------------------------------------------------------------
@@ -1868,27 +2268,36 @@ def merge_cross_page_tables(
         if overlap < overlap_threshold:
             continue
 
-        # Check whether head_table repeats the header row of root_table
-        skip_first_row = False
-        if root_table.rows >= 1 and head_table.rows >= 2:
-            sig_root = _get_row_signature(root_table, 0)
-            sig_head = _get_row_signature(head_table, 0)
-            if sig_root and sig_root == sig_head and any(s for s in sig_root):
-                # Also verify row 0 of head_table has no row_span > 1 spilling into row 1
-                row0_spans_down = any(
-                    c.row == 0 and c.row_span > 1 and not c.is_merged_continuation
+        # Check whether head_table repeats the header row(s) of root_table
+        skip_rows = 0
+        max_hdr_check = max(1, min(int(root_table.header_rows or 1), root_table.rows, head_table.rows - 1))
+        for cand_n in range(max_hdr_check, 0, -1):
+            sigs_match = True
+            any_non_empty_sig = False
+            for hr in range(cand_n):
+                sig_root = _get_row_signature(root_table, hr)
+                sig_head = _get_row_signature(head_table, hr)
+                if not sig_root or sig_root != sig_head:
+                    sigs_match = False
+                    break
+                if any(s for s in sig_root):
+                    any_non_empty_sig = True
+            if sigs_match and any_non_empty_sig:
+                spans_past_hdr = any(
+                    c.row < cand_n and (c.row + c.row_span) > cand_n and not c.is_merged_continuation
                     for c in head_table.cells
                 )
-                if not row0_spans_down:
-                    skip_first_row = True
+                if not spans_past_hdr:
+                    skip_rows = cand_n
+                    break
 
-        row_offset = root_table.rows - (1 if skip_first_row else 0)
-        added_rows = head_table.rows - (1 if skip_first_row else 0)
+        row_offset = root_table.rows - skip_rows
+        added_rows = head_table.rows - skip_rows
         if added_rows <= 0:
             continue
 
         for cell in head_table.cells:
-            if skip_first_row and cell.row == 0:
+            if cell.row < skip_rows:
                 continue
             root_table.cells.append(
                 EnhancedCell(
@@ -1902,6 +2311,8 @@ def merge_cross_page_tables(
                     bold=cell.bold,
                     font_size_pt=cell.font_size_pt,
                     bg_color=cell.bg_color,
+                    color_hex=cell.color_hex,
+                    font_name=cell.font_name,
                     is_merged_continuation=cell.is_merged_continuation,
                 )
             )
@@ -1928,3 +2339,4 @@ __all__ = [
     "detect_and_enhance_tables",
     "merge_cross_page_tables",
 ]
+
