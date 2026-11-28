@@ -347,6 +347,67 @@ _CJK_PUNCT_SET = set(
     "（【《「『“‘〈〔〖，。、；：？！）】》」』”’〉〕〗—…·"
 )
 
+# Intentional single spaces exempted from CJK fake-space cleaning:
+# - Standalone 2-char spaced book structural headings (e.g. "附 录", "目 录", "致 谢")
+# - Chinese chapter/section/ordinal prefixes followed by title text
+#   (e.g. "第一章 残酷的乐观主义", "第1节 导论", "一、 概论", "附录A 术语表")
+_SPACED_TWO_CHAR_HEADINGS = frozenset(
+    {
+        "附录",
+        "目录",
+        "致谢",
+        "鸣谢",
+        "谢辞",
+        "前言",
+        "序言",
+        "自序",
+        "代序",
+        "总序",
+        "引言",
+        "导论",
+        "导言",
+        "导读",
+        "绪论",
+        "结论",
+        "结语",
+        "后记",
+        "跋语",
+        "注释",
+        "凡例",
+        "题记",
+        "献辞",
+        "索引",
+        "摘要",
+        "概论",
+        "概述",
+    }
+)
+_RE_STANDALONE_TWO_CHAR_HEADING = re.compile(r"^\s*([\u4E00-\u9FFF]) ([\u4E00-\u9FFF])\s*$")
+_PROTECT_SPACE_SENTINEL = "\uE001"
+_RE_EXEMPT_PREFIX_SPACES: tuple[re.Pattern[str], ...] = (
+    # e.g. "第一章 残酷的乐观主义", "第1节 导论"
+    re.compile(
+        r"(^|[\n\u3000])(第[一二三四五六七八九十百千万零〇两0-9]{1,6}[章节篇部卷回编讲课节款目条])"
+        r" (?=[^\s，。、；：？！）】》」』”’])"
+    ),
+    # e.g. "一、 概论", "（一） 研究背景"
+    re.compile(
+        r"(^|[\n\u3000])([一二三四五六七八九十百千万零〇两]{1,5}[、\.．]|（[一二三四五六七八九十0-9]{1,4}）|\([一二三四五六七八九十0-9]{1,4}\))"
+        r" (?=[^\s，。、；：？！）】》」』”’])"
+    ),
+    # e.g. "附录 术语表", "附录一 术语表", "附 录 术语表"
+    re.compile(
+        r"(^|[\n\u3000])(附\s?录[一二三四五六七八九十A-Za-z0-9]{0,2})"
+        r" (?=[^\s，。、；：？！）】》」』”’])"
+    ),
+)
+_RE_CROSS_RUN_EXEMPT_PREFIX = re.compile(
+    r"(?:^|[\n\u3000])(?:第[一二三四五六七八九十百千万零〇两0-9]{1,6}[章节篇部卷回编讲课节款目条]"
+    r"|[一二三四五六七八九十百千万零〇两]{1,5}[、\.．]"
+    r"|（[一二三四五六七八九十0-9]{1,4}）"
+    r"|附\s?录[一二三四五六七八九十A-Za-z0-9]{0,2})$"
+)
+
 
 def is_astral_cjk(ch: str) -> bool:
     """Return True if ``ch`` is a CJK Extension B–G astral-plane ideograph (e.g. 𠮷, 𠀀)."""
@@ -525,7 +586,7 @@ def resolve_font_name(
     return cjk if is_cjk else latin
 
 
-def clean_cjk_fake_spaces(text: str) -> str:
+def clean_cjk_fake_spaces(text: str, *, preserve_toc_spaces: bool = False) -> str:
     """Remove artificial char-by-char spacing (1-2 spaces) between CJK characters & punctuation.
 
     Preserves:
@@ -533,13 +594,27 @@ def clean_cjk_fake_spaces(text: str) -> str:
     - Reasonable single spaces at CJK-Latin boundaries (``"使用 Python 开发"``)
     - Tabular numeric columns (``"12.50  34.80  99.00"``)
     - Official document subtitle/sign-off column separators (tabs or >= 3 consecutive spaces)
+    - TOC / tab-separated lines containing ``\\t`` (and chapter/ordinal spaces when ``preserve_toc_spaces=True``)
     - Fullwidth ideographic paragraph indents (``"\\u3000\\u3000正文"``)
     - Astral CJK characters (``𠮷``, ``𠀀``)
     """
-    if not text or (" " not in text and "\u00a0" not in text and not any("\u2002" <= c <= "\u200a" for c in text)):
+    if not text or "\t" in text:
+        return text
+    if " " not in text and "\u00a0" not in text and not any("\u2002" <= c <= "\u200a" for c in text):
         return text
 
     result = text
+    protected = False
+    if preserve_toc_spaces:
+        m_two = _RE_STANDALONE_TWO_CHAR_HEADING.match(text)
+        if m_two and (m_two.group(1) + m_two.group(2)) in _SPACED_TWO_CHAR_HEADINGS:
+            return text
+        for pat in _RE_EXEMPT_PREFIX_SPACES:
+            updated = pat.sub(rf"\1\2{_PROTECT_SPACE_SENTINEL}", result)
+            if updated != result:
+                result = updated
+                protected = True
+
     for _ in range(3):
         updated = _RE_CJK_CJK_SPACE.sub("", result)
         updated = _RE_CJK_PUNCT_LEFT.sub("", updated)
@@ -550,6 +625,9 @@ def clean_cjk_fake_spaces(text: str) -> str:
         if updated == result:
             break
         result = updated
+
+    if protected:
+        result = result.replace(_PROTECT_SPACE_SENTINEL, " ")
     return result
 
 
@@ -670,6 +748,13 @@ def _ensure_xml_space_preserve(t_elem: etree._Element) -> None:
 
 def _clean_paragraph_fake_spaces(p_elem: etree._Element) -> int:
     """Clean intra-run and adjacent cross-run CJK fake spaces inside a single ``w:p``."""
+    # Exempt TOC / tab-stop paragraphs containing explicit w:tabs or w:tab elements
+    ppr = p_elem.find(qn("w:pPr"))
+    if ppr is not None and ppr.find(qn("w:tabs")) is not None:
+        return 0
+    if p_elem.find(f".//{qn('w:tab')}") is not None:
+        return 0
+
     cleaned_count = 0
     # Only operate on direct runs (and runs directly inside w:hyperlink), never descending into nested txbxContent
     text_runs: list[etree._Element] = []
