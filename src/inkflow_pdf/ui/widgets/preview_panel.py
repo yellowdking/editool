@@ -547,8 +547,9 @@ class _MetricTile(QFrame):
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        obj_name = self.objectName() or "ReportMetricTile"
         self.setStyleSheet(
-            f"QFrame#ReportMetricTile {{"
+            f"QFrame#{obj_name} {{"
             f" background-color: {tokens.bg_elevated};"
             f" border: 1px solid {tokens.border};"
             f" border-radius: 8px;"
@@ -581,6 +582,7 @@ class PreviewPanel(QWidget):
     open_output_requested = Signal(str)
     reveal_output_requested = Signal(str)
     apply_preset_requested = Signal(object)
+    enable_body_only_requested = Signal()
     toast_requested = Signal(str, str)
 
     def __init__(
@@ -613,6 +615,7 @@ class PreviewPanel(QWidget):
         self._prefetch_canvas_page: int = -1
         self._current_preset: Optional[PresetId] = None
         self._recommended_preset: Optional[PresetId] = None
+        self._body_only_enabled: bool = False
         self._current_warnings: list[str] = []
         self._syncing_page_edit = False
 
@@ -942,7 +945,52 @@ class PreviewPanel(QWidget):
         rh_lay.addWidget(self._rep_diag_row)
         body.addWidget(self._rep_header_card)
 
-        # KPI Grid (2 columns x 3 rows)
+        # Gentle book preflight recommendation banner (looks_like_book & not body_only)
+        self._book_recommend_card = QFrame(body_w)
+        self._book_recommend_card.setObjectName("BookRecommendBanner")
+        self._book_recommend_card.setProperty("banner", True)
+        self._book_recommend_card.setProperty("tone", "info")
+        br_lay = QVBoxLayout(self._book_recommend_card)
+        br_lay.setContentsMargins(11, 9, 11, 9)
+        br_lay.setSpacing(7)
+
+        br_top = QHBoxLayout()
+        br_top.setContentsMargins(0, 0, 0, 0)
+        br_top.setSpacing(7)
+        self._book_rec_icon = QLabel(self._book_recommend_card)
+        self._book_rec_icon.setFixedSize(16, 16)
+        self._book_rec_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        br_top.addWidget(self._book_rec_icon, 0, Qt.AlignmentFlag.AlignTop)
+
+        self._book_rec_lbl = QLabel(
+            "检测到疑似扫描书籍，建议开启「专注正文」自动过滤封面、版权页、扉页与致谢页。",
+            self._book_recommend_card,
+        )
+        self._book_rec_lbl.setWordWrap(True)
+        br_top.addWidget(self._book_rec_lbl, 1)
+        br_lay.addLayout(br_top)
+
+        br_act = QHBoxLayout()
+        br_act.setContentsMargins(23, 0, 0, 0)
+        br_act.setSpacing(6)
+        self._btn_enable_body_only = QPushButton("一键开启专注正文", self._book_recommend_card)
+        self._btn_enable_body_only.setObjectName("ReportEnableBodyOnlyBtn")
+        self._btn_enable_body_only.setProperty("variant", "accent")
+        self._btn_enable_body_only.setProperty("compact", True)
+        self._btn_enable_body_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_enable_body_only.setIconSize(QSize(13, 13))
+        self._btn_enable_body_only.setToolTip(
+            "开启转换配置中的「专注正文」，自动跳过封面、版权页、致谢与纯空白页"
+        )
+        self._btn_enable_body_only.clicked.connect(self._on_enable_body_only_clicked)
+        br_act.addWidget(self._btn_enable_body_only, 0)
+        br_act.addStretch(1)
+        br_lay.addLayout(br_act)
+
+        self._book_recommend_card.setVisible(False)
+        body.addWidget(self._book_recommend_card)
+
+        # KPI Grid (2 columns x 3 rows + optional full-width skipped non-body tile)
         kpi_grid = QGridLayout()
         kpi_grid.setContentsMargins(0, 0, 0, 0)
         kpi_grid.setHorizontalSpacing(8)
@@ -954,6 +1002,12 @@ class PreviewPanel(QWidget):
         self._tile_tables = _MetricTile("识别表格", "—", theme=self._tokens, parent=body_w)
         self._tile_images = _MetricTile("提取图片", "—", theme=self._tokens, parent=body_w)
         self._tile_ocr = _MetricTile("OCR 页数 / 引擎", "—", theme=self._tokens, parent=body_w)
+        self._tile_skipped_non_body = _MetricTile(
+            "已过滤非正文页", "—", theme=self._tokens, parent=body_w
+        )
+        self._tile_skipped_non_body.setObjectName("ReportSkippedNonBodyTile")
+        self._tile_skipped_non_body.apply_theme(self._tokens)
+        self._tile_skipped_non_body.setVisible(False)
 
         self._metric_tiles: list[_MetricTile] = [
             self._tile_elapsed,
@@ -965,6 +1019,8 @@ class PreviewPanel(QWidget):
         ]
         for idx, tile in enumerate(self._metric_tiles):
             kpi_grid.addWidget(tile, idx // 2, idx % 2)
+        kpi_grid.addWidget(self._tile_skipped_non_body, 3, 0, 1, 2)
+        self._metric_tiles.append(self._tile_skipped_non_body)
         body.addLayout(kpi_grid)
 
         # Per-page warnings card
@@ -1050,6 +1106,18 @@ class PreviewPanel(QWidget):
         return self._btn_apply_preset
 
     @property
+    def enable_body_only_button(self) -> QPushButton:
+        return self._btn_enable_body_only
+
+    @property
+    def book_recommend_banner(self) -> QFrame:
+        return self._book_recommend_card
+
+    @property
+    def skipped_non_body_tile(self) -> _MetricTile:
+        return self._tile_skipped_non_body
+
+    @property
     def resize_debounce_timer(self) -> QTimer:
         return self._resize_debounce_timer
 
@@ -1058,6 +1126,11 @@ class PreviewPanel(QWidget):
         self._current_preset = preset_id
         if self._item is not None and self._item.report is None and self._item.preflight is not None:
             self._sync_apply_preset_button()
+
+    def set_body_only_enabled(self, enabled: bool) -> None:
+        """Keep track of whether global ConfigPanel currently enables ``body_only``."""
+        self._body_only_enabled = bool(enabled)
+        self._sync_book_recommend_banner()
 
     def set_subtab(self, key: str) -> None:
         norm = "report" if key == "report" else "pages"
@@ -1548,6 +1621,8 @@ class PreviewPanel(QWidget):
         if item is None or (item.report is None and item.preflight is None):
             self._recommended_preset = None
             self._current_warnings = []
+            self._book_recommend_card.setVisible(False)
+            self._tile_skipped_non_body.setVisible(False)
             self._report_state_stack.setCurrentIndex(0)
             return
 
@@ -1567,6 +1642,7 @@ class PreviewPanel(QWidget):
         if rep is not None:
             self._recommended_preset = None
             self._btn_apply_preset.setVisible(False)
+            self._book_recommend_card.setVisible(False)
             status_map = {
                 "DONE": ("转换完成", "ok"),
                 "PARTIAL": ("部分完成", "warn"),
@@ -1579,9 +1655,12 @@ class PreviewPanel(QWidget):
             mode_zh = "可编辑流式" if rep.mode == ConvertMode.FLOWING else "精准版面"
             preset_zh = PRESETS[rep.preset].name_zh if rep.preset in PRESETS else rep.preset.value
             size_str = format_file_size(rep.output_size_bytes) if rep.output_size_bytes > 0 else "—"
+            skipped_non_body = int(getattr(rep, "skipped_non_body_pages", 0) or 0)
             meta_parts = [f"模式：{mode_zh}", f"预设：{preset_zh}", f"输出：{size_str}"]
             if rep.watermarks_removed > 0:
                 meta_parts.append(f"去水印 {rep.watermarks_removed} 处")
+            if skipped_non_body > 0:
+                meta_parts.append(f"已过滤非正文页：{skipped_non_body} 页")
             if rep.sanitized:
                 meta_parts.append("安检通过")
             self._rep_meta_lbl.setText(" · ".join(meta_parts))
@@ -1611,6 +1690,12 @@ class PreviewPanel(QWidget):
             else:
                 self._tile_ocr.set_value("0 页 · 原生")
 
+            if skipped_non_body > 0:
+                self._tile_skipped_non_body.set_value(f"{skipped_non_body} 页")
+                self._tile_skipped_non_body.setVisible(True)
+            else:
+                self._tile_skipped_non_body.setVisible(False)
+
             warnings = list(rep.warnings)
             for fp in rep.failed_pages:
                 warnings.append(f"第 {fp} 页转换失败，已降级或跳过")
@@ -1627,12 +1712,14 @@ class PreviewPanel(QWidget):
             self._rep_status_badge.set_badge("待转换 · 预检摘要", "info")
             self._rep_actions_row.setVisible(False)
             self._rep_diag_row.setVisible(True)
+            self._tile_skipped_non_body.setVisible(False)
             self._recommended_preset = pf.recommended_preset
             preset_zh = PRESETS[pf.recommended_preset].name_zh
             self._rep_meta_lbl.setText(
                 f"入队智能预检已完成 · 推荐预设「{preset_zh}」"
             )
             self._sync_apply_preset_button()
+            self._sync_book_recommend_banner()
             self._tile_elapsed.set_value("待转换")
             self._tile_pages.set_value(f"{pf.page_count} 页")
             self._tile_chars.set_value(f"{total_chars:,} 字" if total_chars > 0 else "—")
@@ -1669,6 +1756,21 @@ class PreviewPanel(QWidget):
         self._btn_apply_preset.setToolTip(f"将全局转换预设切换为「{preset_zh}」")
         self._btn_apply_preset.setVisible(True)
 
+    def _sync_book_recommend_banner(self) -> None:
+        item = self._item
+        if (
+            item is None
+            or item.report is not None
+            or item.preflight is None
+            or item.is_locked
+            or item.status_key == "INVALID"
+            or self._body_only_enabled
+        ):
+            self._book_recommend_card.setVisible(False)
+            return
+        looks_like_book = bool(getattr(item.preflight, "looks_like_book", False))
+        self._book_recommend_card.setVisible(looks_like_book)
+
     def build_report_summary_text(self) -> str:
         """Format structured diagnostic summary covering preflight, done, and failed states."""
         item = self._item
@@ -1701,6 +1803,7 @@ class PreviewPanel(QWidget):
             t_pages = rep.total_pages or item.page_count
             c_pages = rep.converted_pages or (t_pages if item.status_key in ("DONE", "PARTIAL") else 0)
             rep_chars = int(getattr(rep, "extracted_chars", 0) or 0) or total_chars
+            skipped_non_body = int(getattr(rep, "skipped_non_body_pages", 0) or 0)
             metrics = [
                 f"耗时 {format_elapsed(rep.elapsed_sec)}",
                 f"页数 {c_pages}/{t_pages} 页" if t_pages else f"页数 {c_pages} 页",
@@ -1710,6 +1813,8 @@ class PreviewPanel(QWidget):
             ]
             if rep_chars > 0:
                 metrics.insert(2, f"字数 {rep_chars:,} 字")
+            if skipped_non_body > 0:
+                metrics.append(f"已过滤非正文页：{skipped_non_body} 页")
             if rep.output_size_bytes > 0:
                 metrics.append(f"输出体积 {format_file_size(rep.output_size_bytes)}")
             lines.append("核心指标：" + " · ".join(metrics))
@@ -1731,6 +1836,8 @@ class PreviewPanel(QWidget):
                 pf_metrics.append(f"预计字数 {total_chars:,} 字")
             if preset_zh:
                 pf_metrics.append(f"推荐预设「{preset_zh}」")
+            if bool(getattr(pf, "looks_like_book", False)):
+                pf_metrics.append("疑似扫描书籍（建议开启专注正文）")
             lines.append("预检指标：" + " · ".join(pf_metrics))
         else:
             lines.append(f"状态：{item.status_key}")
@@ -1763,6 +1870,10 @@ class PreviewPanel(QWidget):
         preset_zh = PRESETS[self._recommended_preset].name_zh
         self.apply_preset_requested.emit(self._recommended_preset)
         self.toast_requested.emit(f"已套用推荐预设「{preset_zh}」", "ok")
+
+    def _on_enable_body_only_clicked(self) -> None:
+        self.enable_body_only_requested.emit()
+        self.toast_requested.emit("已开启「专注正文」，将自动过滤封面/版权/致谢等非正文页", "ok")
 
     def _populate_warnings(self, warnings: Sequence[str]) -> None:
         t = self._tokens
@@ -1874,6 +1985,14 @@ class PreviewPanel(QWidget):
         self._btn_rep_reveal.setIcon(get_icon("folder-open", 13, t.text_primary, theme=t))
         self._btn_copy_report.setIcon(get_icon("copy", 13, t.text_primary, theme=t))
         self._btn_apply_preset.setIcon(get_icon("sparkles", 13, "#FFFFFF", theme=t))
+        self._btn_enable_body_only.setIcon(get_icon("sparkles", 13, "#FFFFFF", theme=t))
+        self._book_rec_icon.setPixmap(
+            render_icon_pixmap("info", 15, t.badge_info_fg, stroke_width=1.75)
+        )
+        self._book_rec_lbl.setStyleSheet(
+            f"color: {t.badge_info_fg}; font-size: 12px; font-weight: 500;"
+        )
+        _repolish(self._book_recommend_card)
 
         if self._item is not None and (self._item.report is not None or self._item.preflight is not None):
             self._refresh_report_view()
