@@ -1170,7 +1170,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.1.1 brand/version constants, lean manifests, icon_gen, and version_info."""
+    """Verify v1.2.0 brand/version constants, lean manifests, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1187,12 +1187,12 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.1.1"
+    assert inkflow_pdf.__version__ == "1.2.0"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.1.1"
+    assert pyproj["project"]["version"] == "1.2.0"
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
@@ -1212,10 +1212,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.1.1"
-    assert version_info.parse_version_quad(ver_str) == (1, 1, 1, 0)
+    assert ver_str == "1.2.0"
+    assert version_info.parse_version_quad(ver_str) == (1, 2, 0, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.1.1.0" in ver_content
+    assert "1.2.0.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1446,6 +1446,277 @@ def test_win32_job_object_kills_worker_when_parent_abruptly_killed(tmp_path: Pat
         if host_proc.poll() is None:
             host_proc.kill()
             host_proc.wait(timeout=2.0)
+
+
+# ===========================================================================
+# 11. V1.2 Core Contracts, Config Persistence, Book Preflight & CLI Flags
+# ===========================================================================
+
+
+def test_v120_models_and_ir_frozen_contracts() -> None:
+    """Verify V1.2.0 frozen contract fields, defaults, round-trip, and backward compatibility."""
+    from inkflow_pdf.engine.ir import ConvertStats, PageGeometry, PageIR, ParagraphBlock
+
+    # ConvertOptions defaults & roundtrip
+    default_opts = ConvertOptions()
+    assert default_opts.dpi_ocr == 300
+    assert default_opts.body_only is False
+    assert default_opts.body_only_keep_toc is False
+
+    custom_opts = ConvertOptions(
+        dpi_ocr=320,
+        body_only=True,
+        body_only_keep_toc=True,
+    )
+    assert ConvertOptions.from_dict(custom_opts.to_dict()) == custom_opts
+    # Legacy dict without V1.2 keys deserializes safely
+    legacy_opts = ConvertOptions.from_dict({"mode": "flowing", "preset": "general"})
+    assert legacy_opts.dpi_ocr == 300
+    assert legacy_opts.body_only is False
+    assert legacy_opts.body_only_keep_toc is False
+
+    # FilePreflight looks_like_book
+    pf_default = FilePreflight(file_path="book.pdf")
+    assert pf_default.looks_like_book is False
+    pf_book = FilePreflight(file_path="book.pdf", page_count=200, looks_like_book=True)
+    assert FilePreflight.from_dict(pf_book.to_dict()) == pf_book
+    assert FilePreflight.from_dict({"file_path": "old.pdf"}).looks_like_book is False
+
+    # ConvertReport skipped_non_body_pages
+    rep_default = ConvertReport()
+    assert rep_default.skipped_non_body_pages == 0
+    rep_book = ConvertReport(
+        task_id="b1",
+        total_pages=100,
+        converted_pages=82,
+        skipped_non_body_pages=18,
+    )
+    assert ConvertReport.from_dict(rep_book.to_dict()) == rep_book
+    assert ConvertReport.from_dict({"task_id": "legacy"}).skipped_non_body_pages == 0
+
+    # IR frozen fields (ParagraphBlock, PageIR, ConvertStats)
+    p_def = ParagraphBlock(text="正文", bbox=(0.0, 0.0, 100.0, 20.0))
+    assert p_def.tab_stops == []
+    assert p_def.tab_stop_right_pt == 0.0
+    assert p_def.tab_leader == ""
+    assert p_def.is_toc_entry is False
+    assert p_def.is_toc_subtitle is False
+    assert p_def.is_footnote is False
+    assert p_def.left_indent_pt == 0.0
+
+    p_toc = ParagraphBlock(
+        text="第一章 导论\t001",
+        bbox=(54.0, 100.0, 420.0, 118.0),
+        tab_stops=[(366.0, "right", "dot")],
+        tab_stop_right_pt=366.0,
+        tab_leader="dot",
+        is_toc_entry=True,
+        is_toc_subtitle=False,
+        is_footnote=False,
+        left_indent_pt=24.0,
+    )
+    assert p_toc.tab_stops == [(366.0, "right", "dot")]
+    assert p_toc.tab_stop_right_pt == 366.0
+    assert p_toc.tab_leader == "dot"
+    assert p_toc.is_toc_entry is True
+    assert p_toc.left_indent_pt == 24.0
+
+    page_ir = PageIR(page_index=0, geometry=PageGeometry(page_index=0))
+    assert page_ir.page_role == "body"
+    assert page_ir.book_role == ""
+    assert page_ir.header_text == ""
+    assert page_ir.footer_text == ""
+    assert page_ir.footer_page_num == ""
+
+    stats = ConvertStats(total_pages=50, converted_pages=40, skipped_non_body_pages=10)
+    assert stats.skipped_non_body_pages == 10
+
+
+def test_v120_config_body_only_persistence(tmp_path: Path) -> None:
+    """Verify AppConfig persists body_only and body_only_keep_toc cleanly."""
+    cfg_file = tmp_path / "v12_config.json"
+    mgr = ConfigManager(cfg_file)
+
+    cfg = mgr.load()
+    assert cfg.body_only is False
+    assert cfg.body_only_keep_toc is False
+    opts = cfg.to_convert_options()
+    assert opts.body_only is False
+    assert opts.body_only_keep_toc is False
+
+    opts.body_only = True
+    opts.body_only_keep_toc = True
+    cfg.update_from_options(opts)
+    mgr.save(cfg)
+
+    reloaded = ConfigManager(cfg_file).load()
+    assert reloaded.body_only is True
+    assert reloaded.body_only_keep_toc is True
+    reloaded_opts = reloaded.to_convert_options()
+    assert reloaded_opts.body_only is True
+    assert reloaded_opts.body_only_keep_toc is True
+
+    # Backward compatibility: legacy config.json without body_only keys
+    raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    raw.pop("body_only", None)
+    raw.pop("body_only_keep_toc", None)
+    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+    legacy_reloaded = ConfigManager(cfg_file).load()
+    assert legacy_reloaded.body_only is False
+    assert legacy_reloaded.body_only_keep_toc is False
+
+
+def test_v120_preflight_looks_like_book(tmp_path: Path) -> None:
+    """Verify preflight looks_like_book heuristic across book/scanned/slide/short PDFs."""
+    import io
+    import pymupdf
+    from PIL import Image
+    from inkflow_pdf.engine.preflight import analyze_pdf
+
+    # 1. 45-page portrait book with multi-chapter TOC -> True
+    book_toc_pdf = tmp_path / "book_toc.pdf"
+    doc = pymupdf.open()
+    for i in range(45):
+        p = doc.new_page(width=420, height=595)  # standard portrait book ratio ~1.42
+        p.insert_text((50, 80), f"Chapter page {i + 1} body paragraph text.", fontsize=11)
+    doc.set_toc([[1, f"Chapter {c}", c * 7 + 1] for c in range(1, 7)])
+    doc.save(str(book_toc_pdf))
+    doc.close()
+
+    pf_toc = analyze_pdf(book_toc_pdf)
+    assert pf_toc.is_ok
+    assert pf_toc.page_count == 45
+    assert pf_toc.has_toc is True
+    assert pf_toc.looks_like_book is True
+
+    # 2. 45-page portrait scanned book (full-page image, no text, no TOC) -> True
+    scan_book_pdf = tmp_path / "book_scan.pdf"
+    img_buf = io.BytesIO()
+    Image.new("L", (40, 60), color=240).save(img_buf, format="PNG")
+    img_bytes = img_buf.getvalue()
+    doc = pymupdf.open()
+    for _ in range(45):
+        p = doc.new_page(width=420, height=595)
+        p.insert_image(p.rect, stream=img_bytes)
+    doc.save(str(scan_book_pdf))
+    doc.close()
+
+    pf_scan = analyze_pdf(scan_book_pdf)
+    assert pf_scan.is_ok
+    assert pf_scan.doc_kind == DocKind.SCANNED
+    assert pf_scan.looks_like_book is True
+
+    # 3. 45-page landscape slide deck with TOC -> False
+    slides_pdf = tmp_path / "slides.pdf"
+    doc = pymupdf.open()
+    for i in range(45):
+        p = doc.new_page(width=960, height=540)
+        p.insert_text((60, 80), f"Slide {i + 1}", fontsize=18)
+    doc.set_toc([[1, f"Section {c}", c * 7 + 1] for c in range(1, 7)])
+    doc.save(str(slides_pdf))
+    doc.close()
+
+    pf_slides = analyze_pdf(slides_pdf)
+    assert pf_slides.is_ok
+    assert pf_slides.looks_like_book is False
+
+    # 4. 10-page short portrait document with TOC -> False
+    short_pdf = tmp_path / "short.pdf"
+    doc = pymupdf.open()
+    for i in range(10):
+        p = doc.new_page(width=420, height=595)
+        p.insert_text((50, 80), f"Short doc page {i + 1}", fontsize=11)
+    doc.set_toc([[1, f"Part {c}", c] for c in range(1, 7)])
+    doc.save(str(short_pdf))
+    doc.close()
+
+    pf_short = analyze_pdf(short_pdf)
+    assert pf_short.is_ok
+    assert pf_short.looks_like_book is False
+
+
+def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
+    """Verify CLI --body-only / --keep-toc-in-body mapping and JSON skipped_non_body_pages."""
+    captured: list[ConvertOptions] = []
+
+    class _DummyBookWM:
+        def convert(
+            self,
+            task_id: str,
+            pdf_path: Path,
+            output_path: Path,
+            options: ConvertOptions,
+            **kwargs: object,
+        ) -> ConvertReport:
+            captured.append(options)
+            skipped = 14 if options.body_only else 0
+            return ConvertReport(
+                task_id=task_id,
+                source_path=str(pdf_path),
+                output_path=str(output_path),
+                status=QueueItemStatus.DONE,
+                error_code=ErrorCode.OK,
+                mode=options.mode,
+                preset=options.preset,
+                ocr_mode=options.ocr_mode,
+                total_pages=100,
+                converted_pages=100 - skipped,
+                skipped_non_body_pages=skipped,
+            )
+
+        def shutdown(self) -> None:
+            pass
+
+        def cancel_all(self) -> None:
+            pass
+
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    report_body = tmp_path / "report_body.json"
+    report_default = tmp_path / "report_default.json"
+
+    # With --body-only and --keep-toc-in-body
+    code1 = run_cli(
+        [
+            "convert",
+            str(pdf),
+            "--body-only",
+            "--keep-toc-in-body",
+            "--json-report",
+            str(report_body),
+            "--quiet",
+        ],
+        worker_manager=_DummyBookWM(),  # type: ignore[arg-type]
+    )
+    assert code1 == EXIT_OK
+    assert len(captured) == 1
+    assert captured[0].body_only is True
+    assert captured[0].body_only_keep_toc is True
+    data1 = json.loads(report_body.read_text(encoding="utf-8"))
+    assert data1["version"] == "1.2.0"
+    assert data1["summary"]["skipped_non_body_pages"] == 14
+    assert data1["results"][0]["skipped_non_body_pages"] == 14
+
+    # Default without flags -> both False
+    code2 = run_cli(
+        [
+            "convert",
+            str(pdf),
+            "--json-report",
+            str(report_default),
+            "--quiet",
+        ],
+        worker_manager=_DummyBookWM(),  # type: ignore[arg-type]
+    )
+    assert code2 == EXIT_OK
+    assert len(captured) == 2
+    assert captured[1].body_only is False
+    assert captured[1].body_only_keep_toc is False
+    data2 = json.loads(report_default.read_text(encoding="utf-8"))
+    assert data2["summary"]["skipped_non_body_pages"] == 0
+    assert data2["results"][0]["skipped_non_body_pages"] == 0
+
+
 
 
 
