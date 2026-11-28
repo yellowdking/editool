@@ -3,12 +3,16 @@
 Every ``.docx`` emitted by InkFlow PDF (both Flowing and Exact modes) passes
 through ``sanitize_and_finalize()`` before atomic commit to disk:
 1. Injects native Word metadata from ``PreprocessMeta``:
+   - Hidden per-page ``<w:bookmarkStart w:id="..." w:name="_page_N"/><w:bookmarkEnd w:id="..."/>``
+     markers on each page's starting paragraph (with globally collision-free IDs).
    - Native ``w:hdr`` / ``w:ftr`` headers & footers with dynamic ``{ PAGE }`` fields
      (when ``options.hf_mode == HeaderFooterMode.NATIVE``).
    - ``Heading 1`` / ``Heading 2`` / ``Heading 3`` styles matched from ``meta.toc``.
-   - External ``w:hyperlink`` elements + ``document.xml.rels`` relationships from ``meta.links``.
-   - Structured preservation blocks for any ``meta.form_fields`` or ``meta.annotations``
-     values not already extracted into the document body.
+   - External ``w:hyperlink`` elements + ``document.xml.rels`` relationships AND
+     internal cross-page ``<w:hyperlink w:anchor="_page_N"/>`` links from ``meta.links``.
+   - Per-page proximal ``word/comments.xml`` native Word review comments for
+     ``meta.annotations`` (anchored by ``page_index`` & ``bbox``) and preservation blocks
+     for missing ``meta.form_fields``.
 2. Enforces global CJK typography & fake-space cleaning via ``apply_cjk_typography``.
 3. Runs a full ZIP/OPC Layer-1 Word-Crash purification pass:
    - Complete root namespaces (``w``, ``wp``, ``a``, ``pic``, ``mc``, ``wps``, ``v``,
@@ -35,12 +39,12 @@ from __future__ import annotations
 import copy
 import io
 import logging
+from pathlib import Path
 import posixpath
 import re
+from typing import Any
 import unicodedata
 import zipfile
-from pathlib import Path
-from typing import Any
 
 import docx
 from docx.document import Document as DocxDocument
@@ -49,12 +53,15 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
+from docx.text.paragraph import Paragraph as DocxParagraph
+from docx.text.run import Run as DocxRun
 from lxml import etree
 from PIL import Image
 
 from inkflow_pdf.core.models import ConvertOptions, HeaderFooterMode
 from inkflow_pdf.engine.cjk_fonts import apply_cjk_typography_detailed
 from inkflow_pdf.engine.ir import (
+    BBox,
     HeaderFooterSpec,
     PreprocessMeta,
     SanitizeReport,
@@ -184,6 +191,177 @@ def _paragraph_own_text(p_elem: etree._Element) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Per-Page Paragraph Indexing & Hidden _page_N Bookmark Injection
+# ---------------------------------------------------------------------------
+
+
+def _has_explicit_page_break_run(p_elem: etree._Element) -> bool:
+    for br in p_elem.findall(f".//{W}br"):
+        if (br.get(f"{W}type") or "").lower() == "page":
+            return True
+    return False
+
+
+def _is_pure_page_break_paragraph(p_elem: etree._Element) -> bool:
+    """Return True if ``p_elem`` is an explicit page-break separator paragraph with no content."""
+    if not _has_explicit_page_break_run(p_elem):
+        return False
+    if p_elem.find(f".//{W}drawing") is not None or p_elem.find(f".//{MC}AlternateContent") is not None:
+        return False
+    return not _paragraph_own_text(p_elem).strip()
+
+
+def _collect_paragraphs_by_page(doc: DocxDocument) -> dict[int, list[etree._Element]]:
+    """Map 0-based output page indices to their body ``<w:p>`` elements across Flowing & Exact modes."""
+    by_page: dict[int, list[etree._Element]] = {}
+    body = doc.element.body
+    if body is None:
+        return by_page
+
+    current_page = 0
+    page_has_content = False
+
+    for child in body:
+        if child.tag == f"{W}p":
+            ppr = child.find(f"{W}pPr")
+            has_pb_before = ppr is not None and ppr.find(f"{W}pageBreakBefore") is not None
+            if has_pb_before and page_has_content:
+                current_page += 1
+                page_has_content = False
+
+            if _is_pure_page_break_paragraph(child):
+                # Separator break between page k and page k+1
+                if not page_has_content and current_page not in by_page:
+                    by_page.setdefault(current_page, []).append(child)
+                current_page += 1
+                page_has_content = False
+                continue
+
+            by_page.setdefault(current_page, []).append(child)
+            page_has_content = True
+
+            has_sect_break = ppr is not None and ppr.find(f"{W}sectPr") is not None
+            if has_sect_break or _has_explicit_page_break_run(child):
+                current_page += 1
+                page_has_content = False
+
+        elif child.tag == f"{W}tbl":
+            first_tc_p = child.find(f".//{W}tc/{W}p")
+            if first_tc_p is not None:
+                tc_ppr = first_tc_p.find(f"{W}pPr")
+                if tc_ppr is not None and tc_ppr.find(f"{W}pageBreakBefore") is not None and page_has_content:
+                    current_page += 1
+                    page_has_content = False
+                if not by_page.get(current_page):
+                    by_page.setdefault(current_page, []).append(first_tc_p)
+                page_has_content = True
+
+    if not by_page and doc.paragraphs:
+        by_page[0] = [doc.paragraphs[0]._p]
+
+    return by_page
+
+
+def _allocate_bookmark_id_start(doc: DocxDocument) -> int:
+    """Return a globally unique starting integer ID above any existing bookmark/comment ID."""
+    max_id = 10000
+    if doc.element is not None:
+        for tag in (
+            f"{W}bookmarkStart",
+            f"{W}bookmarkEnd",
+            f"{W}commentRangeStart",
+            f"{W}commentRangeEnd",
+        ):
+            for el in doc.element.iter(tag):
+                raw = el.get(f"{W}id")
+                if raw is not None:
+                    try:
+                        max_id = max(max_id, int(raw))
+                    except ValueError:
+                        pass
+    return max_id + 1
+
+
+def _insert_bookmark_on_paragraph(p_elem: etree._Element, bm_id: int, bm_name: str) -> None:
+    """Insert ``<w:bookmarkStart/><w:bookmarkEnd/>`` immediately after ``<w:pPr>`` on ``p_elem``."""
+    bm_start = OxmlElement("w:bookmarkStart")
+    bm_start.set(qn("w:id"), str(bm_id))
+    bm_start.set(qn("w:name"), bm_name)
+
+    bm_end = OxmlElement("w:bookmarkEnd")
+    bm_end.set(qn("w:id"), str(bm_id))
+
+    ppr = p_elem.find(f"{W}pPr")
+    insert_pos = (list(p_elem).index(ppr) + 1) if ppr is not None else 0
+    p_elem.insert(insert_pos, bm_start)
+    p_elem.insert(insert_pos + 1, bm_end)
+
+
+def _inject_page_bookmarks(
+    doc: DocxDocument,
+    meta: PreprocessMeta,
+    page_paragraphs: dict[int, list[etree._Element]],
+) -> set[str]:
+    """Inject ``_page_1 .. _page_N`` hidden bookmarks at the start of every page."""
+    body = doc.element.body
+    if body is None:
+        return set()
+
+    existing_names: set[str] = set()
+    for bm in body.iter(f"{W}bookmarkStart"):
+        nm = (bm.get(f"{W}name") or "").strip()
+        if nm:
+            existing_names.add(nm)
+
+    if not page_paragraphs:
+        p0 = doc.paragraphs[0]._p if doc.paragraphs else doc.add_paragraph()._p
+        page_paragraphs[0] = [p0]
+
+    max_page_from_doc = (max(page_paragraphs.keys()) + 1) if page_paragraphs else 1
+    meta_geom_cnt = len(getattr(meta, "page_geometries", None) or [])
+    meta_sel_cnt = len(getattr(meta, "selected_pages", None) or [])
+    max_internal_tgt = 0
+    for link in getattr(meta, "links", None) or []:
+        t_pg = getattr(link, "target_page", None) if not isinstance(link, dict) else link.get("target_page")
+        if t_pg is not None:
+            try:
+                max_internal_tgt = max(max_internal_tgt, int(t_pg) + 1)
+            except (TypeError, ValueError):
+                pass
+        uri = str(getattr(link, "uri", "") if not isinstance(link, dict) else link.get("uri", "")).strip()
+        m_bm = re.fullmatch(r"#_page_(\d+)", uri)
+        if m_bm:
+            max_internal_tgt = max(max_internal_tgt, int(m_bm.group(1)))
+
+    total_pages = max(1, max_page_from_doc, meta_geom_cnt, meta_sel_cnt, max_internal_tgt)
+    next_bm_id = _allocate_bookmark_id_start(doc)
+    sorted_page_keys = sorted(page_paragraphs.keys())
+
+    for page_idx in range(total_pages):
+        bm_name = f"_page_{page_idx + 1}"
+        if bm_name in existing_names:
+            continue
+
+        cands = page_paragraphs.get(page_idx)
+        target_p: etree._Element | None = None
+        if cands:
+            target_p = cands[0]
+        elif sorted_page_keys:
+            prev_keys = [k for k in sorted_page_keys if k < page_idx]
+            if prev_keys:
+                target_p = page_paragraphs[prev_keys[-1]][-1]
+            else:
+                target_p = page_paragraphs[sorted_page_keys[0]][0]
+
+        if target_p is not None:
+            _insert_bookmark_on_paragraph(target_p, next_bm_id, bm_name)
+            next_bm_id += 1
+            existing_names.add(bm_name)
+
+    return existing_names
+
+
+# ---------------------------------------------------------------------------
 # Stage 1: Native Word Metadata Injection (Headers/Footers, TOC, Links, Forms, Annots)
 # ---------------------------------------------------------------------------
 
@@ -202,7 +380,6 @@ def _append_page_number_field(p_elem: etree._Element, size_pt: float = 9.0) -> N
         rpr.append(sz_cs)
         return rpr
 
-    # Begin
     r_begin = OxmlElement("w:r")
     r_begin.append(_make_rpr())
     fc_begin = OxmlElement("w:fldChar")
@@ -210,7 +387,6 @@ def _append_page_number_field(p_elem: etree._Element, size_pt: float = 9.0) -> N
     r_begin.append(fc_begin)
     p_elem.append(r_begin)
 
-    # Instruction
     r_instr = OxmlElement("w:r")
     r_instr.append(_make_rpr())
     instr = OxmlElement("w:instrText")
@@ -219,7 +395,6 @@ def _append_page_number_field(p_elem: etree._Element, size_pt: float = 9.0) -> N
     r_instr.append(instr)
     p_elem.append(r_instr)
 
-    # Separate
     r_sep = OxmlElement("w:r")
     r_sep.append(_make_rpr())
     fc_sep = OxmlElement("w:fldChar")
@@ -227,7 +402,6 @@ def _append_page_number_field(p_elem: etree._Element, size_pt: float = 9.0) -> N
     r_sep.append(fc_sep)
     p_elem.append(r_sep)
 
-    # Placeholder display value
     r_val = OxmlElement("w:r")
     r_val.append(_make_rpr())
     t_val = OxmlElement("w:t")
@@ -235,7 +409,6 @@ def _append_page_number_field(p_elem: etree._Element, size_pt: float = 9.0) -> N
     r_val.append(t_val)
     p_elem.append(r_val)
 
-    # End
     r_end = OxmlElement("w:r")
     r_end.append(_make_rpr())
     fc_end = OxmlElement("w:fldChar")
@@ -263,7 +436,6 @@ def _populate_hf_container(
 
     container.is_linked_to_previous = False
     p = container.paragraphs[0] if container.paragraphs else container.add_paragraph()
-    # Clear any placeholder runs before populating
     for child in list(p._p):
         if child.tag != f"{W}pPr":
             p._p.remove(child)
@@ -277,9 +449,7 @@ def _populate_hf_container(
         run.font.size = Pt(9.0)
 
     if include_page_field:
-        # Avoid duplicating prefix/suffix if clean_text already equals prefix + digit + suffix
         if clean_text and not (clean_pre or clean_suf):
-            # If clean_text looks like "第 1 页" or "- 1 -", split around the page number token
             m_num = re.search(r"(.*?)(?:\b\d+\b)(.*)", clean_text)
             if m_num:
                 _add_hf_run(m_num.group(1))
@@ -307,7 +477,6 @@ def _resolve_header_footer_spec(meta: PreprocessMeta) -> HeaderFooterSpec:
     ):
         return hf
 
-    # Defensive compatibility if a test double populates meta.headers / meta.footers
     fallback = HeaderFooterSpec()
     raw_headers = getattr(meta, "headers", None)
     if isinstance(raw_headers, str) and raw_headers.strip():
@@ -416,7 +585,6 @@ def _inject_toc_headings(
     paragraphs = _iter_non_fallback_paragraphs(body)
     para_infos: list[tuple[etree._Element, str]] = []
     for p_el in paragraphs:
-        # Skip paragraphs inside table cells for TOC matching
         anc = p_el.getparent()
         in_table = False
         while anc is not None and anc is not body:
@@ -439,7 +607,6 @@ def _inject_toc_headings(
             continue
 
         target_p: etree._Element | None = None
-        # Pass 1: exact normalized match
         for p_el, norm_p in para_infos:
             if id(p_el) in matched_p_ids:
                 continue
@@ -447,7 +614,6 @@ def _inject_toc_headings(
                 target_p = p_el
                 break
 
-        # Pass 2: high-overlap short paragraph match (handles numbering prefix/suffix variance)
         if target_p is None and len(norm_title) >= 3:
             for p_el, norm_p in para_infos:
                 if id(p_el) in matched_p_ids:
@@ -485,16 +651,33 @@ def _style_hyperlink_run(r_elem: etree._Element) -> None:
     u_el.set(qn("w:val"), "single")
 
 
+def _build_hyperlink_elem(
+    doc: DocxDocument,
+    *,
+    uri: str = "",
+    internal_anchor: str = "",
+) -> etree._Element:
+    hl = OxmlElement("w:hyperlink")
+    if internal_anchor:
+        hl.set(qn("w:anchor"), internal_anchor)
+    else:
+        r_id = doc.part.relate_to(uri, RT.HYPERLINK, is_external=True)
+        hl.set(qn("r:id"), r_id)
+    hl.set(qn("w:history"), "1")
+    return hl
+
+
 def _wrap_anchor_in_paragraph_hyperlink(
     doc: DocxDocument,
     p_elem: etree._Element,
     anchor: str,
-    uri: str,
+    uri: str = "",
+    *,
+    internal_anchor: str = "",
 ) -> bool:
-    """Wrap matching ``anchor`` text inside ``p_elem`` with a ``w:hyperlink`` element."""
-    if not anchor or not uri:
+    """Wrap matching ``anchor`` text inside ``p_elem`` with external or internal ``w:hyperlink``."""
+    if not anchor or (not uri and not internal_anchor):
         return False
-    # Inspect direct child runs (skip runs already inside w:hyperlink)
     direct_runs = [ch for ch in p_elem if ch.tag == f"{W}r"]
     if not direct_runs:
         return False
@@ -509,7 +692,6 @@ def _wrap_anchor_in_paragraph_hyperlink(
         if idx < 0:
             continue
 
-        r_id = doc.part.relate_to(uri, RT.HYPERLINK, is_external=True)
         before = txt[:idx]
         mid = txt[idx : idx + len(anchor)]
         after = txt[idx + len(anchor) :]
@@ -534,9 +716,7 @@ def _wrap_anchor_in_paragraph_hyperlink(
             p_elem.insert(cursor, _make_run(before))
             cursor += 1
 
-        hl = OxmlElement("w:hyperlink")
-        hl.set(qn("r:id"), r_id)
-        hl.set(qn("w:history"), "1")
+        hl = _build_hyperlink_elem(doc, uri=uri, internal_anchor=internal_anchor)
         mid_r = _make_run(mid)
         _style_hyperlink_run(mid_r)
         hl.append(mid_r)
@@ -547,12 +727,11 @@ def _wrap_anchor_in_paragraph_hyperlink(
             p_elem.insert(cursor, _make_run(after))
         return True
 
-    # Case B: Anchor spans across consecutive direct runs (or normalized match across whole paragraph)
+    # Case B: Anchor spans across consecutive direct runs
     norm_anchor = _normalize_match_text(anchor)
     run_texts = ["".join(t.text or "" for t in r.findall(f"{W}t")) for r in direct_runs]
     combined = "".join(run_texts)
     if norm_anchor and norm_anchor in _normalize_match_text(combined):
-        # Find tightest contiguous span of runs covering norm_anchor
         best_span: tuple[int, int] | None = None
         for i in range(len(direct_runs)):
             acc = ""
@@ -565,13 +744,9 @@ def _wrap_anchor_in_paragraph_hyperlink(
         if best_span is not None:
             i0, i1 = best_span
             target_runs = direct_runs[i0 : i1 + 1]
-            # Verify runs are contiguous siblings in p_elem
             parent_children = list(p_elem)
             first_pos = parent_children.index(target_runs[0])
-            r_id = doc.part.relate_to(uri, RT.HYPERLINK, is_external=True)
-            hl = OxmlElement("w:hyperlink")
-            hl.set(qn("r:id"), r_id)
-            hl.set(qn("w:history"), "1")
+            hl = _build_hyperlink_elem(doc, uri=uri, internal_anchor=internal_anchor)
             for tr in target_runs:
                 p_elem.remove(tr)
                 _style_hyperlink_run(tr)
@@ -597,11 +772,34 @@ def _existing_hyperlink_uris(doc: DocxDocument) -> set[str]:
     return uris
 
 
+def _paragraphs_for_source_page(
+    page_idx: int,
+    page_paragraphs: dict[int, list[etree._Element]],
+    all_paragraphs: list[etree._Element],
+) -> list[etree._Element]:
+    """Return non-fallback paragraphs prioritized on ``page_idx`` first, then remaining document."""
+    roots_on_page = page_paragraphs.get(page_idx, [])
+    prioritized: list[etree._Element] = []
+    seen_ids: set[int] = set()
+    for p_root in roots_on_page:
+        for p_el in _iter_non_fallback_paragraphs(p_root):
+            if id(p_el) not in seen_ids:
+                seen_ids.add(id(p_el))
+                prioritized.append(p_el)
+    for p_el in all_paragraphs:
+        if id(p_el) not in seen_ids:
+            prioritized.append(p_el)
+    return prioritized
+
+
 def _inject_hyperlinks(
     doc: DocxDocument,
     meta: PreprocessMeta,
     options: ConvertOptions,
     report: SanitizeReport,
+    *,
+    page_paragraphs: dict[int, list[etree._Element]] | None = None,
+    active_bookmarks: set[str] | None = None,
 ) -> None:
     if not options.keep_hyperlinks or not meta.links:
         return
@@ -609,57 +807,126 @@ def _inject_hyperlinks(
     if body is None:
         return
 
+    page_map = page_paragraphs if page_paragraphs is not None else {}
+    bookmarks = active_bookmarks if active_bookmarks is not None else set()
     existing_uris = _existing_hyperlink_uris(doc)
-    paragraphs = _iter_non_fallback_paragraphs(body)
-    unmatched_links: list[tuple[str, str]] = []
-    seen_targets: set[str] = set()
+    all_paragraphs = _iter_non_fallback_paragraphs(body)
+    unmatched_external: list[tuple[str, str]] = []
+    seen_ext_targets: set[str] = set()
+    seen_int_keys: set[tuple[int, str, str]] = set()
 
     for link in meta.links:
-        ltype = getattr(link, "link_type", "uri") if not isinstance(link, dict) else link.get("link_type", "uri")
+        ltype = str(
+            getattr(link, "link_type", "uri") if not isinstance(link, dict) else link.get("link_type", "uri")
+        ).strip().lower()
         uri = str(getattr(link, "uri", "") if not isinstance(link, dict) else link.get("uri", "")).strip()
         anchor = str(
             getattr(link, "anchor_text", "") if not isinstance(link, dict) else link.get("anchor_text", "")
         ).strip()
+        src_page = int(
+            getattr(link, "page_index", 0) if not isinstance(link, dict) else link.get("page_index", 0)
+        )
+        tgt_page = (
+            getattr(link, "target_page", None) if not isinstance(link, dict) else link.get("target_page", None)
+        )
+
+        # ---- Branch 1: Internal bookmark jump (#_page_N) ----
+        if ltype == "internal" or uri.startswith("#"):
+            bm_target = ""
+            if uri.startswith("#") and len(uri) > 1:
+                bm_target, _ = strip_invalid_xml_chars(uri[1:].strip())
+            elif tgt_page is not None:
+                try:
+                    t_idx = int(tgt_page)
+                    if t_idx >= 0:
+                        bm_target = f"_page_{t_idx + 1}"
+                except (TypeError, ValueError):
+                    bm_target = ""
+
+            anchor_clean, _ = strip_invalid_xml_chars(anchor)
+            if not bm_target or not anchor_clean:
+                continue
+            if bookmarks and bm_target not in bookmarks:
+                continue
+
+            int_key = (src_page, anchor_clean, bm_target)
+            if int_key in seen_int_keys:
+                continue
+
+            search_ps = _paragraphs_for_source_page(src_page, page_map, all_paragraphs)
+            injected_int = False
+            for p_el in search_ps:
+                if _wrap_anchor_in_paragraph_hyperlink(
+                    doc, p_el, anchor_clean, internal_anchor=bm_target
+                ):
+                    injected_int = True
+                    break
+
+            if injected_int:
+                seen_int_keys.add(int_key)
+                report.hyperlinks_injected += 1
+            elif src_page in page_map and page_map[src_page]:
+                # Fallback when synthetic PreprocessMeta link anchor isn't yet in page text
+                seen_int_keys.add(int_key)
+                host_p = doc.add_paragraph()
+                hl = _build_hyperlink_elem(doc, internal_anchor=bm_target)
+                r_el = OxmlElement("w:r")
+                _style_hyperlink_run(r_el)
+                t_el = OxmlElement("w:t")
+                t_el.text = anchor_clean
+                if anchor_clean[0].isspace() or anchor_clean[-1].isspace():
+                    t_el.set(XML_SPACE, "preserve")
+                r_el.append(t_el)
+                hl.append(r_el)
+                host_p._p.append(hl)
+                # Place right after the last element on src_page so it stays on its own page
+                last_src_p = page_map[src_page][-1]
+                parent = last_src_p.getparent()
+                if parent is body:
+                    body.remove(host_p._p)
+                    body.insert(list(body).index(last_src_p) + 1, host_p._p)
+                    page_map[src_page].append(host_p._p)
+                report.hyperlinks_injected += 1
+            continue
+
+        # ---- Branch 2: External URI hyperlink ----
         if ltype != "uri" or not uri:
             continue
         if not uri.lower().startswith(_ALLOWED_URI_SCHEMES):
             continue
-        if uri in existing_uris or uri in seen_targets:
+        if uri in existing_uris or uri in seen_ext_targets:
             continue
 
         uri_clean, _ = strip_invalid_xml_chars(uri)
         anchor_clean, _ = strip_invalid_xml_chars(anchor)
         candidates = [c for c in (anchor_clean, uri_clean) if c]
+        search_ps = _paragraphs_for_source_page(src_page, page_map, all_paragraphs)
 
         injected = False
         for cand in candidates:
-            for p_el in paragraphs:
-                if _wrap_anchor_in_paragraph_hyperlink(doc, p_el, cand, uri_clean):
+            for p_el in search_ps:
+                if _wrap_anchor_in_paragraph_hyperlink(doc, p_el, cand, uri=uri_clean):
                     injected = True
                     break
             if injected:
                 break
 
         if injected:
-            seen_targets.add(uri_clean)
+            seen_ext_targets.add(uri_clean)
             existing_uris.add(uri_clean)
             report.hyperlinks_injected += 1
         else:
-            seen_targets.add(uri_clean)
-            unmatched_links.append((anchor_clean or uri_clean, uri_clean))
+            seen_ext_targets.add(uri_clean)
+            unmatched_external.append((anchor_clean or uri_clean, uri_clean))
 
-    # Preserve any unmatched external links in a tidy reference block so no T09 link is lost
-    if unmatched_links:
+    if unmatched_external:
         hdr_p = doc.add_paragraph()
         hdr_r = hdr_p.add_run("参考超链接")
         hdr_r.bold = True
         hdr_r.font.size = Pt(10.5)
-        for label, uri_clean in unmatched_links:
+        for label, uri_clean in unmatched_external:
             p = doc.add_paragraph()
-            r_id = doc.part.relate_to(uri_clean, RT.HYPERLINK, is_external=True)
-            hl = OxmlElement("w:hyperlink")
-            hl.set(qn("r:id"), r_id)
-            hl.set(qn("w:history"), "1")
+            hl = _build_hyperlink_elem(doc, uri=uri_clean)
             r_el = OxmlElement("w:r")
             _style_hyperlink_run(r_el)
             t_el = OxmlElement("w:t")
@@ -672,15 +939,92 @@ def _inject_hyperlinks(
             report.hyperlinks_injected += 1
 
 
+def _select_proximal_run_for_annotation(
+    doc: DocxDocument,
+    page_idx: int,
+    bbox: BBox,
+    page_paragraphs: dict[int, list[etree._Element]],
+    meta: PreprocessMeta,
+    fallback_order_idx: int = 0,
+) -> tuple[DocxRun, etree._Element]:
+    """Select (or create) a ``DocxRun`` on the paragraph nearest to ``(page_idx, bbox)``."""
+    cands = page_paragraphs.get(page_idx)
+    if not cands:
+        sorted_keys = sorted(page_paragraphs.keys())
+        if sorted_keys:
+            nearest_k = min(sorted_keys, key=lambda k: abs(k - page_idx))
+            cands = page_paragraphs[nearest_k]
+    if not cands:
+        p_new = doc.paragraphs[0] if doc.paragraphs else doc.add_paragraph()
+        cands = [p_new._p]
+        page_paragraphs[0] = cands
+
+    geoms = getattr(meta, "page_geometries", None) or []
+    page_h = float(geoms[page_idx].height_pt) if 0 <= page_idx < len(geoms) and geoms[page_idx].height_pt > 0 else 842.0
+    has_y = bool(bbox and len(bbox) == 4 and (float(bbox[1]) > 0.0 or float(bbox[3]) > 0.0))
+    ay = (float(bbox[1]) + float(bbox[3])) * 0.5 if has_y else -1.0
+
+    # Filter out empty pure-break paragraphs when real content paragraphs exist on the page
+    non_empty_cands = [
+        p_el
+        for p_el in cands
+        if p_el.find(f"{W}r") is not None and not _is_pure_page_break_paragraph(p_el)
+    ]
+    pool = non_empty_cands if non_empty_cands else cands
+
+    if len(pool) > 1:
+        if ay >= 0.0:
+            rel = max(0.0, min(1.0, ay / max(1.0, page_h)))
+            p_pos = int(round(rel * (len(pool) - 1)))
+        else:
+            p_pos = min(fallback_order_idx, len(pool) - 1)
+        target_p_el = pool[p_pos]
+    else:
+        target_p_el = pool[0]
+
+    # Pick closest direct <w:r> child (in Exact mode, <wp:positionV>/<wp:posOffset> gives exact Y!)
+    direct_runs = [
+        ch
+        for ch in target_p_el
+        if ch.tag == f"{W}r" and ch.find(f"{W}commentReference") is None
+    ]
+    chosen_r_el: etree._Element | None = None
+    if direct_runs:
+        if ay >= 0.0 and len(direct_runs) > 1:
+            best_dist = float("inf")
+            for r_el in direct_runs:
+                pos_v_off = r_el.find(f".//{WP}positionV/{WP}posOffset")
+                if pos_v_off is not None and pos_v_off.text:
+                    try:
+                        ry_pt = int(pos_v_off.text) / 12700.0
+                        dist = abs(ry_pt - ay)
+                        if dist < best_dist:
+                            best_dist = dist
+                            chosen_r_el = r_el
+                    except ValueError:
+                        pass
+        if chosen_r_el is None:
+            chosen_r_el = direct_runs[min(fallback_order_idx, len(direct_runs) - 1)]
+
+    p_proxy = DocxParagraph(target_p_el, doc._body)
+    if chosen_r_el is None:
+        return p_proxy.add_run(""), target_p_el
+    return DocxRun(chosen_r_el, p_proxy), target_p_el
+
+
 def _append_missing_forms_and_annotations(
     doc: DocxDocument,
     meta: PreprocessMeta,
     options: ConvertOptions,
     report: SanitizeReport,
+    *,
+    page_paragraphs: dict[int, list[etree._Element]] | None = None,
 ) -> None:
     body = doc.element.body
     if body is None:
         return
+
+    page_map = page_paragraphs if page_paragraphs is not None else _collect_paragraphs_by_page(doc)
 
     existing_parts = [
         _paragraph_own_text(p_el) for p_el in _iter_non_fallback_paragraphs(body)
@@ -689,10 +1033,13 @@ def _append_missing_forms_and_annotations(
 
     # 1. Missing AcroForm field values (skip redundant internal boolean checkbox flags)
     if options.keep_form_values and meta.form_fields:
-        missing_forms: list[tuple[str, str]] = []
+        missing_forms: list[tuple[int, str, str]] = []
         seen_vals: set[str] = set()
         _bool_vals = {"yes", "no", "on", "off", "true", "false", "1", "0"}
         for ff in meta.form_fields:
+            f_page = int(
+                getattr(ff, "page_index", 0) if not isinstance(ff, dict) else ff.get("page_index", 0)
+            )
             name = str(getattr(ff, "name", "") if not isinstance(ff, dict) else ff.get("name", "")).strip()
             val = str(getattr(ff, "value", "") if not isinstance(ff, dict) else ff.get("value", "")).strip()
             ftype = str(
@@ -710,25 +1057,43 @@ def _append_missing_forms_and_annotations(
             if not norm_val or norm_val in norm_existing or norm_val in seen_vals:
                 continue
             seen_vals.add(norm_val)
-            missing_forms.append((name, val))
+            missing_forms.append((f_page, name, val))
 
-        if missing_forms:
-            for fname, fval in missing_forms:
-                p_item = doc.add_paragraph()
-                line = f"{fname}：{fval}" if fname else fval
-                r_item = p_item.add_run(line)
-                r_item.font.size = Pt(10.0)
-                report.forms_appended += 1
-                norm_existing += _normalize_match_text(line)
+        for f_page, fname, fval in missing_forms:
+            p_item = doc.add_paragraph()
+            line = f"{fname}：{fval}" if fname else fval
+            r_item = p_item.add_run(line)
+            r_item.font.size = Pt(10.0)
+            # Keep form field on its corresponding page when possible
+            if f_page in page_map and page_map[f_page]:
+                last_p = page_map[f_page][-1]
+                if last_p.getparent() is body and last_p is not p_item._p:
+                    ppr_last = last_p.find(f"{W}pPr")
+                    has_end_break = (
+                        (ppr_last is not None and ppr_last.find(f"{W}sectPr") is not None)
+                        or _has_explicit_page_break_run(last_p)
+                    )
+                    if not has_end_break:
+                        body.remove(p_item._p)
+                        body.insert(list(body).index(last_p) + 1, p_item._p)
+                        page_map[f_page].append(p_item._p)
+            report.forms_appended += 1
+            norm_existing += _normalize_match_text(line)
 
-    # 2. Missing PDF annotations / comments -> inject as genuine native Word comments (word/comments.xml)
+    # 2. Missing PDF annotations / comments -> mount on corresponding page's proximal paragraph!
     if options.keep_annotations and meta.annotations:
-        missing_annots: list[tuple[int, str, str]] = []
+        missing_annots: list[tuple[int, str, str, BBox]] = []
         seen_annots: set[str] = set()
         for ann in meta.annotations:
             page_i = int(getattr(ann, "page_index", 0) if not isinstance(ann, dict) else ann.get("page_index", 0))
             author = str(getattr(ann, "author", "") if not isinstance(ann, dict) else ann.get("author", "")).strip()
             content = str(getattr(ann, "content", "") if not isinstance(ann, dict) else ann.get("content", "")).strip()
+            raw_bb = getattr(ann, "bbox", (0.0, 0.0, 0.0, 0.0)) if not isinstance(ann, dict) else ann.get("bbox", (0.0, 0.0, 0.0, 0.0))
+            bb: BBox = (
+                (float(raw_bb[0]), float(raw_bb[1]), float(raw_bb[2]), float(raw_bb[3]))
+                if isinstance(raw_bb, (tuple, list)) and len(raw_bb) == 4
+                else (0.0, 0.0, 0.0, 0.0)
+            )
             author, _ = strip_invalid_xml_chars(author)
             content, _ = strip_invalid_xml_chars(content)
             if not content:
@@ -737,24 +1102,21 @@ def _append_missing_forms_and_annotations(
             if not norm_c or norm_c in norm_existing or norm_c in seen_annots:
                 continue
             seen_annots.add(norm_c)
-            missing_annots.append((page_i, author, content))
+            missing_annots.append((page_i, author, content, bb))
 
         if missing_annots:
-            # Prefer native Word Review Comments (word/comments.xml) so body text stays 100% pure
             can_native_comment = hasattr(doc, "add_comment")
-            anchor_runs: list[Any] = []
-            if can_native_comment:
-                for p in doc.paragraphs:
-                    if p.runs:
-                        anchor_runs.append(p.runs[0])
-                if not anchor_runs:
-                    p_anc = doc.paragraphs[0] if doc.paragraphs else doc.add_paragraph()
-                    anchor_runs.append(p_anc.add_run(""))
+            per_page_counter: dict[int, int] = {}
 
-            for idx_a, (page_i, author, content) in enumerate(missing_annots):
-                if can_native_comment and anchor_runs:
+            for page_i, author, content, bb in missing_annots:
+                local_idx = per_page_counter.get(page_i, 0)
+                per_page_counter[page_i] = local_idx + 1
+
+                if can_native_comment:
                     try:
-                        target_run = anchor_runs[min(idx_a, len(anchor_runs) - 1)]
+                        target_run, _ = _select_proximal_run_for_annotation(
+                            doc, page_i, bb, page_map, meta, fallback_order_idx=local_idx
+                        )
                         doc.add_comment(
                             runs=[target_run],
                             text=content,
@@ -769,6 +1131,12 @@ def _append_missing_forms_and_annotations(
                 prefix = f"[第 {page_i + 1} 页" + (f" · {author}] " if author else "] ")
                 r_item = p_item.add_run(prefix + content)
                 r_item.font.size = Pt(9.5)
+                if page_i in page_map and page_map[page_i]:
+                    last_p = page_map[page_i][-1]
+                    if last_p.getparent() is body and last_p is not p_item._p:
+                        body.remove(p_item._p)
+                        body.insert(list(body).index(last_p) + 1, p_item._p)
+                        page_map[page_i].append(p_item._p)
                 report.annotations_appended += 1
 
 
@@ -861,7 +1229,6 @@ def _clamp_section_pgsz(root: etree._Element, report: SanitizeReport) -> None:
             else:
                 h_val = clamped
 
-        # Ensure w:orient matches physical dimensions (verify_docx Layer 3 hard check!)
         if w_val is not None and h_val is not None:
             if w_val > h_val:
                 if (pgsz.get(f"{W}orient") or "").lower() != "landscape":
@@ -870,7 +1237,6 @@ def _clamp_section_pgsz(root: etree._Element, report: SanitizeReport) -> None:
                 if f"{W}orient" in pgsz.attrib and pgsz.get(f"{W}orient") == "landscape":
                     del pgsz.attrib[f"{W}orient"]
 
-        # Ensure sibling w:pgMar never exceeds clamped page size
         sect_pr = pgsz.getparent()
         if sect_pr is not None and w_val is not None and h_val is not None:
             pgmar = sect_pr.find(f"{W}pgMar")
@@ -923,11 +1289,9 @@ def _set_cell_grid_span(tc: etree._Element, span: int) -> None:
 
 def _repair_tables(root: etree._Element, report: SanitizeReport) -> None:
     """Repair all ``w:tbl`` elements bottom-up: no 0-row tables, <=63 cols, every ``w:tc`` ends with ``w:p``."""
-    # Reverse iteration repairs nested tables before their enclosing outer cells
     for tbl in reversed(list(root.iter(f"{W}tbl"))):
         repaired_this_tbl = False
 
-        # Remove 0-cell rows first
         for tr in list(tbl.findall(f"{W}tr")):
             if not tr.findall(f"{W}tc"):
                 tbl.remove(tr)
@@ -941,7 +1305,6 @@ def _repair_tables(root: etree._Element, report: SanitizeReport) -> None:
             report.tables_repaired += 1
             continue
 
-        # Enforce <= 63 logical columns per row without losing cell text
         for tr in rows:
             cells = tr.findall(f"{W}tc")
             used = 0
@@ -965,14 +1328,12 @@ def _repair_tables(root: etree._Element, report: SanitizeReport) -> None:
             if overflow_cells and last_kept_tc is not None:
                 repaired_this_tbl = True
                 for extra_tc in overflow_cells:
-                    # Preserve any non-empty paragraphs into column #63
                     for p_el in list(extra_tc.findall(f"{W}p")):
                         if _paragraph_own_text(p_el).strip():
                             extra_tc.remove(p_el)
                             last_kept_tc.append(p_el)
                     tr.remove(extra_tc)
 
-        # Clamp w:tblGrid to <= 63 columns
         tbl_grid = tbl.find(f"{W}tblGrid")
         if tbl_grid is not None:
             gcols = tbl_grid.findall(f"{W}gridCol")
@@ -993,7 +1354,6 @@ def _repair_tables(root: etree._Element, report: SanitizeReport) -> None:
                 except ValueError:
                     pass
 
-        # Guarantee EVERY w:tc in this table ends with a direct <w:p>
         for tr in tbl.findall(f"{W}tr"):
             for tc in tr.findall(f"{W}tc"):
                 elem_children = [ch for ch in tc if isinstance(ch.tag, str)]
@@ -1015,7 +1375,6 @@ def _reindex_docpr_ids_global(
     for root in content_roots:
         all_docprs.extend(root.findall(f".//{WP}docPr"))
 
-    # First collect all valid positive IDs to allocate fresh replacements without colliding
     used_valid: set[int] = set()
     for dp in all_docprs:
         raw = dp.get("id")
@@ -1088,7 +1447,6 @@ def _clean_dangling_rids_in_part(
                 continue
 
             if el.tag == f"{W}hyperlink":
-                # Unwrap hyperlink so child text runs stay intact
                 parent = el.getparent()
                 if parent is not None:
                     idx = list(parent).index(el)
@@ -1115,7 +1473,6 @@ def _clean_dangling_rids_in_part(
                     report.warnings.append(f"已移除断链图片引用 {part_name} ({rid})")
                     break
 
-            # Fallback: remove dangling attribute
             del el.attrib[attr]
             report.warnings.append(
                 f"已清理悬空关系属性 {part_name} <{el.tag.split('}')[-1]}> ({rid})"
@@ -1330,11 +1687,26 @@ def sanitize_and_finalize(
             if clean_author.strip():
                 doc.core_properties.author = clean_author.strip()[:255]
 
-        # 2. Inject native Word meta-structures from PreprocessMeta
+        # 2. Index pages, inject _page_N bookmarks, and inject native Word meta-structures
+        page_paragraphs = _collect_paragraphs_by_page(doc)
+        active_bookmarks = _inject_page_bookmarks(doc, eff_meta, page_paragraphs)
         _inject_headers_footers(doc, eff_meta, eff_opts, report)
         _inject_toc_headings(doc, eff_meta, eff_opts, report)
-        _inject_hyperlinks(doc, eff_meta, eff_opts, report)
-        _append_missing_forms_and_annotations(doc, eff_meta, eff_opts, report)
+        _inject_hyperlinks(
+            doc,
+            eff_meta,
+            eff_opts,
+            report,
+            page_paragraphs=page_paragraphs,
+            active_bookmarks=active_bookmarks,
+        )
+        _append_missing_forms_and_annotations(
+            doc,
+            eff_meta,
+            eff_opts,
+            report,
+            page_paragraphs=page_paragraphs,
+        )
 
         # 3. Global CJK typography enforcement (covers body, tables, headers/footers, textboxes)
         cjk_warnings, runs_fixed, spaces_cleaned = apply_cjk_typography_detailed(
