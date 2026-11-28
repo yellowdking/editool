@@ -1,19 +1,23 @@
 """OCR page layout rebuilder: lightweight deskew, paragraph clustering, and strict closed-grid table detection.
 
-Pragmatic V1.0 policy (#20):
-- Lightweight cv2 deskew for 0.5°–15° tilted scans (optional helper + angle reporting).
-- Cluster OCR lines into clean ParagraphBlock flows with estimated font size (bbox_h * 0.78)
-  and alignment (left / center / right).
-- Only emit a TableBlock when a high-confidence closed grid is detected:
-  >=2 horizontal lines x >=2 vertical lines with crisp intersections AND >=90% word-in-cell coverage.
-  Otherwise safely fall back to clean ParagraphBlock flow.
+Pure Pillow + NumPy implementation (zero OpenCV / cv2 runtime dependency):
+- Lightweight Otsu binarization + horizontal projection variance deskew for 0.5°–15° tilted scans.
+- Cluster OCR lines into clean ParagraphBlock flows with estimated font size (bbox_h * 0.78),
+  ±15% body font-size smoothing/snapping, and alignment (left / center / right).
+- Only emit a TableBlock when a high-confidence closed grid is detected via vectorized 1D
+  sliding-window morphology: >=2 horizontal lines x >=2 vertical lines with crisp intersections
+  AND >=90% word-in-cell coverage. Otherwise safely fall back to clean ParagraphBlock flow.
 """
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import statistics
 from typing import Any
+
+import numpy as np
+from PIL import Image
 
 from ..ir import (
     BBox,
@@ -28,31 +32,68 @@ from ..ir import (
 from .base import OCRLine, OCRPageResult, OCRWord
 from .winrt_ocr import rejoin_ocr_words
 
-try:
-    import cv2  # type: ignore
-    import numpy as np  # type: ignore
+_STANDARD_BODY_FONT_SIZES: tuple[float, ...] = (
+    8.0,
+    8.5,
+    9.0,
+    9.5,
+    10.0,
+    10.5,
+    11.0,
+    12.0,
+    14.0,
+    16.0,
+)
 
-    _HAS_CV2 = True
-except Exception:
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
-    _HAS_CV2 = False
 
-
-def _ensure_rgb_ndarray(img_rgb: Any) -> Any | None:
-    """Convert PIL Image or numpy array into an RGB uint8 numpy ndarray, or None."""
-    if img_rgb is None or not _HAS_CV2:
+def _ensure_rgb_ndarray(img_rgb: Any) -> np.ndarray | None:
+    """Convert a PIL Image or array-like object into an RGB uint8 numpy ndarray, or None."""
+    if img_rgb is None:
         return None
-    if hasattr(img_rgb, "convert") and hasattr(img_rgb, "size"):
+    if isinstance(img_rgb, Image.Image) or (
+        hasattr(img_rgb, "convert") and hasattr(img_rgb, "size")
+    ):
         return np.asarray(img_rgb.convert("RGB"), dtype=np.uint8)
     arr = np.asarray(img_rgb)
     if arr.ndim == 2:
-        return cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_GRAY2RGB)
+        g = arr.astype(np.uint8)
+        return np.stack([g, g, g], axis=-1)
     if arr.ndim == 3 and arr.shape[2] == 4:
         return arr[:, :, :3].astype(np.uint8)
     if arr.ndim == 3 and arr.shape[2] == 3:
         return arr.astype(np.uint8)
     return None
+
+
+def _rgb_to_gray_ndarray(arr: np.ndarray) -> np.ndarray:
+    """Convert an RGB uint8 ndarray to 2D grayscale uint8 ndarray via Pillow."""
+    if arr.ndim == 2:
+        return arr.astype(np.uint8)
+    return np.asarray(Image.fromarray(arr, mode="RGB").convert("L"), dtype=np.uint8)
+
+
+def _otsu_threshold(gray: np.ndarray) -> int:
+    """Compute Otsu's binarization threshold on a 2D uint8 grayscale array using vectorized NumPy."""
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+    total = float(gray.size)
+    if total <= 0.0:
+        return 128
+
+    bins = np.arange(256, dtype=np.float64)
+    weight_bg = np.cumsum(hist)
+    weight_fg = total - weight_bg
+    sum_total = float(np.dot(bins, hist))
+    sum_bg = np.cumsum(bins * hist)
+    sum_fg = sum_total - sum_bg
+
+    valid = (weight_bg > 0.0) & (weight_fg > 0.0)
+    if not np.any(valid):
+        return 128
+
+    mean_diff = (sum_bg[valid] / weight_bg[valid]) - (sum_fg[valid] / weight_fg[valid])
+    var_between = weight_bg[valid] * weight_fg[valid] * (mean_diff * mean_diff)
+    valid_indices = np.nonzero(valid)[0]
+    return int(valid_indices[int(np.argmax(var_between))])
 
 
 def estimate_skew_angle(
@@ -63,8 +104,8 @@ def estimate_skew_angle(
     """Estimate document skew angle in degrees within [min_angle_deg, max_angle_deg].
 
     Positive angle means text slopes downward left-to-right (clockwise); rotating by
-    +angle counter-clockwise in OpenCV (or -angle depending on convention) deskews it.
-    Uses horizontal projection profile variance search for stability on CJK & Latin text.
+    +angle counter-clockwise via ``PIL.Image.rotate(angle, ...)`` deskews it.
+    Uses pure Pillow + NumPy Otsu thresholding and horizontal projection variance search.
     """
     arr = _ensure_rgb_ndarray(img_rgb)
     if arr is None or arr.size == 0:
@@ -76,38 +117,39 @@ def estimate_skew_angle(
 
     # Downscale to max 900px for fast projection scoring (<10ms)
     scale = min(1.0, 900.0 / float(max(h, w)))
-    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    gray_im = Image.fromarray(arr, mode="RGB").convert("L")
     if scale < 1.0:
-        gray = cv2.resize(
-            gray,
+        gray_im = gray_im.resize(
             (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-            interpolation=cv2.INTER_AREA,
+            resample=Image.Resampling.BILINEAR,
         )
+    gray = np.asarray(gray_im, dtype=np.uint8)
 
-    # Binary inverse: foreground text/lines become 1, background 0
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    if int(gray.max()) - int(gray.min()) < 12:
+        return 0.0
+
+    # Binary inverse: foreground text/lines become 255, background 0
+    thresh = _otsu_threshold(gray)
+    binary = np.where(gray <= thresh, np.uint8(255), np.uint8(0))
     fg_ratio = float(np.count_nonzero(binary)) / float(binary.size)
     if fg_ratio < 0.002 or fg_ratio > 0.65:
         return 0.0
 
-    bh, bw = binary.shape[:2]
-    center = (bw / 2.0, bh / 2.0)
+    pil_bin = Image.fromarray(binary, mode="L")
 
     def _score_angle(angle_deg: float) -> float:
         if abs(angle_deg) < 1e-6:
             rot = binary
         else:
-            mat = cv2.getRotationMatrix2D(center, angle_deg, 1.0)
-            rot = cv2.warpAffine(
-                binary,
-                mat,
-                (bw, bh),
-                flags=cv2.INTER_NEAREST,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0,
+            rot_im = pil_bin.rotate(
+                angle_deg,
+                resample=Image.Resampling.NEAREST,
+                expand=False,
+                fillcolor=0,
             )
+            rot = np.asarray(rot_im, dtype=np.uint8)
         row_sums = np.sum(rot, axis=1, dtype=np.float64)
-        # Sharp text rows maximize squared differences / variance of horizontal projection
+        # Sharp text rows maximize squared differences of horizontal projection
         diff = np.diff(row_sums)
         return float(np.dot(diff, diff))
 
@@ -153,7 +195,7 @@ def deskew_image(
 ) -> tuple[Any, float]:
     """Detect and deskew an RGB image if skew is within [min_angle_deg, max_angle_deg].
 
-    Returns (deskewed_rgb_ndarray_or_original, applied_angle_deg).
+    Returns ``(deskewed_rgb_ndarray_or_original, applied_angle_deg)``.
     """
     arr = _ensure_rgb_ndarray(img_rgb)
     if arr is None:
@@ -163,18 +205,146 @@ def deskew_image(
     if abs(angle) < min_angle_deg or abs(angle) > max_angle_deg:
         return arr, 0.0
 
-    h, w = arr.shape[:2]
-    center = (w / 2.0, h / 2.0)
-    mat = cv2.getRotationMatrix2D(center, angle, 1.0)
-    rotated = cv2.warpAffine(
-        arr,
-        mat,
-        (w, h),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(255, 255, 255),
+    rotated_im = Image.fromarray(arr, mode="RGB").rotate(
+        angle,
+        resample=Image.Resampling.BICUBIC,
+        expand=False,
+        fillcolor=(255, 255, 255),
     )
-    return rotated, angle
+    return np.asarray(rotated_im, dtype=np.uint8), angle
+
+
+# ---------------------------------------------------------------------------
+# Pure NumPy Vectorized Binarization & 1D Sliding-Window Morphology
+# ---------------------------------------------------------------------------
+
+
+def _adaptive_threshold_inv(gray: np.ndarray, block_size: int = 15, c_offset: int = -2) -> np.ndarray:
+    """Local mean adaptive inverse threshold via 2D integral image (pure NumPy).
+
+    Equivalent to ``adaptiveThreshold(255 - gray, ..., ADAPTIVE_THRESH_MEAN_C, block_size, c_offset)``,
+    returning a 2D boolean foreground mask where dark strokes/lines are ``True``.
+    """
+    win = max(3, int(block_size) | 1)
+    rad = win // 2
+    area = win * win
+    padded = np.pad(gray.astype(np.int32), rad, mode="edge")
+
+    cs0 = np.pad(padded, ((1, 0), (0, 0)), mode="constant").cumsum(axis=0)
+    box0 = cs0[win:, :] - cs0[:-win, :]
+    cs1 = np.pad(box0, ((0, 0), (1, 0)), mode="constant").cumsum(axis=1)
+    local_sum = cs1[:, win:] - cs1[:, :-win]
+
+    # (255 - gray) > (255 - local_mean) - c_offset  <=>  gray * area < local_sum + c_offset * area
+    return (gray.astype(np.int32) * area) < (local_sum + int(c_offset) * area)
+
+
+def _erode_1d_horiz(mask: np.ndarray, k: int) -> np.ndarray:
+    """Exact 1D horizontal binary erosion with odd window length ``k`` via cumsum."""
+    win = max(1, int(k) | 1)
+    if win <= 1:
+        return mask.astype(bool, copy=True)
+    pad = win // 2
+    padded = np.pad(mask.astype(np.int32), ((0, 0), (pad, pad)), mode="constant", constant_values=0)
+    cs = np.pad(padded, ((0, 0), (1, 0)), mode="constant").cumsum(axis=1)
+    return (cs[:, win:] - cs[:, :-win]) == win
+
+
+def _dilate_1d_horiz(mask: np.ndarray, k: int) -> np.ndarray:
+    """Exact 1D horizontal binary dilation with odd window length ``k`` via cumsum."""
+    win = max(1, int(k) | 1)
+    if win <= 1:
+        return mask.astype(bool, copy=True)
+    pad = win // 2
+    padded = np.pad(mask.astype(np.int32), ((0, 0), (pad, pad)), mode="constant", constant_values=0)
+    cs = np.pad(padded, ((0, 0), (1, 0)), mode="constant").cumsum(axis=1)
+    return (cs[:, win:] - cs[:, :-win]) > 0
+
+
+def _morph_open_horiz(mask: np.ndarray, k: int) -> np.ndarray:
+    win = max(3, int(k) | 1)
+    return _dilate_1d_horiz(_erode_1d_horiz(mask, win), win)
+
+
+def _morph_open_vert(mask: np.ndarray, k: int) -> np.ndarray:
+    win = max(3, int(k) | 1)
+    return _dilate_1d_horiz(_erode_1d_horiz(mask.T, win), win).T
+
+
+def _dilate_rect_3x3(mask: np.ndarray) -> np.ndarray:
+    return _dilate_1d_horiz(_dilate_1d_horiz(mask, 3).T, 3).T
+
+
+def _find_grid_component_bboxes(grid_mask: np.ndarray, cell_px: int = 4) -> list[tuple[int, int, int, int]]:
+    """Find connected-component bounding boxes ``(x, y, cw, ch)`` of a 2D boolean mask.
+
+    Uses coarse ``cell_px x cell_px`` block pooling + 8-neighbor BFS for sub-millisecond
+    component grouping, followed by exact pixel-level bbox refinement inside each ROI.
+    """
+    h, w = grid_mask.shape[:2]
+    if h == 0 or w == 0 or not np.any(grid_mask):
+        return []
+
+    step = max(2, int(cell_px))
+    gh = (h + step - 1) // step
+    gw = (w + step - 1) // step
+    pad_h = gh * step - h
+    pad_w = gw * step - w
+    if pad_h > 0 or pad_w > 0:
+        padded = np.pad(grid_mask, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=False)
+    else:
+        padded = grid_mask
+
+    coarse = padded.reshape(gh, step, gw, step).any(axis=(1, 3))
+    visited = np.zeros((gh, gw), dtype=bool)
+    ys_active, xs_active = np.nonzero(coarse)
+
+    bboxes: list[tuple[int, int, int, int]] = []
+    for sy_i, sx_i in zip(ys_active.tolist(), xs_active.tolist()):
+        if visited[sy_i, sx_i]:
+            continue
+        visited[sy_i, sx_i] = True
+        q: deque[tuple[int, int]] = deque([(sy_i, sx_i)])
+        min_cy = max_cy = sy_i
+        min_cx = max_cx = sx_i
+
+        while q:
+            cy, cx = q.popleft()
+            if cy < min_cy:
+                min_cy = cy
+            elif cy > max_cy:
+                max_cy = cy
+            if cx < min_cx:
+                min_cx = cx
+            elif cx > max_cx:
+                max_cx = cx
+
+            y_lo = max(0, cy - 1)
+            y_hi = min(gh - 1, cy + 1)
+            x_lo = max(0, cx - 1)
+            x_hi = min(gw - 1, cx + 1)
+            for ny in range(y_lo, y_hi + 1):
+                for nx in range(x_lo, x_hi + 1):
+                    if not visited[ny, nx] and coarse[ny, nx]:
+                        visited[ny, nx] = True
+                        q.append((ny, nx))
+
+        px0 = max(0, min_cx * step)
+        py0 = max(0, min_cy * step)
+        px1 = min(w, (max_cx + 1) * step)
+        py1 = min(h, (max_cy + 1) * step)
+        sub = grid_mask[py0:py1, px0:px1]
+        sub_ys, sub_xs = np.nonzero(sub)
+        if sub_ys.size == 0:
+            continue
+        rx0 = px0 + int(sub_xs.min())
+        ry0 = py0 + int(sub_ys.min())
+        rx1 = px0 + int(sub_xs.max()) + 1
+        ry1 = py0 + int(sub_ys.max()) + 1
+        bboxes.append((rx0, ry0, rx1 - rx0, ry1 - ry0))
+
+    bboxes.sort(key=lambda b: (b[1], b[0]))
+    return bboxes
 
 
 def _cluster_positions(coords: list[int], tol: int = 6) -> list[int]:
@@ -192,53 +362,42 @@ def _cluster_positions(coords: list[int], tol: int = 6) -> list[int]:
 
 
 def _detect_closed_grid_tables(
-    img_arr: Any,
+    img_arr: np.ndarray | None,
     all_words: list[OCRWord],
     sx: float,
     sy: float,
 ) -> tuple[list[TableBlock], set[int]]:
     """Detect only high-confidence closed-grid tables (>=2H x >=2V + >=90% word coverage).
 
-    Returns (table_blocks, consumed_word_indices).
+    Returns ``(table_blocks, consumed_word_indices)``.
     """
-    if img_arr is None or not _HAS_CV2 or not all_words:
+    if img_arr is None or not all_words:
         return [], set()
 
     h, w = img_arr.shape[:2]
     if h < 60 or w < 60:
         return [], set()
 
-    gray = cv2.cvtColor(img_arr, cv2.COLOR_RGB2GRAY)
-    binary = cv2.adaptiveThreshold(
-        255 - gray,
-        255,
-        cv2.ADAPTIVE_THRESH_MEAN_C,
-        cv2.THRESH_BINARY,
-        15,
-        -2,
-    )
+    gray = _rgb_to_gray_ndarray(img_arr)
+    binary = _adaptive_threshold_inv(gray, block_size=15, c_offset=-2)
 
-    h_kernel_len = max(25, w // 28)
-    v_kernel_len = max(25, h // 28)
-    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_kernel_len, 1))
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_kernel_len))
+    h_kernel_len = max(25, w // 28) | 1
+    v_kernel_len = max(25, h // 28) | 1
 
-    horiz = cv2.morphologyEx(binary, cv2.MORPH_OPEN, h_kernel)
-    vert = cv2.morphologyEx(binary, cv2.MORPH_OPEN, v_kernel)
+    horiz = _morph_open_horiz(binary, h_kernel_len)
+    vert = _morph_open_vert(binary, v_kernel_len)
 
     # Dilate slightly so thin corners join cleanly
-    d_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    horiz_d = cv2.dilate(horiz, d_kernel, iterations=1)
-    vert_d = cv2.dilate(vert, d_kernel, iterations=1)
-    grid_mask = cv2.bitwise_or(horiz_d, vert_d)
-    intersections = cv2.bitwise_and(horiz_d, vert_d)
+    horiz_d = _dilate_rect_3x3(horiz)
+    vert_d = _dilate_rect_3x3(vert)
+    grid_mask = horiz_d | vert_d
+    intersections = horiz_d & vert_d
 
-    contours, _ = cv2.findContours(grid_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cand_bboxes = _find_grid_component_bboxes(grid_mask, cell_px=4)
     tables: list[TableBlock] = []
     consumed_words: set[int] = set()
 
-    for cnt in contours:
-        x, y, cw, ch = cv2.boundingRect(cnt)
+    for x, y, cw, ch in cand_bboxes:
         if cw < 60 or ch < 36:
             continue
 
@@ -325,6 +484,14 @@ def _detect_closed_grid_tables(
         if coverage < 0.90:
             continue
 
+        # Collect cell raw font sizes to apply ±15% uniform table font snapping
+        raw_cell_sizes: list[float] = []
+        for cwords in cell_words.values():
+            if cwords:
+                avg_h_pt = sum((w_i.bbox[3] - w_i.bbox[1]) * sy for w_i in cwords) / len(cwords)
+                raw_cell_sizes.append(max(6.5, min(28.0, round(avg_h_pt * 0.78, 1))))
+        med_cell_fs = _canonical_body_font_size(statistics.median(raw_cell_sizes)) if raw_cell_sizes else 10.0
+
         # Build TableBlock with EnhancedCell list and 2D grid
         cells: list[EnhancedCell] = []
         grid: list[list[str]] = []
@@ -332,7 +499,6 @@ def _detect_closed_grid_tables(
             row_texts: list[str] = []
             for c in range(n_cols):
                 cwords = cell_words.get((r, c), [])
-                # Group words inside cell by Y line before rejoining
                 text = _rejoin_cell_words(cwords)
                 row_texts.append(text)
                 cbbox: BBox = (
@@ -341,10 +507,11 @@ def _detect_closed_grid_tables(
                     v_lines[c + 1] * sx,
                     h_lines[r + 1] * sy,
                 )
-                est_fs = 10.0
+                est_fs = med_cell_fs
                 if cwords:
                     avg_h_pt = sum((w_i.bbox[3] - w_i.bbox[1]) * sy for w_i in cwords) / len(cwords)
-                    est_fs = max(6.5, min(28.0, round(avg_h_pt * 0.78, 1)))
+                    raw_fs = max(6.5, min(28.0, round(avg_h_pt * 0.78, 1)))
+                    est_fs = _snap_body_font_size(raw_fs, med_cell_fs, med_cell_fs)
                 cells.append(
                     EnhancedCell(
                         row=r,
@@ -378,6 +545,21 @@ def _detect_closed_grid_tables(
         consumed_words.update(bbox_word_indices)
 
     return tables, consumed_words
+
+
+def _canonical_body_font_size(med_fs: float) -> float:
+    """Snap a raw median body font size to a clean standard half-point step when close."""
+    nearest = min(_STANDARD_BODY_FONT_SIZES, key=lambda s: abs(s - med_fs))
+    if abs(nearest - med_fs) <= 0.45:
+        return nearest
+    return round(med_fs * 2.0) / 2.0
+
+
+def _snap_body_font_size(raw_fs: float, raw_med_fs: float, canonical_med_fs: float) -> float:
+    """Snap approximate body font sizes within ±15% of ``raw_med_fs`` to ``canonical_med_fs``."""
+    if raw_med_fs > 0.0 and (0.85 * raw_med_fs) <= raw_fs <= (1.15 * raw_med_fs):
+        return canonical_med_fs
+    return round(raw_fs * 2.0) / 2.0
 
 
 def _rejoin_cell_words(words: list[OCRWord]) -> str:
@@ -464,7 +646,6 @@ def _merge_line_texts(prev_text: str, next_text: str) -> str:
     first_ch = b[0]
     if last_ch == "-" and first_ch.isascii() and first_ch.isalpha():
         return a[:-1] + b
-    # Check CJK / fullwidth boundary
     cp_a = ord(last_ch)
     cp_b = ord(first_ch)
     a_cjk = (0x3000 <= cp_a <= 0x9FFF) or (0xFF00 <= cp_a <= 0xFFEF) or (0x20000 <= cp_a <= 0x323AF)
@@ -521,15 +702,11 @@ def rebuild_ocr_page(
             all_words.append(OCRWord(text=line.text, bbox=line.bbox, confidence=line.confidence))
             word_to_line_idx.append(li)
 
-    # Optional closed-grid table detection (strict gate: >=2H x >=2V + >=90% word coverage)
+    # Closed-grid table detection (strict gate: >=2H x >=2V + >=90% word coverage)
     table_blocks: list[TableBlock] = []
     consumed_words: set[int] = set()
     if img_arr is not None:
-        work_arr = img_arr
-        if 0.5 <= abs(skew_angle) <= 15.0 and abs(ocr_result.angle_deg or 0.0) < 0.5:
-            # Only use deskewed copy for grid check if image wasn't already aligned with OCR coords
-            work_arr = img_arr
-        table_blocks, consumed_words = _detect_closed_grid_tables(work_arr, all_words, sx, sy)
+        table_blocks, consumed_words = _detect_closed_grid_tables(img_arr, all_words, sx, sy)
 
     # Build remaining non-table OCR lines in PDF point coordinates (derotated if OCR reported tilt)
     consumed_line_indices: set[int] = set()
@@ -553,7 +730,6 @@ def rebuild_ocr_page(
     for li, line in enumerate(ocr_result.lines):
         if li in consumed_line_indices:
             continue
-        # If line was partially consumed by a table, rebuild from remaining words
         if line_consumed_counts.get(li, 0) > 0 and line.words:
             rem_words = [
                 all_words[wi]
@@ -606,7 +782,6 @@ def rebuild_ocr_page(
         min_h = min(prev["h"], item["h"])
         horiz_gap = item["bbox"][0] - prev["bbox"][2]
         if min_h > 0 and overlap_y / min_h >= 0.55 and horiz_gap >= -min_h * 0.5:
-            # Same visual horizontal line: keep ordered left-to-right
             if item["bbox"][0] >= prev["bbox"][0]:
                 sep = "  " if horiz_gap > min_h * 1.5 else ""
                 joined_text = (
@@ -628,12 +803,13 @@ def rebuild_ocr_page(
         else:
             merged_rows.append(item)
 
-    # Estimate page body typography statistics
+    # Estimate page body typography statistics + ±15% body font smoothing
     para_blocks: list[ParagraphBlock] = []
     if merged_rows:
         heights = [r["h"] for r in merged_rows]
         med_h = statistics.median(heights)
         med_fs = max(6.0, min(72.0, round(med_h * 0.78, 1)))
+        canonical_body_fs = _canonical_body_font_size(med_fs)
 
         x0s = sorted(r["bbox"][0] for r in merged_rows)
         x1s = sorted(r["bbox"][2] for r in merged_rows)
@@ -664,7 +840,6 @@ def rebuild_ocr_page(
                 prev["align"] == "left"
                 and (content_right - prev["bbox"][2]) > max(content_w * 0.22, med_h * 4.0)
             )
-            # Check if a table sits vertically between prev and row
             blocked_by_table = any(
                 prev["bbox"][3] <= tb.bbox[1] <= row["bbox"][1] for tb in table_blocks
             )
@@ -692,28 +867,34 @@ def rebuild_ocr_page(
             by0 = min(item["bbox"][1] for item in grp)
             bx1 = max(item["bbox"][2] for item in grp)
             by1 = max(item["bbox"][3] for item in grp)
-            avg_fs = round(sum(item["font_size"] for item in grp) / len(grp), 1)
+            raw_avg_fs = round(sum(item["font_size"] for item in grp) / len(grp), 1)
             align = grp[0]["align"]
 
             heading_level = 0
             bold = False
             if len(grp) <= 2 and len(text) <= 80:
-                if avg_fs >= med_fs * 1.35:
+                if raw_avg_fs >= med_fs * 1.35:
                     heading_level = 1
                     bold = True
-                elif avg_fs >= med_fs * 1.18:
+                elif raw_avg_fs >= med_fs * 1.18:
                     heading_level = 2
                     bold = True
+
+            # Smooth body font sizes within ±15% of page median to eliminate OCR line jitter
+            if heading_level == 0:
+                final_fs = _snap_body_font_size(raw_avg_fs, med_fs, canonical_body_fs)
+            else:
+                final_fs = round(raw_avg_fs * 2.0) / 2.0
 
             first_indent = 0.0
             if align == "left" and heading_level == 0:
                 delta = grp[0]["bbox"][0] - content_left
-                if avg_fs * 1.2 <= delta <= avg_fs * 3.5:
+                if final_fs * 1.2 <= delta <= final_fs * 3.5:
                     first_indent = round(delta, 1)
 
             span = TextSpan(
                 text=text,
-                font_size_pt=avg_fs,
+                font_size_pt=final_fs,
                 bold=bold,
                 bbox=(bx0, by0, bx1, by1),
             )
@@ -722,7 +903,7 @@ def rebuild_ocr_page(
                     text=text,
                     bbox=(bx0, by0, bx1, by1),
                     spans=[span],
-                    font_size_pt=avg_fs,
+                    font_size_pt=final_fs,
                     bold=bold,
                     alignment=align,
                     heading_level=heading_level,
