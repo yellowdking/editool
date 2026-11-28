@@ -6,6 +6,7 @@ and zombie-free shutdown for EdiTool (本地离线 PDF 转 Word 工作台).
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import inspect
 import os
 from pathlib import Path
@@ -15,8 +16,16 @@ import threading
 import time
 from typing import Any, Optional, Sequence
 
-from PySide6.QtCore import QObject, QSize, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QResizeEvent, QShortcut, QShowEvent
+from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -37,7 +46,12 @@ from PySide6.QtWidgets import (
 
 from inkflow_pdf import __version__
 from inkflow_pdf.core.config import AppConfig, ConfigManager
-from inkflow_pdf.core.fs_utils import resolve_output_path
+from inkflow_pdf.core.fs_utils import (
+    drain_ipc_inbox,
+    get_exe_dir,
+    get_ipc_inbox_dir,
+    resolve_output_path,
+)
 from inkflow_pdf.core.history import HistoryStore
 from inkflow_pdf.core.models import (
     ConflictPolicy,
@@ -58,6 +72,7 @@ from inkflow_pdf.ui.pages.settings_page import SettingsPage
 from inkflow_pdf.ui.preview_service import PreviewService
 from inkflow_pdf.ui.theme import ThemeManager, resolve_theme_tokens
 from inkflow_pdf.ui.widgets.common import BannerWidget, Divider, IconButton, ToastNotification
+from inkflow_pdf.ui.widgets.drop_zone import collect_pdf_paths
 from inkflow_pdf.ui.win32_style import apply_win32_window_theme
 
 APP_NAME = "EdiTool"
@@ -233,6 +248,29 @@ class _WorkerBridge(QObject):
     batch_done = Signal(int, int, int, str)  # ok_count, fail_count, cancel_count, first_out_path
 
 
+def _resolve_shell_window_icon(tokens: ThemeTokens) -> QIcon:
+    """Prefer multi-resolution ``packaging/assets/app.ico`` when available."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp = Path(meipass)
+        candidates.append(mp / "packaging" / "assets" / "app.ico")
+        candidates.append(mp / "app.ico")
+    exe_dir = get_exe_dir()
+    candidates.append(exe_dir / "packaging" / "assets" / "app.ico")
+    candidates.append(Path(__file__).resolve().parents[3] / "packaging" / "assets" / "app.ico")
+
+    for ico_path in candidates:
+        try:
+            if ico_path.is_file():
+                icon = QIcon(str(ico_path))
+                if not icon.isNull():
+                    return icon
+        except OSError:
+            continue
+    return get_brand_icon(32, theme=tokens)
+
+
 # ---------------------------------------------------------------------------
 # Main Application Window
 # ---------------------------------------------------------------------------
@@ -257,6 +295,7 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self._persist_geometry = bool(persist_geometry)
         self._cleaned_up = False
+        self._owns_config_manager = config_manager is None
 
         self.config_manager = config_manager or ConfigManager()
         self.history_store = history_store or HistoryStore()
@@ -286,7 +325,9 @@ class MainWindow(QMainWindow):
         self._batch_cancel_flag = threading.Event()
         self._batch_lock = threading.Lock()
         self._active_batch_threads: list[threading.Thread] = []
+        self._wm_swap_threads: list[threading.Thread] = []
         self._is_converting = False
+        self._shortcuts: dict[str, QShortcut] = {}
 
         self._preflight_pool = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="inkflow-preflight"
@@ -310,6 +351,7 @@ class MainWindow(QMainWindow):
         self._build_shell(workbench_page=workbench_page, probe_ocr_on_init=probe_ocr_on_init)
         self._connect_signals()
         self._setup_shortcuts()
+        self._setup_ipc_inbox_watcher()
         self._apply_theme(self.theme_manager.tokens)
 
     # ------------------------------------------------------------------
@@ -326,7 +368,7 @@ class MainWindow(QMainWindow):
             w = max(MIN_WINDOW_WIDTH, int(cfg.window_geometry.get("width", w)))
             h = max(MIN_WINDOW_HEIGHT, int(cfg.window_geometry.get("height", h)))
         self.resize(w, h)
-        self.setWindowIcon(get_brand_icon(32, theme=self._tokens))
+        self.setWindowIcon(_resolve_shell_window_icon(self._tokens))
 
     def _instantiate_workbench_page(self) -> QWidget:
         from inkflow_pdf.ui.pages.workbench_page import WorkbenchPage
@@ -454,11 +496,12 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
 
-        # Push initial global options from saved preferences into workbench
+        # Push initial global options & after-convert action from saved preferences into workbench
         try:
             self.workbench_page.set_global_options(self.config_manager.config.to_convert_options())
         except Exception:
             pass
+        self._sync_workbench_after_convert_action(self.config_manager.config.after_convert_action)
 
         # Non-blocking floating toast
         self.toast = ToastNotification(self, theme=self._tokens)
@@ -468,17 +511,21 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.theme_manager.theme_changed.connect(self._apply_theme)
 
-        # WorkbenchPage contract & convenience signals
+        # WorkbenchPage contract & convenience signals (safe getattr binding)
         for sig_name, handler in (
             ("start_requested", self._on_start_requested),
             ("cancel_requested", self._on_cancel_requested),
             ("preflight_requested", self._on_preflight_requested),
             ("retry_ocr_requested", self._on_retry_ocr_requested),
             ("open_output_requested", self._on_open_output_requested),
+            ("open_source_requested", self._on_open_source_requested),
             ("reveal_output_requested", self._on_locate_file_requested),
             ("locate_output_requested", self._on_locate_file_requested),
             ("unlock_dialog_requested", self._on_unlock_requested),
             ("unlock_requested", self._on_unlock_requested),
+            ("items_removed", self._on_items_removed),
+            ("toast_requested", self._on_toast_requested),
+            ("after_convert_action_changed", self._on_workbench_after_action_changed),
         ):
             sig = getattr(self.workbench_page, sig_name, None)
             if sig is not None and hasattr(sig, "connect"):
@@ -496,13 +543,143 @@ class MainWindow(QMainWindow):
         self.settings_page.theme_mode_changed.connect(self._on_settings_theme_changed)
         self.settings_page.max_workers_changed.connect(self._on_max_workers_changed)
         self.settings_page.config_changed.connect(self._on_settings_config_changed)
+        self.settings_page.after_convert_action_changed.connect(
+            self._on_settings_after_action_changed
+        )
+        self.settings_page.portable_mode_changed.connect(self._on_portable_mode_changed)
+        self.settings_page.toast_requested.connect(self._on_toast_requested)
         self.settings_page.open_data_dir_requested.connect(self._on_open_data_dir)
 
     def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.set_current_page("workbench"))
-        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.set_current_page("history"))
-        QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.set_current_page("settings"))
-        QShortcut(QKeySequence("Ctrl+Shift+T"), self, activated=self.toggle_theme)
+        defs = [
+            ("nav_workbench", "Ctrl+1", lambda: self.set_current_page("workbench")),
+            ("nav_history", "Ctrl+2", lambda: self.set_current_page("history")),
+            ("nav_settings", "Ctrl+3", lambda: self.set_current_page("settings")),
+            ("toggle_theme", "Ctrl+Shift+T", self.toggle_theme),
+            ("add_files", "Ctrl+O", self.trigger_add_files),
+            ("add_folder", "Ctrl+Shift+O", self.trigger_add_folder),
+            ("start_return", "Ctrl+Return", self.trigger_start_conversion),
+            ("start_enter", "Ctrl+Enter", self.trigger_start_conversion),
+            ("stop_escape", "Esc", self.trigger_stop_conversion),
+            ("history_search", "Ctrl+F", self.trigger_focus_search),
+        ]
+        for name, seq, callback in defs:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(callback)
+            self._shortcuts[name] = sc
+
+    def _setup_ipc_inbox_watcher(self) -> None:
+        self._ipc_watcher = QFileSystemWatcher(self)
+        self._ipc_watcher.directoryChanged.connect(self._on_ipc_directory_changed)
+        self._sync_ipc_watch_dir()
+
+        self._ipc_poll_timer = QTimer(self)
+        self._ipc_poll_timer.setInterval(750)
+        self._ipc_poll_timer.timeout.connect(self._on_ipc_poll_tick)
+        self._ipc_poll_timer.start()
+
+    def _sync_ipc_watch_dir(self) -> None:
+        if self._cleaned_up:
+            return
+        try:
+            inbox_dir = str(get_ipc_inbox_dir())
+            watched = set(self._ipc_watcher.directories())
+            if inbox_dir not in watched:
+                if watched:
+                    self._ipc_watcher.removePaths(list(watched))
+                self._ipc_watcher.addPath(inbox_dir)
+        except OSError:
+            pass
+
+    def _on_ipc_directory_changed(self, _path: str) -> None:
+        if not self._cleaned_up:
+            self.process_ipc_inbox()
+
+    def _on_ipc_poll_tick(self) -> None:
+        if self._cleaned_up:
+            return
+        self._sync_ipc_watch_dir()
+        self.process_ipc_inbox()
+
+    def _restore_and_activate_window(self) -> None:
+        """Restore minimized window and bring to foreground via Qt + Win32 user32."""
+        if self.isMinimized():
+            self.showNormal()
+        elif not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+        if (
+            sys.platform == "win32"
+            and QGuiApplication.platformName().lower() != "offscreen"
+        ):
+            try:
+                hwnd = int(self.winId())
+                if hwnd:
+                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    SW_RESTORE = 9
+                    if user32.IsIconic(ctypes.c_void_p(hwnd)):
+                        user32.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
+                    user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+            except Exception:
+                pass
+
+    def process_ipc_inbox(self) -> list[str]:
+        """Drain single-instance IPC inbox, wake window, and append dropped files/folders."""
+        if self._cleaned_up:
+            return []
+        paths, should_focus = drain_ipc_inbox()
+        if not should_focus and not paths:
+            return []
+
+        self._restore_and_activate_window()
+        if paths:
+            self.set_current_page("workbench")
+            added = self.add_files(paths)
+            if added:
+                self.toast.show_message(f"已导入 {len(added)} 个 PDF 文件", tone="ok")
+            return added
+        return []
+
+    # ------------------------------------------------------------------
+    # Global Shortcut Actions
+    # ------------------------------------------------------------------
+
+    def trigger_add_files(self) -> None:
+        self.set_current_page("workbench")
+        fn = getattr(self.workbench_page, "prompt_add_files", None)
+        if callable(fn):
+            fn()
+
+    def trigger_add_folder(self) -> None:
+        self.set_current_page("workbench")
+        fn = getattr(self.workbench_page, "prompt_add_folder", None)
+        if callable(fn):
+            fn()
+
+    def trigger_start_conversion(self) -> None:
+        if self._is_converting:
+            return
+        if self.current_page_key() != "workbench":
+            self.set_current_page("workbench")
+        fn = getattr(self.workbench_page, "request_start_conversion", None)
+        if callable(fn):
+            fn()
+
+    def trigger_stop_conversion(self) -> None:
+        if not self._is_converting:
+            return
+        fn = getattr(self.workbench_page, "request_stop_conversion", None)
+        if callable(fn):
+            fn()
+        if not self._batch_cancel_flag.is_set():
+            self._on_cancel_requested("")
+
+    def trigger_focus_search(self) -> None:
+        if self.current_page_key() == "history":
+            self.history_page.focus_search()
 
     # ------------------------------------------------------------------
     # Navigation & Theme API
@@ -541,7 +718,7 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        self.setWindowIcon(get_brand_icon(32, theme=tokens))
+        self.setWindowIcon(_resolve_shell_window_icon(tokens))
         self._brand_lbl.setPixmap(get_brand_pixmap(30, theme=tokens))
         self._refresh_nav_styles()
 
@@ -599,12 +776,59 @@ class MainWindow(QMainWindow):
     # Settings Sync
     # ------------------------------------------------------------------
 
+    def _sync_workbench_after_convert_action(self, action: str) -> None:
+        set_fn = getattr(self.workbench_page, "set_after_convert_action", None)
+        if callable(set_fn):
+            try:
+                set_fn(action)
+            except Exception:
+                pass
+
     def _on_settings_config_changed(self, cfg: AppConfig) -> None:
         if hasattr(self.workbench_page, "set_global_options"):
             try:
                 self.workbench_page.set_global_options(cfg.to_convert_options())
             except Exception:
                 pass
+        self._sync_workbench_after_convert_action(cfg.after_convert_action)
+
+    def _on_settings_after_action_changed(self, action: str) -> None:
+        self._sync_workbench_after_convert_action(action)
+
+    def _on_workbench_after_action_changed(self, action: str) -> None:
+        cfg = self.config_manager.config
+        cfg.after_convert_action = action
+        try:
+            self.config_manager.save(cfg)
+        except OSError:
+            pass
+        self.settings_page.sync_after_convert_action(cfg.after_convert_action)
+
+    def _on_portable_mode_changed(self, _enabled: bool, data_dir: str) -> None:
+        if self._owns_config_manager and data_dir:
+            self.config_manager.path = Path(data_dir) / "config.json"
+            try:
+                self.config_manager.save(self.config_manager.config)
+            except OSError:
+                pass
+        self._sync_ipc_watch_dir()
+
+    def _on_toast_requested(self, message: str, tone: str) -> None:
+        if message:
+            self.toast.show_message(message, tone=tone or "info")
+
+    def _on_items_removed(self, item_ids: list[str]) -> None:
+        """Scrub all in-memory credentials and preflight caches for removed queue items."""
+        if not item_ids:
+            return
+        for raw_id in item_ids:
+            iid = str(raw_id)
+            self._item_passwords.pop(iid, None)
+            self._locked_items.pop(iid, None)
+            self._preflight_cache.pop(iid, None)
+            self._cancelled_items.discard(iid)
+        if not self._item_passwords and not self._locked_items:
+            self._batch_passwords.clear()
 
     def _on_max_workers_changed(self, max_workers: int) -> None:
         clamped = max(1, min(2, int(max_workers)))
@@ -618,12 +842,15 @@ class MainWindow(QMainWindow):
         if self._owns_worker_manager:
             old_wm = self.worker_manager
             self.worker_manager = WorkerManager(max_workers=clamped)
-            threading.Thread(
+            swap_thread = threading.Thread(
                 target=old_wm.shutdown,
                 kwargs={"timeout": 1.5},
                 daemon=True,
                 name="inkflow-wm-swap",
-            ).start()
+            )
+            self._wm_swap_threads = [t for t in self._wm_swap_threads if t.is_alive()]
+            self._wm_swap_threads.append(swap_thread)
+            swap_thread.start()
             self.toast.show_message(f"Worker 并发进程数已更新为 {clamped}", tone="ok")
 
     # ------------------------------------------------------------------
@@ -631,12 +858,26 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def add_files(self, paths: Sequence[str]) -> list[str]:
-        """Programmatically enqueue PDF files into the workbench."""
+        """Programmatically enqueue PDF files or folders into the workbench."""
         if not paths:
+            return []
+        expanded: list[str] = []
+        for raw in paths:
+            if not raw:
+                continue
+            p = Path(raw)
+            try:
+                if p.is_dir():
+                    expanded.extend(collect_pdf_paths([p]))
+                    continue
+            except OSError:
+                pass
+            expanded.append(str(raw))
+        if not expanded:
             return []
         self.set_current_page("workbench")
         if hasattr(self.workbench_page, "add_files"):
-            return list(self.workbench_page.add_files(paths))
+            return list(self.workbench_page.add_files(expanded))
         return []
 
     def prompt_unlock_password(
@@ -747,6 +988,15 @@ class MainWindow(QMainWindow):
             self._locked_items[item_id] = file_path
             if preflight.error_code == ErrorCode.ERR_WRONG_PASSWORD and used_pw:
                 self._item_passwords.pop(item_id, None)
+                if used_pw in self._batch_passwords and not any(
+                    v == used_pw for v in self._item_passwords.values()
+                ):
+                    self._batch_passwords.remove(used_pw)
+                if hasattr(self.workbench_page, "set_item_password"):
+                    try:
+                        self.workbench_page.set_item_password(item_id, "")
+                    except Exception:
+                        pass
                 self.toast.show_message(
                     f"「{Path(file_path).name}」密码不正确，请重新输入", tone="err"
                 )
@@ -943,7 +1193,11 @@ class MainWindow(QMainWindow):
                     return
 
                 pf = self._preflight_cache.get(item_id)
-                analyses = pf.page_analyses if (pf is not None and pf.is_full_scan) else None
+                analyses = (
+                    list(pf.page_analyses)
+                    if (pf is not None and pf.page_analyses)
+                    else None
+                )
 
                 def _on_prog(prog: ConvertProgress) -> None:
                     if not self._cleaned_up:
@@ -1064,16 +1318,26 @@ class MainWindow(QMainWindow):
             tone = "warn" if ok_count > 0 else "err"
             self.toast.show_message("批量任务结束：" + "，".join(parts), tone=tone)
 
-        if (
-            ok_count > 0
-            and first_out
-            and self.config_manager.config.open_output_after_convert
-        ):
-            reveal_in_explorer(first_out)
+        if ok_count > 0 and first_out:
+            action = self.config_manager.config.after_convert_action
+            total_tasks = ok_count + fail_count + cancel_count
+            if action == "open_word_single":
+                if total_tasks == 1 and ok_count == 1:
+                    open_file_in_os(first_out)
+                else:
+                    reveal_in_explorer(first_out)
+            elif action == "open_dir":
+                reveal_in_explorer(first_out)
 
     # ------------------------------------------------------------------
     # File Opening, Re-Import & Lifecycle Safety
     # ------------------------------------------------------------------
+
+    def _on_open_source_requested(self, path: str) -> None:
+        if not path:
+            return
+        if not open_file_in_os(path):
+            self.toast.show_message(f"源 PDF 文件不存在或已被移动：{path}", tone="warn")
 
     def _on_open_output_requested(self, path: str) -> None:
         if not path:
@@ -1117,16 +1381,31 @@ class MainWindow(QMainWindow):
             self.toast.reposition()
 
     def cleanup(self) -> None:
-        """Idempotently stop workers, preview thread, and clear in-memory credentials."""
+        """Idempotently stop workers, preview thread, IPC watcher, and clear credentials."""
         if self._cleaned_up:
             return
         self._cleaned_up = True
         self._batch_cancel_flag.set()
 
-        # Scrub memory-only credentials
+        # Stop IPC inbox timer & filesystem watcher
+        if hasattr(self, "_ipc_poll_timer"):
+            try:
+                self._ipc_poll_timer.stop()
+            except Exception:
+                pass
+        if hasattr(self, "_ipc_watcher"):
+            try:
+                watched = list(self._ipc_watcher.directories())
+                if watched:
+                    self._ipc_watcher.removePaths(watched)
+            except Exception:
+                pass
+
+        # Scrub memory-only credentials & caches
         self._item_passwords.clear()
         self._batch_passwords.clear()
         self._locked_items.clear()
+        self._preflight_cache.clear()
 
         if self._persist_geometry and not self.isMinimized():
             try:
@@ -1148,6 +1427,25 @@ class MainWindow(QMainWindow):
             self.worker_manager.shutdown(timeout=2.0)
         except Exception:
             pass
+
+        # Synchronously join any in-flight old_wm shutdown threads from concurrency swaps
+        for swap_thread in list(self._wm_swap_threads):
+            if swap_thread.is_alive():
+                try:
+                    swap_thread.join(timeout=2.5)
+                except Exception:
+                    pass
+        self._wm_swap_threads.clear()
+
+        with self._batch_lock:
+            batch_threads = list(self._active_batch_threads)
+            self._active_batch_threads.clear()
+        for bt in batch_threads:
+            if bt.is_alive():
+                try:
+                    bt.join(timeout=1.0)
+                except Exception:
+                    pass
 
         try:
             self.preview_service.shutdown(timeout=2.0)
