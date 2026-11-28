@@ -29,12 +29,14 @@ from typing import Any, Callable, Optional, Sequence
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEvent,
     QModelIndex,
     QPoint,
     QRect,
     QRectF,
     QSize,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
@@ -43,14 +45,17 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QImage,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -72,10 +77,13 @@ from inkflow_pdf.core.models import (
     ConvertMode,
     ConvertReport,
     DocKind,
+    ErrorCode,
     OCRMode,
     PageAnalysis,
     PageType,
+    PresetId,
     QueueItemStatus,
+    error_message_zh,
 )
 from inkflow_pdf.core.page_range import PageRangeError, format_page_range, parse_page_range
 from inkflow_pdf.core.presets import PRESETS
@@ -90,7 +98,7 @@ from inkflow_pdf.ui.widgets.common import (
     SegmentedControl,
     StatusBadge,
 )
-from inkflow_pdf.ui.widgets.queue_list import format_elapsed, format_file_size
+from inkflow_pdf.ui.widgets.queue_list import format_elapsed, format_file_size, preflight_badge_info
 
 ROLE_PAGE_NUM: int = int(Qt.ItemDataRole.UserRole) + 10     # 1-based int
 ROLE_PAGE_CHECKED: int = int(Qt.ItemDataRole.UserRole) + 11
@@ -572,6 +580,8 @@ class PreviewPanel(QWidget):
     force_ocr_requested = Signal(str)
     open_output_requested = Signal(str)
     reveal_output_requested = Signal(str)
+    apply_preset_requested = Signal(object)
+    toast_requested = Signal(str, str)
 
     def __init__(
         self,
@@ -598,8 +608,20 @@ class PreviewPanel(QWidget):
         self._raw_canvas_pixmap: Optional[QPixmap] = None
         self._requested_thumbs: set[tuple[str, int]] = set()
         self._pending_canvas_req: Optional[tuple[str, int]] = None
+        self._active_canvas_req_id: str = ""
+        self._prefetch_canvas_req_id: str = ""
+        self._prefetch_canvas_page: int = -1
+        self._current_preset: Optional[PresetId] = None
+        self._recommended_preset: Optional[PresetId] = None
+        self._current_warnings: list[str] = []
         self._syncing_page_edit = False
 
+        self._resize_debounce_timer = QTimer(self)
+        self._resize_debounce_timer.setSingleShot(True)
+        self._resize_debounce_timer.setInterval(50)
+        self._resize_debounce_timer.timeout.connect(self._on_resize_debounced)
+
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumWidth(330)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -738,7 +760,7 @@ class PreviewPanel(QWidget):
         nav_row.setContentsMargins(0, 0, 0, 0)
         nav_row.setSpacing(4)
 
-        self._btn_prev_page = IconButton("chevron-left", tooltip="上一页", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_prev_page = IconButton("chevron-left", tooltip="上一页 (← / PgUp)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_prev_page.clicked.connect(lambda: self.jump_to_page(self._active_page - 1))
         nav_row.addWidget(self._btn_prev_page, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -757,13 +779,13 @@ class PreviewPanel(QWidget):
         self._page_total_lbl.setFixedHeight(26)
         nav_row.addWidget(self._page_total_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_next_page = IconButton("chevron-right", tooltip="下一页", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_next_page = IconButton("chevron-right", tooltip="下一页 (→ / PgDn)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_next_page.clicked.connect(lambda: self.jump_to_page(self._active_page + 1))
         nav_row.addWidget(self._btn_next_page, 0, Qt.AlignmentFlag.AlignVCenter)
 
         nav_row.addStretch(1)
 
-        self._btn_zoom_out = IconButton("zoom-out", tooltip="缩小", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_zoom_out = IconButton("zoom-out", tooltip="缩小 (Ctrl+-)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_zoom_out.clicked.connect(lambda: self._step_zoom(-0.2))
         nav_row.addWidget(self._btn_zoom_out, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -775,11 +797,11 @@ class PreviewPanel(QWidget):
         self._zoom_lbl.setFixedHeight(26)
         nav_row.addWidget(self._zoom_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_zoom_in = IconButton("zoom-in", tooltip="放大", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_zoom_in = IconButton("zoom-in", tooltip="放大 (Ctrl++)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_zoom_in.clicked.connect(lambda: self._step_zoom(0.2))
         nav_row.addWidget(self._btn_zoom_in, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_fit_width = IconButton("fit-width", tooltip="适应宽度", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_fit_width = IconButton("fit-width", tooltip="适应宽度 (Ctrl+0)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_fit_width.clicked.connect(self._set_fit_width)
         nav_row.addWidget(self._btn_fit_width, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -791,6 +813,10 @@ class PreviewPanel(QWidget):
         self._canvas_scroll.setWidgetResizable(True)
         self._canvas_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._canvas_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._canvas_scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._thumb_list.installEventFilter(self)
+        self._canvas_scroll.installEventFilter(self)
+        self._canvas_scroll.viewport().installEventFilter(self)
 
         self._canvas_holder = QWidget(self._canvas_scroll)
         holder_lay = QVBoxLayout(self._canvas_holder)
@@ -885,6 +911,35 @@ class PreviewPanel(QWidget):
         ra_lay.addWidget(self._btn_rep_reveal)
         ra_lay.addStretch(1)
         rh_lay.addWidget(self._rep_actions_row)
+
+        # Diagnostic actions row: Copy report summary (all states) + Apply recommended preset (preflight)
+        self._rep_diag_row = QWidget(self._rep_header_card)
+        rd_lay = QHBoxLayout(self._rep_diag_row)
+        rd_lay.setContentsMargins(0, 2, 0, 0)
+        rd_lay.setSpacing(6)
+
+        self._btn_copy_report = QPushButton("复制报告摘要", self._rep_diag_row)
+        self._btn_copy_report.setObjectName("ReportCopySummaryBtn")
+        self._btn_copy_report.setProperty("variant", "outline")
+        self._btn_copy_report.setProperty("compact", True)
+        self._btn_copy_report.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_copy_report.setIconSize(QSize(13, 13))
+        self._btn_copy_report.setToolTip("复制结构化质量体检摘要与逐页警告到剪贴板")
+        self._btn_copy_report.clicked.connect(self.copy_report_summary)
+        rd_lay.addWidget(self._btn_copy_report)
+
+        self._btn_apply_preset = QPushButton("一键套用推荐预设", self._rep_diag_row)
+        self._btn_apply_preset.setObjectName("ReportApplyPresetBtn")
+        self._btn_apply_preset.setProperty("variant", "accent")
+        self._btn_apply_preset.setProperty("compact", True)
+        self._btn_apply_preset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_apply_preset.setIconSize(QSize(13, 13))
+        self._btn_apply_preset.clicked.connect(self._on_apply_preset_clicked)
+        self._btn_apply_preset.setVisible(False)
+        rd_lay.addWidget(self._btn_apply_preset)
+
+        rd_lay.addStretch(1)
+        rh_lay.addWidget(self._rep_diag_row)
         body.addWidget(self._rep_header_card)
 
         # KPI Grid (2 columns x 3 rows)
@@ -978,6 +1033,32 @@ class PreviewPanel(QWidget):
     def current_subtab(self) -> str:
         return self._subtab_seg.current_key()
 
+    @property
+    def zoom_factor(self) -> float:
+        return self._zoom_factor
+
+    @property
+    def is_fit_width(self) -> bool:
+        return self._fit_width
+
+    @property
+    def copy_report_button(self) -> QPushButton:
+        return self._btn_copy_report
+
+    @property
+    def apply_preset_button(self) -> QPushButton:
+        return self._btn_apply_preset
+
+    @property
+    def resize_debounce_timer(self) -> QTimer:
+        return self._resize_debounce_timer
+
+    def set_current_preset(self, preset_id: Optional[PresetId]) -> None:
+        """Keep track of the active global preset in ConfigPanel."""
+        self._current_preset = preset_id
+        if self._item is not None and self._item.report is None and self._item.preflight is not None:
+            self._sync_apply_preset_button()
+
     def set_subtab(self, key: str) -> None:
         norm = "report" if key == "report" else "pages"
         self._subtab_seg.set_current_key(norm, emit=False)
@@ -1003,10 +1084,18 @@ class PreviewPanel(QWidget):
         self._item = item
 
         if not same_file:
+            if self._preview_service is not None:
+                if self._active_canvas_req_id:
+                    self._preview_service.cancel_request(self._active_canvas_req_id)
+                if self._prefetch_canvas_req_id:
+                    self._preview_service.cancel_request(self._prefetch_canvas_req_id)
             self._active_page = 1
             self._raw_canvas_pixmap = None
             self._requested_thumbs.clear()
             self._pending_canvas_req = None
+            self._active_canvas_req_id = ""
+            self._prefetch_canvas_req_id = ""
+            self._prefetch_canvas_page = -1
 
         self._refresh_pages_view(keep_pixmaps=same_file)
         self._refresh_report_view()
@@ -1033,7 +1122,10 @@ class PreviewPanel(QWidget):
         if total <= 0:
             return
         if not (page_range or "").strip() and not selected_pages:
-            pages: Sequence[int] = list(range(1, total + 1))
+            if self._item.is_empty_page_selection:
+                pages: Sequence[int] = []
+            else:
+                pages = list(range(1, total + 1))
         else:
             pages = selected_pages
         self._thumb_model.set_checked_pages(pages)
@@ -1124,6 +1216,8 @@ class PreviewPanel(QWidget):
     def _resolve_checked_pages(item: QueueItemState) -> list[int]:
         total = item.page_count
         if total <= 0:
+            return []
+        if item.is_empty_page_selection:
             return []
         if item.page_range.strip():
             try:
@@ -1220,7 +1314,16 @@ class PreviewPanel(QWidget):
         item = self._item
         if item is None or item.is_locked or self._preview_service is None:
             return
-        self._pending_canvas_req = (item.file_path, page_index)
+        target_req = (item.file_path, page_index)
+        if self._active_canvas_req_id and self._pending_canvas_req != target_req:
+            self._preview_service.cancel_request(self._active_canvas_req_id)
+            self._active_canvas_req_id = ""
+        if self._prefetch_canvas_req_id and self._prefetch_canvas_page != page_index:
+            self._preview_service.cancel_request(self._prefetch_canvas_req_id)
+            self._prefetch_canvas_req_id = ""
+            self._prefetch_canvas_page = -1
+
+        self._pending_canvas_req = target_req
         cached = self._preview_service.get_cached_image(
             item.file_path,
             page_index,
@@ -1228,20 +1331,56 @@ class PreviewPanel(QWidget):
             password=item.password,
         )
         if cached is not None:
+            self._active_canvas_req_id = ""
             self._raw_canvas_pixmap = QPixmap.fromImage(cached)
             self._apply_canvas_pixmap()
+            self._prefetch_adjacent_page(page_index + 1)
             return
         if not item.file_path or not Path(item.file_path).is_file():
+            self._active_canvas_req_id = ""
             self._raw_canvas_pixmap = None
             self._canvas_label.setPixmap(QPixmap())
             self._canvas_label.setText(f"第 {page_index + 1} 页预览暂不可用")
             return
         self._canvas_label.setText(f"正在渲染第 {page_index + 1} 页...")
-        self._preview_service.request_page(
+        self._active_canvas_req_id = self._preview_service.request_page(
             item.file_path,
             page_index,
             kind=PreviewKind.CANVAS,
             password=item.password,
+            priority=0,
+        )
+
+    def _prefetch_adjacent_page(self, next_page_index: int) -> None:
+        """Low-priority prefetch of ``next_page_index`` (page + 1) after active page settles."""
+        item = self._item
+        if item is None or item.is_locked or self._preview_service is None:
+            return
+        if next_page_index < 0 or next_page_index >= item.page_count:
+            return
+        if not item.file_path or not Path(item.file_path).is_file():
+            return
+        if (
+            self._preview_service.get_cached_image(
+                item.file_path,
+                next_page_index,
+                kind=PreviewKind.CANVAS,
+                password=item.password,
+            )
+            is not None
+        ):
+            return
+        if self._prefetch_canvas_req_id and self._prefetch_canvas_page == next_page_index:
+            return
+        if self._prefetch_canvas_req_id:
+            self._preview_service.cancel_request(self._prefetch_canvas_req_id)
+        self._prefetch_canvas_page = next_page_index
+        self._prefetch_canvas_req_id = self._preview_service.request_page(
+            item.file_path,
+            next_page_index,
+            kind=PreviewKind.CANVAS,
+            password=item.password,
+            priority=25,
         )
 
     def _on_preview_ready(
@@ -1258,9 +1397,15 @@ class PreviewPanel(QWidget):
             return
         if kind == PreviewKind.PAGE_THUMB:
             self._thumb_model.set_page_pixmap(page_index, qimage)
-        elif kind == PreviewKind.CANVAS and page_index == (self._active_page - 1):
-            self._raw_canvas_pixmap = QPixmap.fromImage(qimage)
-            self._apply_canvas_pixmap()
+        elif kind == PreviewKind.CANVAS:
+            if page_index == self._prefetch_canvas_page:
+                self._prefetch_canvas_req_id = ""
+                self._prefetch_canvas_page = -1
+            if page_index == (self._active_page - 1):
+                self._active_canvas_req_id = ""
+                self._raw_canvas_pixmap = QPixmap.fromImage(qimage)
+                self._apply_canvas_pixmap()
+                self._prefetch_adjacent_page(page_index + 1)
 
     def _on_preview_failed(
         self,
@@ -1294,10 +1439,95 @@ class PreviewPanel(QWidget):
         self._canvas_label.setPixmap(scaled)
         self._canvas_label.setFixedSize(scaled.size())
 
+    def _on_resize_debounced(self) -> None:
+        if self._raw_canvas_pixmap is not None and self._fit_width:
+            self._apply_canvas_pixmap()
+
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)  # type: ignore[arg-type]
         if self._raw_canvas_pixmap is not None and self._fit_width:
-            self._apply_canvas_pixmap()
+            self._resize_debounce_timer.start(50)
+
+    def _is_text_input_focused(self) -> bool:
+        fw = QApplication.focusWidget()
+        return isinstance(fw, QLineEdit) or self._page_num_edit.hasFocus()
+
+    def _handle_ctrl_wheel(self, event: QWheelEvent) -> bool:
+        if self.current_subtab != "pages":
+            return False
+        if self._item is None or self._item.is_locked or self._item.page_count <= 0:
+            return False
+        if self._pages_state_stack.currentIndex() != 3:
+            return False
+        angle_y = event.angleDelta().y()
+        if angle_y == 0:
+            angle_y = event.pixelDelta().y()
+        if angle_y == 0:
+            return False
+        self._step_zoom(0.1 if angle_y > 0 else -0.1)
+        event.accept()
+        return True
+
+    def _handle_preview_key_event(self, event: QKeyEvent) -> bool:
+        if self._is_text_input_focused():
+            return False
+        if self.current_subtab != "pages":
+            return False
+        if self._item is None or self._item.is_locked or self._item.page_count <= 0:
+            return False
+
+        mods = event.modifiers()
+        key = event.key()
+
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self._step_zoom(0.2)
+                event.accept()
+                return True
+            if key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+                self._step_zoom(-0.2)
+                event.accept()
+                return True
+            if key == Qt.Key.Key_0:
+                self._set_fit_width()
+                event.accept()
+                return True
+            return False
+
+        if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
+                self.jump_to_page(self._active_page - 1)
+                event.accept()
+                return True
+            if key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
+                self.jump_to_page(self._active_page + 1)
+                event.accept()
+                return True
+
+        return False
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+            if watched in (self._canvas_scroll, self._canvas_scroll.viewport()):
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    if self._handle_ctrl_wheel(event):
+                        return True
+        elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if watched in (self._canvas_scroll, self._canvas_scroll.viewport(), self._thumb_list):
+                if self._handle_preview_key_event(event):
+                    return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._handle_preview_key_event(event):
+            return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and self._handle_ctrl_wheel(event):
+            return
+        super().wheelEvent(event)
 
     # ------------------------------------------------------------------
     # Quality Inspection Sub-view Logic
@@ -1316,6 +1546,8 @@ class PreviewPanel(QWidget):
     def _refresh_report_view(self) -> None:
         item = self._item
         if item is None or (item.report is None and item.preflight is None):
+            self._recommended_preset = None
+            self._current_warnings = []
             self._report_state_stack.setCurrentIndex(0)
             return
 
@@ -1333,6 +1565,8 @@ class PreviewPanel(QWidget):
             total_chars = sum(max(pa.visible_chars, pa.char_count) for pa in pf.page_analyses)
 
         if rep is not None:
+            self._recommended_preset = None
+            self._btn_apply_preset.setVisible(False)
             status_map = {
                 "DONE": ("转换完成", "ok"),
                 "PARTIAL": ("部分完成", "warn"),
@@ -1354,10 +1588,11 @@ class PreviewPanel(QWidget):
 
             has_output = bool(rep.output_path or item.output_path) and item.status_key in ("DONE", "PARTIAL")
             self._rep_actions_row.setVisible(has_output)
+            self._rep_diag_row.setVisible(True)
 
             self._tile_elapsed.set_value(format_elapsed(rep.elapsed_sec))
             t_pages = rep.total_pages or item.page_count
-            c_pages = rep.converted_pages or t_pages
+            c_pages = rep.converted_pages or (t_pages if item.status_key in ("DONE", "PARTIAL") else 0)
             self._tile_pages.set_value(f"{c_pages} / {t_pages} 页" if t_pages else f"{c_pages} 页")
 
             rep_chars = int(getattr(rep, "extracted_chars", 0) or 0) or total_chars
@@ -1379,19 +1614,25 @@ class PreviewPanel(QWidget):
             warnings = list(rep.warnings)
             for fp in rep.failed_pages:
                 warnings.append(f"第 {fp} 页转换失败，已降级或跳过")
-            if item.status_key == "FAILED" and item.error_message:
-                warnings.insert(0, item.error_message)
-            self._populate_warnings(warnings)
+            if item.status_key == "FAILED" and (item.error_message or rep.error_message):
+                err_txt = item.error_message or rep.error_message
+                if err_txt not in warnings:
+                    warnings.insert(0, err_txt)
+            self._current_warnings = [str(w).strip() for w in warnings if str(w).strip()]
+            self._populate_warnings(self._current_warnings)
             self._btn_force_ocr.setVisible(item.status_key != "INVALID")
         else:
             # Preflight-only summary before conversion
             assert pf is not None
             self._rep_status_badge.set_badge("待转换 · 预检摘要", "info")
             self._rep_actions_row.setVisible(False)
+            self._rep_diag_row.setVisible(True)
+            self._recommended_preset = pf.recommended_preset
             preset_zh = PRESETS[pf.recommended_preset].name_zh
             self._rep_meta_lbl.setText(
                 f"入队智能预检已完成 · 推荐预设「{preset_zh}」"
             )
+            self._sync_apply_preset_button()
             self._tile_elapsed.set_value("待转换")
             self._tile_pages.set_value(f"{pf.page_count} 页")
             self._tile_chars.set_value(f"{total_chars:,} 字" if total_chars > 0 else "—")
@@ -1404,8 +1645,124 @@ class PreviewPanel(QWidget):
             for pa in pf.page_analyses:
                 for note in pa.notes:
                     pf_warnings.append(f"第 {pa.page_index + 1} 页：{note}")
-            self._populate_warnings(pf_warnings)
+            if item.status_key in ("INVALID", "LOCKED") and item.error_message:
+                pf_warnings.insert(0, item.error_message)
+            self._current_warnings = [str(w).strip() for w in pf_warnings if str(w).strip()]
+            self._populate_warnings(self._current_warnings)
             self._btn_force_ocr.setVisible(not item.is_locked and item.status_key != "INVALID")
+
+    def _sync_apply_preset_button(self) -> None:
+        item = self._item
+        rec = self._recommended_preset
+        if (
+            item is None
+            or item.report is not None
+            or item.is_locked
+            or item.status_key == "INVALID"
+            or rec is None
+            or rec not in PRESETS
+        ):
+            self._btn_apply_preset.setVisible(False)
+            return
+        preset_zh = PRESETS[rec].name_zh
+        self._btn_apply_preset.setText("一键套用推荐预设")
+        self._btn_apply_preset.setToolTip(f"将全局转换预设切换为「{preset_zh}」")
+        self._btn_apply_preset.setVisible(True)
+
+    def build_report_summary_text(self) -> str:
+        """Format structured diagnostic summary covering preflight, done, and failed states."""
+        item = self._item
+        if item is None:
+            return ""
+        rep = item.report
+        pf = item.preflight
+        lines: list[str] = ["【EdiTool 质量体检摘要】", f"文件：{item.file_name}"]
+        if item.file_path:
+            lines.append(f"源路径：{item.file_path}")
+
+        total_chars = 0
+        if pf is not None and pf.page_analyses:
+            total_chars = sum(max(pa.visible_chars, pa.char_count) for pa in pf.page_analyses)
+
+        if rep is not None:
+            status_zh = {
+                "DONE": "转换完成",
+                "PARTIAL": "部分完成",
+                "FAILED": "转换失败",
+                "CANCELLED": "已取消",
+            }.get(item.status_key, item.status_key)
+            lines.append(f"状态：{status_zh}")
+            out_path = rep.output_path or item.output_path
+            if out_path:
+                lines.append(f"输出路径：{out_path}")
+            mode_zh = "可编辑流式" if rep.mode == ConvertMode.FLOWING else "精准版面"
+            preset_zh = PRESETS[rep.preset].name_zh if rep.preset in PRESETS else rep.preset.value
+            lines.append(f"配置：模式={mode_zh} · 预设={preset_zh}")
+            t_pages = rep.total_pages or item.page_count
+            c_pages = rep.converted_pages or (t_pages if item.status_key in ("DONE", "PARTIAL") else 0)
+            rep_chars = int(getattr(rep, "extracted_chars", 0) or 0) or total_chars
+            metrics = [
+                f"耗时 {format_elapsed(rep.elapsed_sec)}",
+                f"页数 {c_pages}/{t_pages} 页" if t_pages else f"页数 {c_pages} 页",
+                f"表格 {rep.tables_detected} 个" + (f"（合并 {rep.tables_merged}）" if rep.tables_merged > 0 else ""),
+                f"图片 {rep.images_extracted} 张",
+                f"OCR {rep.ocr_pages} 页",
+            ]
+            if rep_chars > 0:
+                metrics.insert(2, f"字数 {rep_chars:,} 字")
+            if rep.output_size_bytes > 0:
+                metrics.append(f"输出体积 {format_file_size(rep.output_size_bytes)}")
+            lines.append("核心指标：" + " · ".join(metrics))
+            if item.status_key == "FAILED":
+                err_msg = item.error_message or rep.error_message or error_message_zh(rep.error_code)
+                if err_msg:
+                    lines.append(f"失败原因：{err_msg}")
+        elif pf is not None:
+            badge_txt, _ = preflight_badge_info(item)
+            preset_zh = PRESETS[pf.recommended_preset].name_zh if pf.recommended_preset in PRESETS else ""
+            lines.append(f"状态：待转换（预检诊断 · {badge_txt}）")
+            need_ocr = pf.scanned_pages + pf.garbled_pages + pf.hybrid_ocr_pages
+            pf_metrics = [
+                f"总页数 {pf.page_count} 页",
+                f"原生 {pf.native_pages} 页",
+                f"预计需 OCR {need_ocr} 页",
+            ]
+            if total_chars > 0:
+                pf_metrics.append(f"预计字数 {total_chars:,} 字")
+            if preset_zh:
+                pf_metrics.append(f"推荐预设「{preset_zh}」")
+            lines.append("预检指标：" + " · ".join(pf_metrics))
+        else:
+            lines.append(f"状态：{item.status_key}")
+            if item.error_message:
+                lines.append(f"提示：{item.error_message}")
+
+        if self._current_warnings:
+            lines.append(f"逐页质量提示（共 {len(self._current_warnings)} 条）：")
+            for warn in self._current_warnings:
+                lines.append(f"- {warn}")
+        else:
+            lines.append("逐页质量提示：未检出异常告警")
+
+        return "\n".join(lines)
+
+    def copy_report_summary(self) -> str:
+        """Copy formatted diagnostic summary to OS clipboard and emit toast feedback."""
+        summary = self.build_report_summary_text()
+        if not summary:
+            return ""
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(summary)
+        self.toast_requested.emit("已复制质量体检摘要到剪贴板", "ok")
+        return summary
+
+    def _on_apply_preset_clicked(self) -> None:
+        if self._recommended_preset is None or self._recommended_preset not in PRESETS:
+            return
+        preset_zh = PRESETS[self._recommended_preset].name_zh
+        self.apply_preset_requested.emit(self._recommended_preset)
+        self.toast_requested.emit(f"已套用推荐预设「{preset_zh}」", "ok")
 
     def _populate_warnings(self, warnings: Sequence[str]) -> None:
         t = self._tokens
@@ -1515,11 +1872,14 @@ class PreviewPanel(QWidget):
         self._btn_force_ocr.setIcon(get_icon("scan", 15, t.accent, theme=t))
         self._btn_rep_open.setIcon(get_icon("external-link", 13, t.cta_fg, theme=t))
         self._btn_rep_reveal.setIcon(get_icon("folder-open", 13, t.text_primary, theme=t))
+        self._btn_copy_report.setIcon(get_icon("copy", 13, t.text_primary, theme=t))
+        self._btn_apply_preset.setIcon(get_icon("sparkles", 13, "#FFFFFF", theme=t))
 
         if self._item is not None and (self._item.report is not None or self._item.preflight is not None):
             self._refresh_report_view()
 
     def shutdown(self) -> None:
+        self._resize_debounce_timer.stop()
         if self._owns_service and self._preview_service is not None:
             self._preview_service.shutdown(timeout=2.0)
 
