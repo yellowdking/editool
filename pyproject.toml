@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "editool"
-version = "1.1.0"
+version = "1.1.1"
 description = "EdiTool — Offline high-fidelity PDF to Word (.docx) converter for Windows"
 readme = "README.md"
 requires-python = ">=3.12"
