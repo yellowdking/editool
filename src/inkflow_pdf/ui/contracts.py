@@ -294,6 +294,7 @@ class QueueTaskSpec:
     options: Optional[ConvertOptions] = None
     page_range: str = ""
     selected_pages: list[int] = field(default_factory=list)
+    explicit_empty_pages: bool = False
     password: str = ""
     force_ocr: bool = False
 
@@ -316,6 +317,7 @@ class QueueItemState:
     preflight: Optional[FilePreflight] = None
     page_range: str = ""
     selected_pages: list[int] = field(default_factory=list)
+    explicit_empty_pages: bool = False
     password: str = ""
     progress_current: int = 0
     progress_total: int = 0
@@ -348,6 +350,15 @@ class QueueItemState:
         return self.status_key in ("DONE", "PARTIAL", "CANCELLED", "FAILED", "INVALID")
 
     @property
+    def is_empty_page_selection(self) -> bool:
+        """True when user explicitly cleared all pages (0/N) without re-selecting any."""
+        return bool(
+            self.explicit_empty_pages
+            and not self.selected_pages
+            and not self.page_range.strip()
+        )
+
+    @property
     def progress_ratio(self) -> float:
         if self.progress_total <= 0:
             return 1.0 if self.status_key in ("DONE", "PARTIAL") else 0.0
@@ -361,14 +372,18 @@ class QueueItemState:
         force_ocr: bool = False,
     ) -> QueueTaskSpec:
         """Clone ``global_options`` and merge this item's scoped ``page_range``."""
+        is_empty = self.is_empty_page_selection
         task_opts = deepcopy(global_options) if global_options is not None else None
         if task_opts is not None:
             if hasattr(task_opts, "page_range"):
                 task_opts.page_range = self.page_range
             if hasattr(task_opts, "selected_pages"):
-                task_opts.selected_pages = (
-                    list(self.selected_pages) if self.selected_pages else None
-                )
+                if is_empty:
+                    task_opts.selected_pages = []
+                else:
+                    task_opts.selected_pages = (
+                        list(self.selected_pages) if self.selected_pages else None
+                    )
             if output_dir and hasattr(task_opts, "output_dir"):
                 task_opts.output_dir = output_dir
             if force_ocr and hasattr(task_opts, "ocr_mode"):
@@ -386,6 +401,7 @@ class QueueItemState:
             options=task_opts,
             page_range=self.page_range,
             selected_pages=list(self.selected_pages),
+            explicit_empty_pages=is_empty,
             password=self.password,
             force_ocr=force_ocr,
         )
@@ -454,3 +470,4 @@ class WorkbenchProtocol(Protocol):
     def apply_capture_state(self, scene_id: str) -> None: ...
 
     def apply_theme(self, tokens: ThemeTokens) -> None: ...
+
