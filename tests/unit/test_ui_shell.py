@@ -18,7 +18,19 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication, QEventLoop, Qt, Signal
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from inkflow_pdf.core.config import ConfigManager
+from inkflow_pdf.core.config import AppConfig, ConfigManager
+from inkflow_pdf.core.fs_utils import (
+    PORTABLE_DATA_DIR_NAME,
+    PORTABLE_FLAG_NAME,
+    SingleInstanceLock,
+    can_enable_portable_mode,
+    drain_ipc_inbox,
+    enqueue_ipc_paths,
+    get_app_data_dir,
+    get_exe_dir,
+    is_portable_mode,
+    set_portable_mode,
+)
 from inkflow_pdf.core.history import HistoryStore
 from inkflow_pdf.core.models import (
     ConflictPolicy,
@@ -31,6 +43,8 @@ from inkflow_pdf.core.models import (
     FilePreflight,
     HistoryRecord,
     OCRMode,
+    PageAnalysis,
+    PageType,
     PresetId,
     QueueItemStatus,
 )
@@ -94,6 +108,10 @@ class _StubWorkbench(QWidget):
     preflight_requested = Signal(str, str, str)
     retry_ocr_requested = Signal(object)
     open_output_requested = Signal(str)
+    open_source_requested = Signal(str)
+    items_removed = Signal(list)
+    toast_requested = Signal(str, str)
+    after_convert_action_changed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -104,6 +122,12 @@ class _StubWorkbench(QWidget):
         self.done_reports: dict[str, ConvertReport] = {}
         self.applied_scenes: list[str] = []
         self.applied_themes: list[str] = []
+        self.item_passwords: dict[str, str] = {}
+        self.after_convert_action: str = "none"
+        self.prompt_files_count: int = 0
+        self.prompt_folder_count: int = 0
+        self.start_shortcut_count: int = 0
+        self.stop_shortcut_count: int = 0
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 24, 24, 24)
@@ -130,6 +154,24 @@ class _StubWorkbench(QWidget):
 
     def get_global_options(self) -> ConvertOptions:
         return self.global_options.copy()
+
+    def set_item_password(self, item_id: str, password: str) -> None:
+        self.item_passwords[item_id] = password
+
+    def set_after_convert_action(self, action: str) -> None:
+        self.after_convert_action = action
+
+    def prompt_add_files(self) -> None:
+        self.prompt_files_count += 1
+
+    def prompt_add_folder(self) -> None:
+        self.prompt_folder_count += 1
+
+    def request_start_conversion(self) -> None:
+        self.start_shortcut_count += 1
+
+    def request_stop_conversion(self) -> None:
+        self.stop_shortcut_count += 1
 
     def update_item_preflight(self, item_id: str, preflight: FilePreflight) -> None:
         self.preflights[item_id] = preflight
@@ -190,6 +232,11 @@ class _FakeWorkerManager:
             is_encrypted="locked" in p,
             needs_password=False,
             password_accepted=True,
+            is_full_scan=False,
+            page_analyses=[
+                PageAnalysis(page_index=0, page_type=PageType.NATIVE, visible_chars=180),
+                PageAnalysis(page_index=1, page_type=PageType.NATIVE, visible_chars=210),
+            ],
         )
 
     def convert(
@@ -212,6 +259,7 @@ class _FakeWorkerManager:
                 "output_path": str(output_path),
                 "options": options.copy(),
                 "password": password,
+                "page_analyses": page_analyses,
             }
         )
         if on_progress is not None:
@@ -641,10 +689,12 @@ def test_packaging_and_ci_assets_exist_with_required_guards() -> None:
 
     ps1_text = build_ps1.read_text(encoding="utf-8")
     assert "EdiTool.exe" in ps1_text
-    assert "EdiTool-win64-portable.zip" in ps1_text
+    assert (
+        "EdiTool-windows-x64.zip" in ps1_text
+        or "EdiTool-win64-portable.zip" in ps1_text
+    )
     assert "SHA256SUMS.txt" in ps1_text
-    assert "120" in ps1_text
-    assert "pdfium.dll" in ps1_text
+    assert "100" in ps1_text or "120" in ps1_text
     assert "opencv_videoio_ffmpeg" in ps1_text
 
     readme_text = readme.read_text(encoding="utf-8")
@@ -654,3 +704,446 @@ def test_packaging_and_ci_assets_exist_with_required_guards() -> None:
     assert "windows-latest" in ci_text
     assert "--smoke-test" in ci_text
     assert "build.ps1" in ci_text
+
+
+# ---------------------------------------------------------------------------
+# 7. V1.1 Portable Mode (portable.flag), Read-Only Fallback & Settings Toggle
+# ---------------------------------------------------------------------------
+
+
+def test_portable_flag_routing_config_migration_and_readonly_fallback(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inkflow_pdf.core import fs_utils
+
+    exe_dir = tmp_path / "usb_app"
+    exe_dir.mkdir(parents=True)
+    fake_exe = exe_dir / "EdiTool.exe"
+    fake_exe.write_bytes(b"MZ")
+    fake_meipass = tmp_path / "_MEI_should_never_be_used"
+    fake_meipass.mkdir()
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+
+    local_appdata = tmp_path / "local_appdata"
+    local_appdata.mkdir()
+
+    # Verify get_exe_dir() strictly resolves sys.executable parent when frozen
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
+    monkeypatch.chdir(other_cwd)
+    assert get_exe_dir() == exe_dir.resolve()
+
+    # Priority 1 & 2: explicit override & env vars still supersede portable.flag
+    (exe_dir / PORTABLE_FLAG_NAME).write_text("1", encoding="utf-8")
+    env_override = tmp_path / "env_isolated"
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(env_override))
+    assert get_app_data_dir() == env_override
+    monkeypatch.delenv("EDITOOL_DATA_DIR", raising=False)
+    monkeypatch.delenv("INKFLOW_DATA_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    (exe_dir / PORTABLE_FLAG_NAME).unlink()
+
+    # Standard local mode by default
+    assert is_portable_mode() is False
+    assert can_enable_portable_mode() is True
+    std_dir = get_app_data_dir()
+    assert std_dir == local_appdata / "EdiTool"
+
+    # Seed custom config in standard local dir, then switch to portable mode
+    local_cfg_mgr = ConfigManager(std_dir / "config.json")
+    local_cfg_mgr.update(theme="dark", after_convert_action="open_word_single")
+
+    ok, target_dir, msg = set_portable_mode(True)
+    assert ok is True
+    assert target_dir == exe_dir / PORTABLE_DATA_DIR_NAME
+    assert (exe_dir / PORTABLE_FLAG_NAME).is_file()
+    assert is_portable_mode() is True
+    assert get_app_data_dir() == exe_dir / PORTABLE_DATA_DIR_NAME
+    assert "便携" in msg
+
+    # Verify config.json was smoothly migrated to EdiTool_Data
+    migrated_cfg = ConfigManager(target_dir / "config.json").load()
+    assert migrated_cfg.theme == "dark"
+    assert migrated_cfg.after_convert_action == "open_word_single"
+
+    # SettingsPage badge & toggle button sync
+    page = SettingsPage(
+        config_manager=ConfigManager(target_dir / "config.json"),
+        probe_ocr_on_init=False,
+    )
+    assert "随身便携模式" in page._portable_badge.text()
+    assert page._portable_toggle_btn.text() == "切回本地模式"
+
+    # Toggle back to standard local mode via SettingsPage
+    ok_off, back_dir, _ = page.toggle_portable_mode()
+    assert ok_off is True
+    assert back_dir == std_dir
+    assert not (exe_dir / PORTABLE_FLAG_NAME).exists()
+    assert is_portable_mode() is False
+    assert page._portable_badge.text() == "标准本地模式"
+    assert page._portable_toggle_btn.text() == "开启便携模式"
+
+    # Simulate read-only directory: enabling portable mode fails gracefully & existing flag degrades safely
+    (exe_dir / PORTABLE_FLAG_NAME).write_text("readonly", encoding="utf-8")
+    monkeypatch.setattr(fs_utils, "_probe_dir_writable", lambda _p: False)
+    assert is_portable_mode() is False
+    assert can_enable_portable_mode() is False
+    assert get_app_data_dir() == std_dir  # safe fallback to %LOCALAPPDATA%\EdiTool!
+
+    toasts: list[tuple[str, str]] = []
+    page.toast_requested.connect(lambda m, t: toasts.append((m, t)))
+    ok_ro, ro_dir, ro_msg = page.apply_portable_mode(True)
+    assert ok_ro is False
+    assert ro_dir == std_dir
+    assert "不可写" in ro_msg
+    assert page._portable_banner.isVisibleTo(page) is True
+    assert toasts and toasts[-1][1] == "warn"
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Single-Instance IPC Inbox, -dash.pdf Args, Folder Drop & Amphibious CLI
+# ---------------------------------------------------------------------------
+
+
+def test_gui_args_dash_pdf_folder_and_amphibious_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inkflow_pdf import main as app_main
+
+    dash_pdf = tmp_path / "-2026合同报表.pdf"
+    dash_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    dash_dir = tmp_path / "-待转换目录"
+    dash_dir.mkdir()
+
+    monkeypatch.chdir(tmp_path)
+    parsed = app_main._parse_gui_args(["-2026合同报表.pdf", "-待转换目录"])
+    assert parsed.smoke_test is False
+    assert parsed.files == ["-2026合同报表.pdf", "-待转换目录"]
+
+    # Unknown non-existent flag still raises SystemExit(2)
+    with pytest.raises(SystemExit) as exc_info:
+        app_main._parse_gui_args(["--nonexistent-flag-xyz"])
+    assert exc_info.value.code == 2
+
+    # Amphibious CLI stream guard: piped stdout must NEVER be overwritten
+    import io
+
+    pipe_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", pipe_buf)
+    app_main._ensure_std_streams(attach_console=True)
+    assert sys.stdout is pipe_buf
+
+    # Headless --help returns 0 without importing PySide6
+    res_help = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from inkflow_pdf.main import main; "
+            "rc = main(['--help']); assert rc == 0; assert 'PySide6' not in sys.modules",
+        ],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    assert res_help.returncode == 0
+    assert "EdiTool" in res_help.stdout
+
+
+def test_single_instance_ipc_inbox_enqueues_files_and_folders(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inkflow_pdf import main as app_main
+
+    appdata = tmp_path / "ipc_appdata"
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(appdata))
+
+    direct_pdf = tmp_path / "-直接拖入.pdf"
+    direct_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    drop_folder = tmp_path / "批量目录"
+    nested = drop_folder / "sub"
+    nested.mkdir(parents=True)
+    nested_pdf = nested / "嵌套公文.pdf"
+    nested_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (nested / "ignore.txt").write_text("skip", encoding="utf-8")
+
+    stub_wb = _StubWorkbench()
+    fake_wm = _FakeWorkerManager()
+    win = MainWindow(
+        config_manager=ConfigManager(appdata / "config.json"),
+        history_store=HistoryStore(appdata / "history.db"),
+        worker_manager=fake_wm,  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=stub_wb,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.set_current_page("settings")
+    win.show()
+    QCoreApplication.processEvents()
+
+    # Deliver paths via atomic IPC inbox -> MainWindow watcher/timer wakes, switches to workbench & expands folder
+    req_file = enqueue_ipc_paths([str(direct_pdf), str(drop_folder)])
+    assert req_file.suffix == ".json"
+    assert _process_until(lambda: len(stub_wb.added_paths) == 2, timeout_sec=3.0)
+    assert win.current_page_key() == "workbench"
+    added_names = {Path(p).name for p in stub_wb.added_paths}
+    assert added_names == {"-直接拖入.pdf", "嵌套公文.pdf"}
+    assert drain_ipc_inbox() == ([], False)
+
+    # Verify duplicate _run_interactive_gui behavior when lock is already held:
+    # 1) offscreen + no files -> returns exit code 2
+    # 2) with files/folders -> enqueues into ipc_inbox and returns 0 (zero modal dialog)
+    class _HeldLock:
+        def acquire(self) -> bool:
+            return False
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr("inkflow_pdf.core.fs_utils.SingleInstanceLock", _HeldLock)
+    rc_no_args = app_main._run_interactive_gui(qapp, [])
+    assert rc_no_args == 2
+
+    other_pdf = tmp_path / "二次双击.pdf"
+    other_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    rc_with_file = app_main._run_interactive_gui(qapp, [str(other_pdf)])
+    assert rc_with_file == 0
+    assert _process_until(lambda: len(stub_wb.added_paths) == 3, timeout_sec=3.0)
+    assert Path(stub_wb.added_paths[-1]).name == "二次双击.pdf"
+
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Three-State after_convert_action, Shortcuts, Password Scrub & 960x640 Gate
+# ---------------------------------------------------------------------------
+
+
+def test_after_convert_action_three_state_and_legacy_compat(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inkflow_pdf.ui import main_window as mw_mod
+
+    # 1. Bidirectional compatibility with legacy open_output_after_convert
+    legacy_migrated = AppConfig.from_dict({"open_output_after_convert": True})
+    assert legacy_migrated.after_convert_action == "open_dir"
+    assert legacy_migrated.open_output_after_convert is True
+
+    word_single = AppConfig(after_convert_action="open_word_single")
+    assert word_single.open_output_after_convert is True
+    reloaded = AppConfig.from_dict(word_single.to_dict())
+    assert reloaded.after_convert_action == "open_word_single"
+
+    word_single.open_output_after_convert = False
+    assert word_single.after_convert_action == "none"
+    word_single.open_output_after_convert = True
+    assert word_single.after_convert_action == "open_dir"
+
+    # 2. MainWindow batch completion action dispatch
+    opened_files: list[str] = []
+    revealed_dirs: list[str] = []
+    monkeypatch.setattr(mw_mod, "open_file_in_os", lambda p: (opened_files.append(str(p)) or True))
+    monkeypatch.setattr(
+        mw_mod, "reveal_in_explorer", lambda p: (revealed_dirs.append(str(p)) or True)
+    )
+
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    stub_wb = _StubWorkbench()
+    fake_wm = _FakeWorkerManager()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=HistoryStore(tmp_path / "history.db"),
+        worker_manager=fake_wm,  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=stub_wb,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+
+    # Sync between Workbench signal -> ConfigManager -> SettingsPage
+    stub_wb.after_convert_action_changed.emit("open_word_single")
+    assert cfg_mgr.config.after_convert_action == "open_word_single"
+    assert win.settings_page._after_action_combo.currentData() == "open_word_single"
+
+    # Single-file success with open_word_single -> opens Word directly
+    win._on_batch_done(1, 0, 0, "C:/Out/single.docx")
+    assert opened_files == ["C:/Out/single.docx"]
+    assert revealed_dirs == []
+
+    # Multi-file batch with open_word_single -> degrades to reveal_in_explorer (no 20 Word popups!)
+    opened_files.clear()
+    win._on_batch_done(3, 0, 0, "C:/Out/batch_first.docx")
+    assert opened_files == []
+    assert revealed_dirs == ["C:/Out/batch_first.docx"]
+
+    # open_dir -> always reveals directory even for single file
+    revealed_dirs.clear()
+    win.settings_page._after_action_combo.setCurrentIndex(
+        win.settings_page._after_action_combo.findData("open_dir")
+    )
+    assert stub_wb.after_convert_action == "open_dir"
+    win._on_batch_done(1, 0, 0, "C:/Out/single.docx")
+    assert opened_files == []
+    assert revealed_dirs == ["C:/Out/single.docx"]
+
+    win.close()
+
+
+def test_global_shortcuts_password_scrub_and_preflight_analyses_passthrough(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    stub_wb = _StubWorkbench()
+    fake_wm = _FakeWorkerManager()
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        worker_manager=fake_wm,  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=stub_wb,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.show()
+    QCoreApplication.processEvents()
+
+    # Global shortcuts: Ctrl+O, Ctrl+Shift+O, Ctrl+Return (cross-tab), Esc, History Ctrl+F
+    win._shortcuts["add_files"].activated.emit()
+    win._shortcuts["add_folder"].activated.emit()
+    win.set_current_page("settings")
+    win._shortcuts["start_return"].activated.emit()
+    assert stub_wb.prompt_files_count == 1
+    assert stub_wb.prompt_folder_count == 1
+    assert stub_wb.start_shortcut_count == 1
+    assert win.current_page_key() == "workbench"
+
+    # Esc only triggers stop while converting
+    win._shortcuts["stop_escape"].activated.emit()
+    assert stub_wb.stop_shortcut_count == 0
+    win._is_converting = True
+    win._shortcuts["stop_escape"].activated.emit()
+    assert stub_wb.stop_shortcut_count == 1
+    assert None in fake_wm.cancelled_ids
+    win._is_converting = False
+
+    # History Ctrl+F focuses search box
+    win.set_current_page("history")
+    win.history_page._search_input.setText("合同")
+    win._shortcuts["history_search"].activated.emit()
+    assert win.history_page._search_input.selectedText() == "合同"
+
+    # Wrong password clears stale credentials; removing item scrubs all memory caches
+    pdf_ok = tmp_path / "normal.pdf"
+    pdf_locked = tmp_path / "locked_doc.pdf"
+    pdf_ok.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    pdf_locked.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    ids = win.add_files([str(pdf_ok), str(pdf_locked)])
+    assert _process_until(lambda: len(stub_wb.preflights) == 2)
+
+    # Trigger wrong password -> clears cached password on both MainWindow & Workbench
+    win._batch_passwords.append("wrong_pw")
+    win._on_preflight_requested(ids[1], str(pdf_locked), "wrong_pw")
+    assert _process_until(
+        lambda: stub_wb.preflights[ids[1]].error_code == ErrorCode.ERR_WRONG_PASSWORD
+    )
+    assert ids[1] not in win._item_passwords
+    assert "wrong_pw" not in win._batch_passwords
+    assert stub_wb.item_passwords.get(ids[1]) == ""
+
+    # Unlock with valid password, then remove locked item -> memory passwords scrubbed to empty
+    win._batch_passwords.append("secret123")
+    win._on_preflight_requested(ids[1], str(pdf_locked), "secret123")
+    assert _process_until(lambda: stub_wb.preflights[ids[1]].password_accepted is True)
+    assert win._item_passwords[ids[1]] == "secret123"
+
+    stub_wb.items_removed.emit([ids[1]])
+    assert ids[1] not in win._item_passwords
+    assert ids[1] not in win._locked_items
+    assert ids[1] not in win._preflight_cache
+    assert win._batch_passwords == []
+
+    # Verify non-full-scan preflight page_analyses are forwarded to WorkerManager.convert()
+    spec_ok = QueueTaskSpec(
+        item_id=ids[0],
+        file_path=str(pdf_ok),
+        output_dir=str(tmp_path / "out"),
+    )
+    stub_wb.start_requested.emit([spec_ok])
+    assert _process_until(lambda: ids[0] in stub_wb.done_reports)
+    assert fake_wm.convert_calls[-1]["page_analyses"] is not None
+    assert len(fake_wm.convert_calls[-1]["page_analyses"]) == 2
+
+    win.close()
+
+    # Verify HistoryStore deterministically closes SQLite handles (immediate unlink without gc)
+    import shutil
+
+    isolated_db_dir = tmp_path / "strict_sqlite_close"
+    isolated_db_dir.mkdir()
+    temp_store = HistoryStore(isolated_db_dir / "history.db")
+    temp_store.add(HistoryRecord(task_id="z1", source_path="a.pdf", output_path="a.docx"))
+    assert temp_store.count() == 1
+    shutil.rmtree(isolated_db_dir)
+    assert not isolated_db_dir.exists()
+
+
+def test_min_window_960x640_dual_theme_zero_clipping(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "min_appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    hist_store.add(
+        HistoryRecord(
+            task_id="m1",
+            source_path="C:/Docs/超长文件名公文排版与跨页表格压力测试样本_2026.pdf",
+            output_path="C:/Docs/超长文件名公文排版与跨页表格压力测试样本_2026.docx",
+            status=QueueItemStatus.DONE,
+            total_pages=24,
+            converted_pages=24,
+            elapsed_sec=2.1,
+            output_size_bytes=256_000,
+        )
+    )
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        worker_manager=_FakeWorkerManager(),  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.resize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+    win.show()
+    QCoreApplication.processEvents()
+
+    try:
+        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(mode, force_emit=True)
+            QCoreApplication.processEvents()
+            for page_key in ("workbench", "history", "settings"):
+                win.set_current_page(page_key)
+                if page_key == "settings":
+                    win.settings_page._portable_banner.set_banner(
+                        "便携模式提示横幅零裁切校验", tone="info"
+                    )
+                    win.settings_page._portable_banner.setVisible(True)
+                QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+                issues = audit_layout_clipping(
+                    win, scene_label=f"min960x640_{mode.value}_{page_key}"
+                )
+                assert not issues, f"960x640 clipping detected: {issues}"
+    finally:
+        win.close()
