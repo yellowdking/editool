@@ -1,9 +1,9 @@
-"""Versioned JSON configuration persistence for InkFlow PDF.
+"""Versioned JSON configuration persistence for EdiTool.
 
-Stores user preferences under ``%LOCALAPPDATA%\\InkFlowPDF\\config.json`` with
-atomic writes, resilient fallback on corruption, and test-injectable path
-override. Enforces V1.0 conservative concurrency (default ``max_workers=1``,
-manual upper bound ``2``).
+Stores user preferences under ``%LOCALAPPDATA%\EdiTool\config.json`` (or
+``EdiTool_Data\config.json`` when ``portable.flag`` is active) with atomic
+writes, resilient fallback on corruption, and test-injectable path override.
+Enforces conservative concurrency (default ``max_workers=1``, upper bound ``2``).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ CONFIG_SCHEMA_VERSION = 1
 MIN_WORKERS = 1
 MAX_WORKERS = 2
 VALID_THEMES = ("system", "light", "dark")
+VALID_AFTER_CONVERT_ACTIONS = ("none", "open_word_single", "open_dir")
 
 
 def _clamp_workers(value: Any) -> int:
@@ -42,6 +43,11 @@ def _clamp_workers(value: Any) -> int:
 def _normalize_theme(value: Any) -> str:
     s = str(value or "system").strip().lower()
     return s if s in VALID_THEMES else "system"
+
+
+def _normalize_after_convert_action(value: Any, fallback: str = "none") -> str:
+    s = str(value or "").strip().lower()
+    return s if s in VALID_AFTER_CONVERT_ACTIONS else fallback
 
 
 def _enum_parse(enum_cls: Any, value: Any, default: Any) -> Any:
@@ -75,14 +81,43 @@ class AppConfig:
     enhance_tables: bool = True
     merge_cross_page_tables: bool = True
     multi_column_strict: bool = False
+    after_convert_action: str = "none"
     open_output_after_convert: bool = False
     window_geometry: dict[str, int] = field(default_factory=dict)
     recent_output_dirs: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self.schema_version = CONFIG_SCHEMA_VERSION
-        self.theme = _normalize_theme(self.theme)
-        self.max_workers = _clamp_workers(self.max_workers)
+        object.__setattr__(self, "schema_version", CONFIG_SCHEMA_VERSION)
+        object.__setattr__(self, "theme", _normalize_theme(self.theme))
+        object.__setattr__(self, "max_workers", _clamp_workers(self.max_workers))
+
+        norm_action = _normalize_after_convert_action(self.after_convert_action, fallback="")
+        legacy_bool = bool(self.open_output_after_convert)
+        if not norm_action:
+            norm_action = "open_dir" if legacy_bool else "none"
+        elif norm_action == "none" and legacy_bool:
+            norm_action = "open_dir"
+        object.__setattr__(self, "after_convert_action", norm_action)
+        object.__setattr__(self, "open_output_after_convert", norm_action != "none")
+        object.__setattr__(self, "_initialized", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_initialized", False):
+            if name == "after_convert_action":
+                norm = _normalize_after_convert_action(value, fallback="none")
+                object.__setattr__(self, "after_convert_action", norm)
+                object.__setattr__(self, "open_output_after_convert", norm != "none")
+                return
+            if name == "open_output_after_convert":
+                flag = bool(value)
+                object.__setattr__(self, "open_output_after_convert", flag)
+                cur_action = getattr(self, "after_convert_action", "none")
+                if not flag:
+                    object.__setattr__(self, "after_convert_action", "none")
+                elif cur_action == "none":
+                    object.__setattr__(self, "after_convert_action", "open_dir")
+                return
+        object.__setattr__(self, name, value)
 
     def to_convert_options(self) -> ConvertOptions:
         """Build a global ConvertOptions baseline from saved preferences."""
@@ -147,6 +182,7 @@ class AppConfig:
             "enhance_tables": bool(self.enhance_tables),
             "merge_cross_page_tables": bool(self.merge_cross_page_tables),
             "multi_column_strict": bool(self.multi_column_strict),
+            "after_convert_action": _normalize_after_convert_action(self.after_convert_action),
             "open_output_after_convert": bool(self.open_output_after_convert),
             "window_geometry": {
                 str(k): int(v) for k, v in self.window_geometry.items()
@@ -174,6 +210,17 @@ class AppConfig:
             if isinstance(raw_recent, list)
             else []
         )
+
+        legacy_open = bool(data.get("open_output_after_convert", False))
+        if "after_convert_action" in data and data.get("after_convert_action") is not None:
+            action = _normalize_after_convert_action(
+                data.get("after_convert_action"),
+                fallback="open_dir" if legacy_open else "none",
+            )
+            open_after = action != "none"
+        else:
+            action = "open_dir" if legacy_open else "none"
+            open_after = legacy_open
 
         return cls(
             schema_version=CONFIG_SCHEMA_VERSION,
@@ -206,9 +253,8 @@ class AppConfig:
             enhance_tables=bool(data.get("enhance_tables", True)),
             merge_cross_page_tables=bool(data.get("merge_cross_page_tables", True)),
             multi_column_strict=bool(data.get("multi_column_strict", False)),
-            open_output_after_convert=bool(
-                data.get("open_output_after_convert", False)
-            ),
+            after_convert_action=action,
+            open_output_after_convert=open_after,
             window_geometry=geom,
             recent_output_dirs=recent,
         )
@@ -271,6 +317,15 @@ class ConfigManager:
     def update(self, **kwargs: Any) -> AppConfig:
         cfg = self.config
         merged = cfg.to_dict()
+        if "open_output_after_convert" in kwargs and "after_convert_action" not in kwargs:
+            flag = bool(kwargs["open_output_after_convert"])
+            if not flag:
+                merged["after_convert_action"] = "none"
+            elif merged.get("after_convert_action", "none") == "none":
+                merged["after_convert_action"] = "open_dir"
+        elif "after_convert_action" in kwargs and "open_output_after_convert" not in kwargs:
+            norm = _normalize_after_convert_action(kwargs["after_convert_action"])
+            merged["open_output_after_convert"] = norm != "none"
         merged.update(kwargs)
         updated = AppConfig.from_dict(merged)
         self.save(updated)
@@ -298,7 +353,9 @@ __all__ = [
     "ConfigManager",
     "MAX_WORKERS",
     "MIN_WORKERS",
+    "VALID_AFTER_CONVERT_ACTIONS",
     "VALID_THEMES",
     "load_config",
     "save_config",
 ]
+
