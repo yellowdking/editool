@@ -796,3 +796,463 @@ def test_pipeline_end_to_end_and_error_handling(tmp_path: Path) -> None:
     assert rep_cancel.error_code == ErrorCode.ERR_CANCELLED
     assert not cancel_out.exists()
     assert not list(tmp_path.glob("~inkflow_*.tmp"))
+
+
+# ---------------------------------------------------------------------------
+# 10. V1.1 Official CJK Font Aliases & >=3 Column-Space Preservation
+# ---------------------------------------------------------------------------
+
+
+def test_v11_cjk_official_fonts_and_fake_space_3plus_preservation() -> None:
+    from inkflow_pdf.engine.cjk_fonts import clean_cjk_fake_spaces, map_pdf_font
+
+    # Founder (方正) / Sinotype (华文) / SourceHan (思源) / HarmonyOS (鸿蒙) mappings
+    assert map_pdf_font("ABCDEE+FZFSJW--GB1-0")[1] == "FangSong"
+    assert map_pdf_font("STFangsong")[1] == "FangSong"
+    assert map_pdf_font("STFANGSO")[1] == "FangSong"
+    assert map_pdf_font("BCDEFG+FZKTK--GBK1-0")[1] == "KaiTi"
+    assert map_pdf_font("STKaiti")[1] == "KaiTi"
+    assert map_pdf_font("CDEFGH+FZHTJW--GB1-0")[1] == "SimHei"
+    assert map_pdf_font("STHeiti")[1] == "SimHei"
+    assert map_pdf_font("STXihei")[1] == "SimHei"
+    assert map_pdf_font("DEFGHI+FZSSJW--GB1-0")[1] == "SimSun"
+    assert map_pdf_font("EFGHIJ+FZXBSJW--GB1-0")[1] == "SimSun"
+    assert map_pdf_font("STSong")[1] == "SimSun"
+    assert map_pdf_font("STZhongsong")[1] == "SimSun"
+    assert map_pdf_font("STZHONGS")[1] == "SimSun"
+    assert map_pdf_font("SourceHanSansSC-Regular")[1] == "Microsoft YaHei"
+    assert map_pdf_font("SourceHanSerifSC-Bold")[1] == "SimSun"
+    assert map_pdf_font("HarmonyOS_Sans_SC_Medium")[1] == "Microsoft YaHei"
+
+    # 1-2 fake spaces between CJK ideographs/punctuation are cleaned
+    assert clean_cjk_fake_spaces("公  文 ， 格  式  测 试 。") == "公文，格式测试。"
+    # >=3 consecutive spaces and \t used in official subtitles/sign-offs are strictly preserved
+    assert (
+        clean_cjk_fake_spaces("墨研字〔2026〕18号   签发人：王五")
+        == "墨研字〔2026〕18号   签发人：王五"
+    )
+    assert (
+        clean_cjk_fake_spaces("墨研字〔2026〕18号    签发日期：2026年11月")
+        == "墨研字〔2026〕18号    签发日期：2026年11月"
+    )
+    assert clean_cjk_fake_spaces("主送机关\t抄送机关") == "主送机关\t抄送机关"
+
+
+# ---------------------------------------------------------------------------
+# 11. V1.1 Official Doc Centering, \u3000 Indent, Justify, Orphan Punct & Hanging Lists
+# ---------------------------------------------------------------------------
+
+
+def test_v11_official_doc_centering_u3000_indent_justify_and_hanging_lists(tmp_path: Path) -> None:
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from tests.benchmark.verify_docx import check_layer1_opc
+
+    pdf_path = tmp_path / "official_doc_v11.pdf"
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=595, height=842)
+    f_cjk = pymupdf.Font("china-s")
+
+    margin = 56.0
+    content_w = 595.0 - 2 * margin  # 483pt
+
+    # 1. Centered red official header & 4-space subtitle separated by red rule
+    title_txt = "关于全面提升文档流式转换排版质量的通告"
+    tw = pymupdf.TextWriter(page.rect)
+    t_w = f_cjk.text_length(title_txt, fontsize=18)
+    tw.append((margin + (content_w - t_w) / 2.0, 74.0), title_txt, font=f_cjk, fontsize=18)
+    tw.write_text(page, color=(0.78, 0.08, 0.08))
+
+    sub_txt = "墨办发〔2026〕42号    签发人：李明"
+    tw_sub = pymupdf.TextWriter(page.rect)
+    s_w = f_cjk.text_length(sub_txt, fontsize=10.5)
+    tw_sub.append((margin + (content_w - s_w) / 2.0, 98.0), sub_txt, font=f_cjk, fontsize=10.5)
+    tw_sub.write_text(page, color=(0.30, 0.30, 0.30))
+
+    page.draw_line((margin, 108.0), (595.0 - margin, 108.0), color=(0.78, 0.08, 0.08), width=1.5)
+
+    # 2. Fullwidth \u3000\u3000 first-line indent + multi-line flush-right justify + wrapped lone colon '：'
+    tw_body = pymupdf.TextWriter(page.rect)
+    # Build two full-width lines reaching ~x=538 plus a wrapped lone colon '：' on line 3
+    line1 = "\u3000\u3000各级研发部门应当严格落实版面几何还原标准，全面保障公文标题居中与首行缩进准确无误，现将要求明确如下"
+    # Trim/pad line1 & line2 so both non-final lines reach within ~10pt of 539.0
+    while f_cjk.text_length(line1, fontsize=11.0) > content_w:
+        line1 = line1[:-1]
+    line2 = "各模块负责人须在版本发布前完成静态合规校验与端到端回归测试，严禁任何排版退化问题流入正式生产环境"
+    while f_cjk.text_length(line2, fontsize=11.0) > content_w:
+        line2 = line2[:-1]
+    tw_body.append((margin, 138.0), line1, font=f_cjk, fontsize=11.0)
+    tw_body.append((margin, 158.0), line2, font=f_cjk, fontsize=11.0)
+    tw_body.append((margin, 178.0), "：", font=f_cjk, fontsize=11.0)
+    tw_body.write_text(page, color=(0.1, 0.1, 0.1))
+
+    # 3. Hanging-indent lists: 2-line "1. " item, circled "①", parenthesized "⑴", tight "•项目"
+    tw_list = pymupdf.TextWriter(page.rect)
+    l1_a = "1. 多行悬挂列表第一行内容延伸至页边用于验证续行不会因左缩进右移而被误拆分为两段，"
+    while f_cjk.text_length(l1_a, fontsize=10.5) > content_w - 12.0:
+        l1_a = l1_a[:-1]
+    l1_b = "第二行与首行正文对齐并合并为完整单条列表且生成原生悬挂缩进。"
+    tw_list.append((margin + 12.0, 212.0), l1_a, font=f_cjk, fontsize=10.5)
+    tw_list.append((margin + 28.0, 230.0), l1_b, font=f_cjk, fontsize=10.5)
+    tw_list.append((margin + 12.0, 254.0), "①带圈数字列表项完整保留原序号且写入悬挂缩进。", font=f_cjk, fontsize=10.5)
+    tw_list.append((margin + 12.0, 276.0), "⑴括号数字列表项完整保留原序号且不附加自动编号。", font=f_cjk, fontsize=10.5)
+    tw_list.append((margin + 12.0, 298.0), "•紧邻无空格项目符号独立成段不与上文粘连。", font=f_cjk, fontsize=10.5)
+    tw_list.write_text(page, color=(0.1, 0.1, 0.1))
+
+    pdf.save(str(pdf_path))
+    pdf.close()
+
+    opts = ConvertOptions()
+    pre = preprocess_pdf(pdf_path, opts)
+    doc, _ = convert_flowing(pre, opts, NullOCRBackend())
+
+    out_docx = tmp_path / "official_doc_v11.docx"
+    doc.save(str(out_docx))
+    assert check_layer1_opc(out_docx).passed
+
+    paras = [p for p in doc.paragraphs if p.text.strip()]
+    # Verify centered header & subtitle + preserved 4 spaces
+    p_title = next(p for p in paras if "通告" in p.text)
+    p_sub = next(p for p in paras if "墨办发" in p.text)
+    assert p_title.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert p_sub.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert "42号    签发人" in p_sub.text
+    assert p_sub.paragraph_format.first_line_indent in (None, 0)
+
+    # Verify \u3000\u3000 converted to firstLine indent (no raw \u3000 left), justified, and lone '：' merged!
+    assert not any(p.text.strip() == "：" for p in paras), "Orphan colon must merge into preceding paragraph!"
+    p_body = next(p for p in paras if "各级研发部门" in p.text)
+    assert "\u3000" not in p_body.text
+    assert p_body.text.endswith("：")
+    assert p_body.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY
+    assert p_body.paragraph_format.first_line_indent is not None
+    assert p_body.paragraph_format.first_line_indent.pt >= 18.0
+
+    # Verify 2-line hanging list stayed ONE paragraph and all list markers have w:hanging & zero w:numPr
+    p_l1 = next(p for p in paras if p.text.startswith("1."))
+    assert "第二行与首行正文对齐" in p_l1.text
+    for prefix in ("1.", "①", "⑴", "•紧邻"):
+        lp = next(p for p in paras if p.text.startswith(prefix))
+        p_xml = etree.tostring(lp._p, encoding="unicode")
+        assert "w:hanging=" in p_xml, f"Missing w:hanging on list {prefix}: {p_xml}"
+        assert "numPr" not in p_xml, f"Forbidden w:numPr found on list {prefix}"
+
+
+# ---------------------------------------------------------------------------
+# 12. V1.1 Character Rich Styles: Superscript/Subscript, Highlight/Shading & Strikethrough
+# ---------------------------------------------------------------------------
+
+
+def test_v11_rich_char_styles_scripts_highlight_and_strikethrough(tmp_path: Path) -> None:
+    from tests.benchmark.verify_docx import check_layer1_opc
+
+    pdf_path = tmp_path / "rich_char_styles.pdf"
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=595, height=842)
+    f_cjk = pymupdf.Font("china-s")
+
+    # 1. Separate-glyph superscript & subscript: "面积 100 m²，水分子 H₂O，文献[1]"
+    tw = pymupdf.TextWriter(page.rect)
+    tw.append((60.0, 90.0), "实验面积 100 m", font=f_cjk, fontsize=12.0)
+    tw.append((146.0, 84.5), "2", font=f_cjk, fontsize=7.0)  # Superscript 2
+    tw.append((154.0, 90.0), "，溶剂 H", font=f_cjk, fontsize=12.0)
+    tw.append((203.0, 93.0), "2", font=f_cjk, fontsize=7.0)  # Subscript 2
+    tw.append((209.0, 90.0), "O，参见文献", font=f_cjk, fontsize=12.0)
+    tw.append((276.0, 84.5), "[1]", font=f_cjk, fontsize=7.0)  # Superscript [1]
+    tw.write_text(page, color=(0.05, 0.05, 0.05))
+
+    # 2. Inline background highlight fill rectangle + PDF /Highlight annotation
+    page.draw_rect(pymupdf.Rect(58.0, 126.0, 136.0, 144.0), fill=(1.0, 0.95, 0.55), width=0)
+    tw2 = pymupdf.TextWriter(page.rect)
+    tw2.append((60.0, 140.0), "行内底色胶囊", font=f_cjk, fontsize=12.0)
+    tw2.append((150.0, 140.0), "与标准批注高亮文本", font=f_cjk, fontsize=12.0)
+    tw2.write_text(page, color=(0.05, 0.05, 0.05))
+    hl_annot = page.add_highlight_annot(pymupdf.Rect(150.0, 126.0, 262.0, 144.0))
+    hl_annot.set_colors(stroke=(0.65, 0.95, 0.70))
+    hl_annot.update()
+
+    # 3. Mid-glyph horizontal strikethrough stroke + PDF /StrikeOut annotation
+    tw3 = pymupdf.TextWriter(page.rect)
+    tw3.append((60.0, 185.0), "已废止旧条款", font=f_cjk, fontsize=12.0)
+    tw3.append((150.0, 185.0), "正常保留条款", font=f_cjk, fontsize=12.0)
+    tw3.append((240.0, 185.0), "批注删除词条", font=f_cjk, fontsize=12.0)
+    tw3.write_text(page, color=(0.05, 0.05, 0.05))
+    # Draw horizontal strike line right through the middle of "已废止旧条款" (bbox ~ y=172..186 -> mid y=179.5)
+    page.draw_line((59.0, 179.5), (134.0, 179.5), color=(0.1, 0.1, 0.1), width=0.9)
+    so_annot = page.add_strikeout_annot(pymupdf.Rect(240.0, 172.0, 315.0, 187.0))
+    so_annot.update()
+
+    pdf.save(str(pdf_path))
+    pdf.close()
+
+    opts = ConvertOptions()
+    pre = preprocess_pdf(pdf_path, opts)
+    doc, _ = convert_flowing(pre, opts, NullOCRBackend())
+
+    out_docx = tmp_path / "rich_char_styles.docx"
+    doc.save(str(out_docx))
+    assert check_layer1_opc(out_docx).passed
+
+    # Check superscript & subscript runs + font size compensation (not shrunk twice)
+    sup_texts = [r.text for p in doc.paragraphs for r in p.runs if r.font.superscript]
+    sub_texts = [r.text for p in doc.paragraphs for r in p.runs if r.font.subscript]
+    assert any("2" in t for t in sup_texts)
+    assert any("[1]" in t for t in sup_texts)
+    assert any("2" in t for t in sub_texts)
+    for p in doc.paragraphs:
+        for r in p.runs:
+            if r.font.superscript or r.font.subscript:
+                assert r.font.size is not None and r.font.size.pt >= 10.0
+
+    # Check inline shading (<w:shd w:fill="..."/>) on both vector rect & /Highlight annot
+    shaded_texts: list[str] = []
+    for p in doc.paragraphs:
+        for r in p.runs:
+            shd = r._r.find(qn("w:rPr"))
+            shd_el = shd.find(qn("w:shd")) if shd is not None else None
+            if shd_el is not None and shd_el.get(qn("w:fill")):
+                shaded_texts.append(r.text)
+    shaded_joined = "".join(shaded_texts)
+    assert "行内底色胶囊" in shaded_joined
+    assert "批注高亮文本" in shaded_joined
+
+    # Check strikethrough (<w:strike/>) on both vector line & /StrikeOut annot, but NOT on normal text
+    struck_texts = "".join(r.text for p in doc.paragraphs for r in p.runs if r.font.strike)
+    unstruck_texts = "".join(r.text for p in doc.paragraphs for r in p.runs if not r.font.strike)
+    assert "已废止旧条款" in struck_texts
+    assert "批注删除词条" in struck_texts
+    assert "正常保留条款" in unstruck_texts
+
+
+# ---------------------------------------------------------------------------
+# 13. V1.1 Tables: Dual-Header 3-Line vs Modern H-Line vs Zebra Borderless & Red Ink
+# ---------------------------------------------------------------------------
+
+
+def test_v11_tables_dual_header_three_line_vs_hline_vs_zebra_and_red_cells(tmp_path: Path) -> None:
+    from tests.benchmark.verify_docx import check_layer1_opc
+
+    pdf_path = tmp_path / "tables_v11_fidelity.pdf"
+    pdf = pymupdf.open()
+    f_cjk = pymupdf.Font("china-s")
+
+    # ---- Page 1: (A) Dual-header classic 3-line table + (B) Modern horizontal-line table with red/green cells ----
+    p1 = pdf.new_page(width=595, height=842)
+    p1.insert_text((60, 55), "表A：双行复合表头学术三线表", fontsize=12, fontname="china-s")
+
+    # 3 full-width rules only: y=75 (top), y=125 (below 2-row header), y=215 (bottom)
+    p1.draw_line((60, 75), (530, 75), color=(0, 0, 0), width=1.5)
+    p1.draw_line((210, 100), (530, 100), color=(0, 0, 0), width=0.6)  # Partial cmidrule under spanned header
+    p1.draw_line((60, 125), (530, 125), color=(0, 0, 0), width=0.8)
+    p1.draw_line((60, 215), (530, 215), color=(0, 0, 0), width=1.5)
+
+    # Header row 0 & row 1
+    p1.insert_text((75, 95), "实验组别", fontsize=10, fontname="china-s")
+    p1.insert_text((315, 93), "双阶段精度与速度指标", fontsize=10, fontname="china-s")
+    p1.insert_text((235, 118), "Q1准确率", fontsize=9.5, fontname="china-s")
+    p1.insert_text((405, 118), "Q2准确率", fontsize=9.5, fontname="china-s")
+    # 3 data rows
+    for idx, (gname, v1, v2) in enumerate(
+        [("基线组A", "91.0%", "92.4%"), ("增强组B", "96.5%", "97.8%"), ("终版组C", "99.1%", "99.4%")]
+    ):
+        ry = 148 + idx * 26
+        p1.insert_text((75, ry), gname, fontsize=10, fontname="china-s")
+        p1.insert_text((240, ry), v1, fontsize=10, fontname="china-s")
+        p1.insert_text((410, ry), v2, fontsize=10, fontname="china-s")
+
+    # Table B: Separated by a section heading ("二、...") rather than "表B：" to verify _split_rule_group_by_prose!
+    p1.insert_text((60, 260), "二、现代纯横线财务损益报表（含红字负数与绿字增长）", fontsize=12, fontname="china-s")
+    hline_ys = [285.0, 313.0, 341.0, 369.0, 397.0, 425.0]
+    for hy in hline_ys:
+        p1.draw_line((60, hy), (530, hy), color=(0.35, 0.35, 0.35), width=0.7)
+
+    b_rows = [
+        (("科目名称", (0.1, 0.1, 0.1)), ("本期金额", (0.1, 0.1, 0.1)), ("同比变动", (0.1, 0.1, 0.1))),
+        (("主营收入", (0.1, 0.1, 0.1)), ("1,280万", (0.1, 0.1, 0.1)), ("+18.4%", (0.08, 0.55, 0.20))),
+        (("研发投入", (0.1, 0.1, 0.1)), ("420万", (0.1, 0.1, 0.1)), ("-12.5%", (0.82, 0.10, 0.10))),
+        (("运营成本", (0.1, 0.1, 0.1)), ("310万", (0.1, 0.1, 0.1)), ("-6.2%", (0.82, 0.10, 0.10))),
+        (("净利润额", (0.1, 0.1, 0.1)), ("550万", (0.1, 0.1, 0.1)), ("+24.0%", (0.08, 0.55, 0.20))),
+    ]
+    b_xs = [75.0, 245.0, 415.0]
+    for r_i, r_cells in enumerate(b_rows):
+        ty = hline_ys[r_i] + 19.0
+        for c_i, (txt, col_rgb) in enumerate(r_cells):
+            tw_b = pymupdf.TextWriter(p1.rect)
+            tw_b.append((b_xs[c_i], ty), txt, font=f_cjk, fontsize=10.0)
+            tw_b.write_text(p1, color=col_rgb)
+
+    # ---- Page 2: (C) Borderless Zebra-Striped Modern Table (ZERO strokes, pure fill bands) ----
+    p2 = pdf.new_page(width=595, height=842)
+    p2.insert_text((60, 60), "表C：纯色块无框线斑马纹现代报表", fontsize=12, fontname="china-s")
+
+    z_ys = [85.0, 115.0, 145.0, 175.0, 205.0, 235.0]
+    # Header fill (#DDE7F5) + alternating zebra fills (#F3F6FA on rows 2 & 4)
+    p2.draw_rect(pymupdf.Rect(60, z_ys[0], 530, z_ys[1]), fill=(0.87, 0.91, 0.96), width=0)
+    p2.draw_rect(pymupdf.Rect(60, z_ys[2], 530, z_ys[3]), fill=(0.95, 0.96, 0.98), width=0)
+    p2.draw_rect(pymupdf.Rect(60, z_ys[4], 530, z_ys[5]), fill=(0.95, 0.96, 0.98), width=0)
+
+    z_rows = [
+        ("区域编码", "节点城市", "可用率", "延迟均值"),
+        ("CN-EAST", "上海节点", "99.99%", "11ms"),
+        ("CN-NORTH", "北京节点", "99.98%", "14ms"),
+        ("CN-SOUTH", "深圳节点", "99.99%", "12ms"),
+        ("CN-WEST", "成都节点", "99.97%", "19ms"),
+    ]
+    z_xs = [72.0, 200.0, 335.0, 445.0]
+    for r_i, r_vals in enumerate(z_rows):
+        ty = z_ys[r_i] + 20.0
+        for c_i, val in enumerate(r_vals):
+            p2.insert_text((z_xs[c_i], ty), val, fontsize=10.0, fontname="china-s")
+
+    pdf.save(str(pdf_path))
+    pdf.close()
+
+    opts = ConvertOptions(enhance_tables=True)
+    raw_bytes = pdf_path.read_bytes()
+    p1_tables = detect_and_enhance_tables(raw_bytes, 0, opts)
+    p2_tables = detect_and_enhance_tables(raw_bytes, 1, opts)
+
+    assert len(p1_tables) == 2
+    tb_a, tb_b = p1_tables[0], p1_tables[1]
+    assert tb_a.is_three_line is True and tb_a.has_inside_h is False
+    assert tb_a.header_rows == 2
+
+    assert tb_b.is_three_line is False and tb_b.has_inside_h is True
+    b_colors = {c.text: c.color_hex for c in tb_b.cells if not c.is_merged_continuation and c.color_hex}
+    assert "-12.5%" in b_colors and b_colors["-12.5%"] == "D11A1A"
+    assert "+18.4%" in b_colors and b_colors["+18.4%"] == "148C33"
+
+    assert len(p2_tables) == 1
+    tb_c = p2_tables[0]
+    assert tb_c.has_borders is False and tb_c.is_three_line is False and tb_c.has_inside_h is False
+    row_bgs = {r: [c.bg_color for c in tb_c.cells if c.row == r] for r in range(tb_c.rows)}
+    assert all(bg is not None for bg in row_bgs[0])  # Header shaded
+    assert all(bg is None for bg in row_bgs[1])  # Odd row white
+    assert all(bg is not None for bg in row_bgs[2])  # Even row zebra shaded
+
+    # Full conversion & OOXML verification
+    pre = preprocess_pdf(pdf_path, opts)
+    doc, stats = convert_flowing(pre, opts, NullOCRBackend())
+    _verify_all_tables_layer1(doc)
+    out_docx = tmp_path / "tables_v11_fidelity.docx"
+    doc.save(str(out_docx))
+    assert check_layer1_opc(out_docx).passed
+    assert stats.tables_detected == 3
+    para_blob = "\n".join(p.text for p in doc.paragraphs)
+    assert "二、现代纯横线财务损益报表" in para_blob
+
+    # Table A: 2 w:tblHeader rows, insideH="none"
+    tbl_a_el = doc.tables[0]._tbl
+    hdr_flags_a = [tr.find(f"{qn('w:trPr')}/{qn('w:tblHeader')}") is not None for tr in tbl_a_el.findall(qn("w:tr"))]
+    assert hdr_flags_a[:2] == [True, True] and not any(hdr_flags_a[2:])
+    assert tbl_a_el.find(f"{qn('w:tblPr')}/{qn('w:tblBorders')}/{qn('w:insideH')}").get(qn("w:val")) == "none"
+
+    # Table B: insideH="single", insideV="none", red & green w:color preserved
+    tbl_b_el = doc.tables[1]._tbl
+    assert tbl_b_el.find(f"{qn('w:tblPr')}/{qn('w:tblBorders')}/{qn('w:insideH')}").get(qn("w:val")) == "single"
+    assert tbl_b_el.find(f"{qn('w:tblPr')}/{qn('w:tblBorders')}/{qn('w:insideV')}").get(qn("w:val")) == "none"
+    xml_b = etree.tostring(tbl_b_el, encoding="unicode")
+    assert "D11A1A" in xml_b and "148C33" in xml_b
+
+    # Table C: borderless zebra table hides all gridlines (val="none") while preserving w:shd
+    tbl_c_el = doc.tables[2]._tbl
+    borders_c = tbl_c_el.find(f"{qn('w:tblPr')}/{qn('w:tblBorders')}")
+    for slot in ("top", "bottom", "left", "right", "insideH", "insideV"):
+        assert borders_c.find(qn(f"w:{slot}")).get(qn("w:val")) == "none"
+    assert "w:shd" in etree.tostring(tbl_c_el, encoding="unicode")
+
+
+# ---------------------------------------------------------------------------
+# 14. V1.1 Smart Image Downsampling (<0.2% AR Error), Scan Compression & Zero cv2
+# ---------------------------------------------------------------------------
+
+
+def test_v11_smart_image_downsampling_and_scanned_fallback_compression(tmp_path: Path) -> None:
+    import random
+    import sys
+    from tests.benchmark.verify_docx import check_layer1_opc
+
+    # 1. Large 3000x2000 continuous-tone photo placed in 360x240pt (5x3.33in -> 240 DPI = 1200x800px)
+    rng = random.Random(202611)
+    # Generate noisy photographic gradient quickly from random 300x200 upscaled + pixel grain
+    small_photo = Image.new("RGB", (300, 200))
+    s_px = small_photo.load()
+    for y in range(200):
+        for x in range(300):
+            s_px[x, y] = (
+                (x * 210 // 300 + rng.randint(0, 40)) % 256,
+                (y * 190 // 200 + rng.randint(0, 45)) % 256,
+                ((x + y) * 120 // 500 + rng.randint(0, 50)) % 256,
+            )
+    big_photo = small_photo.resize((3000, 2000), Image.Resampling.BICUBIC)
+    photo_png_buf = io.BytesIO()
+    big_photo.save(photo_png_buf, format="PNG")
+    raw_photo_png_bytes = photo_png_buf.getvalue()
+
+    photo_pdf = tmp_path / "photo_downsample.pdf"
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    pg.insert_text((60, 60), "高分辨率实拍大图智能降采样测试", fontsize=12, fontname="china-s")
+    pg.insert_image(pymupdf.Rect(60, 90, 420, 330), stream=raw_photo_png_bytes)  # 360x240pt (AR=1.5000)
+    pdf.save(str(photo_pdf))
+    pdf.close()
+
+    opts = ConvertOptions(keep_images=True)
+    pre = preprocess_pdf(photo_pdf, opts)
+    doc, stats = convert_flowing(pre, opts, NullOCRBackend())
+    assert stats.images_embedded == 1
+    photo_docx = tmp_path / "photo_downsample.docx"
+    doc.save(str(photo_docx))
+    assert check_layer1_opc(photo_docx).passed
+
+    with zipfile.ZipFile(photo_docx, "r") as zf:
+        medias = [n for n in zf.namelist() if n.startswith("word/media/")]
+        assert len(medias) == 1
+        with Image.open(io.BytesIO(zf.read(medias[0]))) as out_im:
+            assert out_im.format == "JPEG"
+            w_out, h_out = out_im.size
+            assert 600 <= max(w_out, h_out) <= 1210
+            ar_err = abs((w_out / float(h_out)) - 1.5) / 1.5
+            assert ar_err < 0.002, f"Aspect ratio error {ar_err:.5f} >= 0.2%"
+
+    # 2. Scanned page image-fallback size reduction >= 70% vs lossless PNG
+    import numpy as np
+
+    np_rng = np.random.default_rng(202611)
+    # Realistic 2000x1500 grayscale-tinted paper scan with mild sensor grain (PNG ~3.5 MB vs JPEG q=85 ~450 KB)
+    grain = np_rng.integers(228, 252, size=(1500, 2000, 1), dtype=np.uint8)
+    paper_arr = np.repeat(grain, 3, axis=2)
+    # Add dark simulated text bars
+    for row_y in range(180, 1320, 65):
+        paper_arr[row_y : row_y + 18, 180:1820, :] = 28
+    scan_noise = Image.fromarray(paper_arr, mode="RGB")
+    scan_png_buf = io.BytesIO()
+    scan_noise.save(scan_png_buf, format="PNG")
+    raw_scan_png_size = len(scan_png_buf.getvalue())
+
+    scan_pdf = tmp_path / "noisy_scan.pdf"
+    pdf2 = pymupdf.open()
+    spg = pdf2.new_page(width=842, height=595)
+    spg.insert_image(spg.rect, stream=scan_png_buf.getvalue())
+    pdf2.save(str(scan_pdf))
+    pdf2.close()
+
+    pre_scan = preprocess_pdf(scan_pdf, ConvertOptions(ocr_mode=OCRMode.AUTO))
+    doc_scan, stats_scan = convert_flowing(pre_scan, ConvertOptions(ocr_mode=OCRMode.AUTO), NullOCRBackend())
+    assert stats_scan.fallback_pages == 1
+    scan_docx = tmp_path / "noisy_scan.docx"
+    doc_scan.save(str(scan_docx))
+    assert check_layer1_opc(scan_docx).passed
+    assert scan_docx.stat().st_size < raw_scan_png_size * 0.30, (
+        f"Expected >70% size drop: docx={scan_docx.stat().st_size} vs raw_png={raw_scan_png_size}"
+    )
+
+    # 3. Verify zero cv2 import in flowing/table/cjk/ir modules
+    for mod_name in (
+        "inkflow_pdf.engine.ir",
+        "inkflow_pdf.engine.cjk_fonts",
+        "inkflow_pdf.engine.table_enhancer",
+        "inkflow_pdf.engine.flowing_converter",
+    ):
+        mod = sys.modules[mod_name]
+        assert "cv2" not in mod.__dict__
+
