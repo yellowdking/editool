@@ -608,13 +608,16 @@ class WorkbenchPage(QWidget):
             theme=self._tokens,
             parent=self._right_stack,
         )
-        self._preview_panel.set_current_preset(self._config_panel.get_options().preset)
+        init_opts = self._config_panel.get_options()
+        self._preview_panel.set_current_preset(init_opts.preset)
+        self._preview_panel.set_body_only_enabled(bool(getattr(init_opts, "body_only", False)))
         self._preview_panel.page_selection_changed.connect(self._on_preview_page_selection_changed)
         self._preview_panel.unlock_requested.connect(self._trigger_unlock_flow)
         self._preview_panel.force_ocr_requested.connect(self._emit_force_ocr)
         self._preview_panel.open_output_requested.connect(self.open_output_requested.emit)
         self._preview_panel.reveal_output_requested.connect(self._emit_reveal_output)
         self._preview_panel.apply_preset_requested.connect(self._on_apply_recommended_preset)
+        self._preview_panel.enable_body_only_requested.connect(self._on_enable_body_only_requested)
         self._preview_panel.toast_requested.connect(self._emit_toast)
         self._right_stack.addWidget(self._preview_panel)  # index 1
 
@@ -724,7 +727,9 @@ class WorkbenchPage(QWidget):
     def set_global_options(self, options: ConvertOptions) -> None:
         """Push global conversion config into the right-hand ``ConfigPanel``."""
         self._config_panel.set_options(options, emit=False)
-        self._preview_panel.set_current_preset(self._config_panel.get_options().preset)
+        current = self._config_panel.get_options()
+        self._preview_panel.set_current_preset(current.preset)
+        self._preview_panel.set_body_only_enabled(bool(getattr(current, "body_only", False)))
 
     def get_global_options(self) -> ConvertOptions:
         """Return current global ``ConvertOptions`` (strictly without per-file ``page_range``)."""
@@ -1515,8 +1520,30 @@ class WorkbenchPage(QWidget):
             show_progress_bar=True,
         )
 
+    def _persist_global_options(self, options: ConvertOptions) -> None:
+        if self._config_manager is None:
+            return
+        cfg_obj = getattr(self._config_manager, "config", None)
+        if cfg_obj is None:
+            return
+        try:
+            update_fn = getattr(cfg_obj, "update_from_options", None)
+            if callable(update_fn):
+                update_fn(options)
+            if hasattr(cfg_obj, "body_only"):
+                cfg_obj.body_only = bool(getattr(options, "body_only", False))
+            if hasattr(cfg_obj, "body_only_keep_toc"):
+                cfg_obj.body_only_keep_toc = bool(getattr(options, "body_only_keep_toc", False))
+            save_fn = getattr(self._config_manager, "save", None)
+            if callable(save_fn):
+                save_fn(cfg_obj)
+        except Exception:
+            pass
+
     def _on_global_options_changed(self, options: ConvertOptions) -> None:
         self._preview_panel.set_current_preset(options.preset)
+        self._preview_panel.set_body_only_enabled(bool(getattr(options, "body_only", False)))
+        self._persist_global_options(options)
         self.options_changed.emit(options)
 
     def _on_after_convert_action_changed(self, action: str) -> None:
@@ -1534,6 +1561,10 @@ class WorkbenchPage(QWidget):
         if isinstance(preset_id, PresetId):
             self._config_panel.select_preset(preset_id, emit=True)
             self._preview_panel.set_current_preset(preset_id)
+
+    def _on_enable_body_only_requested(self) -> None:
+        self._config_panel.set_body_only(True, emit=True)
+        self._preview_panel.set_body_only_enabled(True)
 
     def _emit_toast(self, message: str, tone: str = "info") -> None:
         if message:
@@ -1709,11 +1740,19 @@ class WorkbenchPage(QWidget):
 
     def _build_task_spec(self, item: QueueItemState, *, force_ocr: bool = False) -> QueueTaskSpec:
         global_opts = self.get_global_options()
-        return item.to_task_spec(
+        spec = item.to_task_spec(
             global_opts,
             output_dir=global_opts.output_dir,
             force_ocr=force_ocr,
         )
+        if spec.options is not None:
+            setattr(spec.options, "body_only", bool(getattr(global_opts, "body_only", False)))
+            setattr(
+                spec.options,
+                "body_only_keep_toc",
+                bool(getattr(global_opts, "body_only_keep_toc", False)),
+            )
+        return spec
 
     def _on_start_clicked(self) -> None:
         all_items = self._queue_model.items()
