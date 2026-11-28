@@ -10,7 +10,6 @@ from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -26,8 +25,17 @@ from PySide6.QtWidgets import (
 )
 
 from inkflow_pdf import __version__
-from inkflow_pdf.core.config import AppConfig, ConfigManager
-from inkflow_pdf.core.fs_utils import get_app_data_dir
+from inkflow_pdf.core.config import (
+    VALID_AFTER_CONVERT_ACTIONS,
+    AppConfig,
+    ConfigManager,
+)
+from inkflow_pdf.core.fs_utils import (
+    can_enable_portable_mode,
+    get_app_data_dir,
+    is_portable_mode,
+    set_portable_mode,
+)
 from inkflow_pdf.core.models import ConflictPolicy, ConvertMode, PresetId
 from inkflow_pdf.core.presets import get_preset, list_presets
 from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
@@ -154,6 +162,9 @@ class SettingsPage(QWidget):
     config_changed = Signal(object)  # AppConfig
     theme_mode_changed = Signal(object)  # ThemeMode
     max_workers_changed = Signal(int)
+    after_convert_action_changed = Signal(str)
+    portable_mode_changed = Signal(bool, str)
+    toast_requested = Signal(str, str)
     open_data_dir_requested = Signal(str)
 
     def __init__(
@@ -172,6 +183,7 @@ class SettingsPage(QWidget):
 
         self._build_ui()
         self.load_from_config(self._config_manager.config)
+        self.refresh_portable_status()
         if probe_ocr_on_init:
             self.refresh_ocr_status()
 
@@ -291,6 +303,7 @@ class SettingsPage(QWidget):
         self._browse_dir_btn = QPushButton("选择目录", card)
         self._browse_dir_btn.setProperty("size", "sm")
         self._browse_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._browse_dir_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._browse_dir_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
         self._browse_dir_btn.setIconSize(QSize(14, 14))
         self._browse_dir_btn.clicked.connect(self._on_browse_output_dir)
@@ -346,11 +359,16 @@ class SettingsPage(QWidget):
         grid.addWidget(lbl_preset, 4, 0, Qt.AlignmentFlag.AlignTop)
         grid.addLayout(preset_col, 4, 1)
 
-        # Row 5: open folder after convert
-        self._open_after_chk = QCheckBox("批量转换完成后自动打开输出文件夹", card)
-        self._open_after_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._open_after_chk.toggled.connect(self._save_from_controls)
-        grid.addWidget(self._open_after_chk, 5, 1)
+        # Row 5: three-state post-conversion action
+        lbl_after = QLabel("转换完成后动作", card)
+        lbl_after.setProperty("role", "subtitle")
+        self._after_action_combo = QComboBox(card)
+        self._after_action_combo.addItem("不自动打开", "none")
+        self._after_action_combo.addItem("单文件自动打开 Word（批量打开目录）", "open_word_single")
+        self._after_action_combo.addItem("自动打开输出目录", "open_dir")
+        self._after_action_combo.currentIndexChanged.connect(self._on_after_action_changed)
+        grid.addWidget(lbl_after, 5, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._after_action_combo, 5, 1)
 
         card.add_layout(grid)
         parent_layout.addWidget(card)
@@ -419,6 +437,7 @@ class SettingsPage(QWidget):
         self._ocr_recheck_btn = QPushButton("重新检测", card)
         self._ocr_recheck_btn.setProperty("size", "sm")
         self._ocr_recheck_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ocr_recheck_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
         self._ocr_recheck_btn.setIconSize(QSize(13, 13))
         self._ocr_recheck_btn.clicked.connect(self.refresh_ocr_status)
@@ -458,9 +477,46 @@ class SettingsPage(QWidget):
     def _build_storage_about_card(self, parent_layout: QVBoxLayout) -> None:
         card = CardFrame(
             "数据目录与关于",
-            "全部配置、历史记录与运行日志均存放在用户本地目录，便于绿色便携版只读运行。",
+            "支持标准系统本地目录与随身便携模式（portable.flag），单文件 EXE 亦可放进 U 盘随身携带配置。",
             parent=self,
         )
+
+        # Running mode status badge & one-click portable toggle
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(10)
+
+        lbl_mode = QLabel("当前运行模式", card)
+        lbl_mode.setProperty("role", "subtitle")
+        lbl_mode.setMinimumWidth(118)
+        mode_row.addWidget(lbl_mode, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._portable_badge = StatusBadge("标准本地模式", tone="neutral", parent=card)
+        mode_row.addWidget(self._portable_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._portable_desc_lbl = QLabel("", card)
+        self._portable_desc_lbl.setProperty("role", "muted")
+        self._portable_desc_lbl.setWordWrap(True)
+        self._portable_desc_lbl.setMinimumWidth(80)
+        mode_row.addWidget(self._portable_desc_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._portable_toggle_btn = QPushButton("开启便携模式", card)
+        self._portable_toggle_btn.setProperty("size", "sm")
+        self._portable_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._portable_toggle_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._portable_toggle_btn.clicked.connect(self._on_portable_toggle_clicked)
+        mode_row.addWidget(self._portable_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        card.add_layout(mode_row)
+
+        self._portable_banner = BannerWidget(
+            "",
+            tone="info",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._portable_banner.setVisible(False)
+        card.add_widget(self._portable_banner)
 
         dir_row = QHBoxLayout()
         dir_row.setContentsMargins(0, 0, 0, 0)
@@ -482,6 +538,7 @@ class SettingsPage(QWidget):
         self._open_data_btn = QPushButton("打开目录", card)
         self._open_data_btn.setProperty("size", "sm")
         self._open_data_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_data_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._open_data_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
         self._open_data_btn.setIconSize(QSize(14, 14))
         self._open_data_btn.clicked.connect(self._on_open_data_dir)
@@ -491,6 +548,7 @@ class SettingsPage(QWidget):
         self._reset_btn.setProperty("size", "sm")
         self._reset_btn.setProperty("variant", "ghost")
         self._reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reset_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._reset_btn.clicked.connect(self._on_reset_defaults)
         dir_row.addWidget(self._reset_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -525,7 +583,7 @@ class SettingsPage(QWidget):
         about_col.addWidget(privacy_lbl)
 
         stack_lbl = QLabel(
-            "开源技术栈：PySide6 · PyMuPDF · pypdfium2 · pdf2docx · pdfplumber · python-docx · lxml · Windows WinRT OCR",
+            "开源技术栈：PySide6 · PyMuPDF · pypdfium2 · pdfplumber · python-docx · Pillow · NumPy · lxml · Windows WinRT OCR",
             card,
         )
         stack_lbl.setProperty("role", "muted")
@@ -554,7 +612,7 @@ class SettingsPage(QWidget):
             self._mode_segment.set_current_key(cfg.last_mode.value, emit=False)
             self._set_combo_by_data(self._preset_combo, cfg.last_preset.value)
             self._update_preset_desc(cfg.last_preset)
-            self._open_after_chk.setChecked(bool(cfg.open_output_after_convert))
+            self._set_combo_by_data(self._after_action_combo, cfg.after_convert_action)
 
             self._workers_segment.set_current_key(str(cfg.max_workers), emit=False)
             self._update_worker_banner(cfg.max_workers)
@@ -567,6 +625,54 @@ class SettingsPage(QWidget):
         """Keep the theme segmented control aligned when toggled from the nav rail."""
         parsed = ThemeMode.from_value(mode)
         self._theme_segment.set_current_key(parsed.value, emit=False)
+
+    def sync_after_convert_action(self, action: str) -> None:
+        """Keep the post-convert action dropdown aligned with Workbench ConfigPanel."""
+        norm = action if action in VALID_AFTER_CONVERT_ACTIONS else "none"
+        self._after_action_combo.blockSignals(True)
+        self._set_combo_by_data(self._after_action_combo, norm)
+        self._after_action_combo.blockSignals(False)
+
+    def refresh_portable_status(self) -> bool:
+        """Refresh the running mode badge, button text, and effective data path."""
+        portable = is_portable_mode()
+        writable = can_enable_portable_mode()
+        self._data_dir_path = str(get_app_data_dir())
+        self._data_path_lbl.setText(self._data_dir_path)
+
+        if portable:
+            self._portable_badge.set_badge("随身便携模式 (portable.flag)", tone="ok")
+            self._portable_desc_lbl.setText("已启用同级 portable.flag，配置与历史保存在 EdiTool_Data")
+            self._portable_toggle_btn.setText("切回本地模式")
+            self._portable_toggle_btn.setToolTip("移除 portable.flag 并切回标准系统用户目录")
+        else:
+            self._portable_badge.set_badge("标准本地模式", tone="neutral")
+            if writable:
+                self._portable_desc_lbl.setText("配置与历史保存在系统本地目录，替换更新单文件 EXE 不丢设置")
+            else:
+                self._portable_desc_lbl.setText("当前程序目录为只读，自动使用系统本地目录保障稳定运行")
+            self._portable_toggle_btn.setText("开启便携模式")
+            self._portable_toggle_btn.setToolTip("在程序同级目录创建 portable.flag 并使用 EdiTool_Data")
+        return portable
+
+    def apply_portable_mode(self, enabled: bool) -> tuple[bool, Path, str]:
+        """Switch portable mode on/off with write-permission guard and friendly feedback."""
+        ok, target_dir, msg = set_portable_mode(
+            enabled,
+            current_config_path=self._config_manager.path,
+        )
+        self.refresh_portable_status()
+        tone = "ok" if ok else "warn"
+        self._portable_banner.set_banner(msg, tone=tone, action_text="")
+        self._portable_banner.setVisible(True)
+        self.toast_requested.emit(msg, tone)
+        if ok:
+            self.portable_mode_changed.emit(bool(enabled), str(target_dir))
+        return ok, target_dir, msg
+
+    def toggle_portable_mode(self) -> tuple[bool, Path, str]:
+        """Toggle between standard local mode and portable.flag mode."""
+        return self.apply_portable_mode(not is_portable_mode())
 
     def refresh_ocr_status(self, status: Optional[OcrStatusInfo] = None) -> OcrStatusInfo:
         info = status if status is not None else probe_winrt_ocr_status()
@@ -609,6 +715,8 @@ class SettingsPage(QWidget):
         self._worker_mem_banner.apply_theme(self._tokens)
         self._ocr_badge.apply_theme(self._tokens)
         self._ocr_banner.apply_theme(self._tokens)
+        self._portable_badge.apply_theme(self._tokens)
+        self._portable_banner.apply_theme(self._tokens)
         self._browse_dir_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
         self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
         self._open_data_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
@@ -679,6 +787,15 @@ class SettingsPage(QWidget):
         if not self._loading:
             self._save_from_controls()
 
+    def _on_after_action_changed(self) -> None:
+        if self._loading:
+            return
+        cfg = self._save_from_controls()
+        self.after_convert_action_changed.emit(cfg.after_convert_action)
+
+    def _on_portable_toggle_clicked(self) -> None:
+        self.toggle_portable_mode()
+
     def _on_workers_changed(self, key: str) -> None:
         workers = 2 if key == "2" else 1
         self._update_worker_banner(workers)
@@ -702,7 +819,7 @@ class SettingsPage(QWidget):
         cfg.last_preset = PresetId(
             str(self._preset_combo.currentData() or PresetId.GENERAL.value)
         )
-        cfg.open_output_after_convert = bool(self._open_after_chk.isChecked())
+        cfg.after_convert_action = str(self._after_action_combo.currentData() or "none")
         cfg.max_workers = 2 if self._workers_segment.current_key() == "2" else 1
         cfg.ocr_lang = str(self._ocr_lang_combo.currentData() or "zh-Hans")
 
@@ -720,6 +837,7 @@ class SettingsPage(QWidget):
         self.load_from_config(fresh)
         self.theme_mode_changed.emit(ThemeMode.from_value(fresh.theme))
         self.max_workers_changed.emit(fresh.max_workers)
+        self.after_convert_action_changed.emit(fresh.after_convert_action)
         self.config_changed.emit(fresh)
 
     @staticmethod
