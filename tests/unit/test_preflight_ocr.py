@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import io
 import os
 from pathlib import Path
 import re
+import sys
 import threading
+import time
 from typing import Sequence
 
-import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import pdfplumber
@@ -911,23 +913,20 @@ def test_winrt_ocr_graceful_degradation_when_zh_hans_missing(monkeypatch: pytest
 
 
 def test_layout_rebuilder_deskew_and_closed_grid_table() -> None:
-    # 1. Test deskew_image on a 3-degree tilted text image
+    # 1. Test deskew_image on a 3-degree clockwise tilted text image (pure Pillow synthesis)
     straight = Image.new("RGB", (1000, 500), (255, 255, 255))
     draw = ImageDraw.Draw(straight)
     fnt = _load_pil_cjk_font(30)
     for row in range(6):
         draw.text((80, 60 + row * 65), f"第{row + 1}行：扫描文档微倾斜纠偏测试正文内容示例。", fill=(0, 0, 0), font=fnt)
 
-    arr_straight = np.asarray(straight, dtype=np.uint8)
-    mat = cv2.getRotationMatrix2D((500.0, 250.0), -3.0, 1.0)
-    tilted = cv2.warpAffine(
-        arr_straight,
-        mat,
-        (1000, 500),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(255, 255, 255),
+    tilted_im = straight.rotate(
+        -3.0,
+        resample=Image.Resampling.BICUBIC,
+        expand=False,
+        fillcolor=(255, 255, 255),
     )
+    tilted = np.asarray(tilted_im, dtype=np.uint8)
 
     est_angle = estimate_skew_angle(tilted, min_angle_deg=0.5, max_angle_deg=15.0)
     assert 1.5 <= abs(est_angle) <= 4.5, f"Expected ~3 deg skew detection, got {est_angle}"
@@ -937,13 +936,15 @@ def test_layout_rebuilder_deskew_and_closed_grid_table() -> None:
     assert abs(residual) < 1.2, f"Expected near-zero residual skew after deskew, got {residual}"
 
     # 2. Test closed-grid table detection in rebuild_ocr_page (3x3 crisp bordered table)
-    tbl_img = np.full((600, 900, 3), 255, dtype=np.uint8)
+    tbl_pil = Image.new("RGB", (900, 600), (255, 255, 255))
+    tbl_draw = ImageDraw.Draw(tbl_pil)
     xs = [100, 350, 600, 820]
     ys = [120, 200, 280, 360]
     for y in ys:
-        cv2.line(tbl_img, (xs[0], y), (xs[-1], y), (0, 0, 0), 3)
+        tbl_draw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=3)
     for x in xs:
-        cv2.line(tbl_img, (x, ys[0]), (x, ys[-1]), (0, 0, 0), 3)
+        tbl_draw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=3)
+    tbl_img = np.asarray(tbl_pil, dtype=np.uint8)
 
     # Synthetic OCR words cleanly placed inside each cell + one title line above table
     ocr_lines = [
@@ -989,3 +990,200 @@ def test_layout_rebuilder_deskew_and_closed_grid_table() -> None:
     # Title paragraph kept, table cell words NOT duplicated into paragraphs!
     assert len(paras) == 1
     assert paras[0].text == "季度汇总表"
+
+
+def test_layout_rebuilder_without_cv2_and_font_smoothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify deskew, 3x3 closed-grid detection, and ±15% font snapping work with cv2 blocked."""
+    import inkflow_pdf.engine.ocr.layout_rebuilder as lr_mod
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    reloaded = importlib.reload(lr_mod)
+    try:
+        with pytest.raises(ImportError):
+            import cv2  # noqa: F401
+
+        # 1. Deskew check under sys.modules["cv2"] = None
+        straight = Image.new("RGB", (960, 480), (255, 255, 255))
+        draw = ImageDraw.Draw(straight)
+        fnt = _load_pil_cjk_font(28)
+        for row in range(6):
+            draw.text((70, 55 + row * 62), f"纯Pillow与NumPy无OpenCV倾斜纠偏验证第{row + 1}行。", fill=(0, 0, 0), font=fnt)
+        tilted = straight.rotate(-3.5, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+
+        angle = reloaded.estimate_skew_angle(tilted, min_angle_deg=0.5, max_angle_deg=15.0)
+        assert 2.0 <= abs(angle) <= 5.0
+        deskewed, applied = reloaded.deskew_image(tilted)
+        assert abs(applied) >= 2.0
+        assert abs(reloaded.estimate_skew_angle(deskewed)) < 1.2
+
+        # 2. 3x3 table reconstruction + ±15% body font smoothing check under sys.modules["cv2"] = None
+        tbl_pil = Image.new("RGB", (900, 720), (255, 255, 255))
+        tdraw = ImageDraw.Draw(tbl_pil)
+        xs = [90, 340, 590, 820]
+        ys = [110, 190, 270, 350]
+        for y in ys:
+            tdraw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=3)
+        for x in xs:
+            tdraw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=3)
+
+        ocr_lines: list[OCRLine] = []
+        for r in range(3):
+            rwords = [
+                OCRWord(f"单元格{r + 1}_{c + 1}", (xs[c] + 24, ys[r] + 24, xs[c] + 150, ys[r] + 54))
+                for c in range(3)
+            ]
+            ocr_lines.append(
+                OCRLine(
+                    text=" ".join(w.text for w in rwords),
+                    bbox=(rwords[0].bbox[0], rwords[0].bbox[1], rwords[-1].bbox[2], rwords[-1].bbox[3]),
+                    words=rwords,
+                )
+            )
+
+        # Add 3 separate body paragraphs below the table with slight ±10% height jitter (24px, 26px, 28px)
+        body_heights = [24, 26, 28]
+        for idx_p, bh in enumerate(body_heights):
+            by0 = 410 + idx_p * 75
+            txt = f"第{idx_p + 1}段独立正文内容（验证近似字号平滑吸附一致性）。"
+            ocr_lines.append(
+                OCRLine(
+                    text=txt,
+                    bbox=(90, by0, 520, by0 + bh),
+                    words=[OCRWord(txt, (90, by0, 520, by0 + bh))],
+                )
+            )
+
+        ocr_res = OCRPageResult(lines=ocr_lines, image_width=900, image_height=720, language="zh-Hans")
+        geom = PageGeometry(page_index=0, width_pt=595.0, height_pt=476.0)
+        page_ir = reloaded.rebuild_ocr_page(ocr_res, geom, img_rgb=tbl_pil)
+
+        tables = [b for b in page_ir.blocks if isinstance(b, TableBlock)]
+        paras = [b for b in page_ir.blocks if isinstance(b, ParagraphBlock)]
+        assert len(tables) == 1
+        assert tables[0].rows == 3 and tables[0].cols == 3
+        assert len(paras) == 3
+        # All 3 body paragraphs within ±15% height jitter must snap to one identical body font size!
+        snapped_sizes = {p.font_size_pt for p in paras}
+        assert len(snapped_sizes) == 1, f"Expected uniform snapped body font size, got {snapped_sizes}"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(lr_mod)
+
+
+def test_preflight_t11f_48mp_huge_image_under_80ms_and_header_only(tmp_path: Path) -> None:
+    """Verify FAST_TEXT_DICT_FLAGS makes 48MP (8000x6000) preflight < 80ms and header_only works."""
+    bench_t11f = Path(__file__).resolve().parents[1] / "benchmark" / "fixtures" / "T11f_huge_image.pdf"
+    if bench_t11f.is_file():
+        target_pdf = bench_t11f
+    else:
+        # Synthesize an 8000x6000 (48MP) PNG page on the fly
+        huge_im = Image.new("RGB", (8000, 6000), (235, 242, 250))
+        hdraw = ImageDraw.Draw(huge_im)
+        hdraw.rectangle([200, 200, 7800, 5800], outline=(30, 80, 160), width=12)
+        buf = io.BytesIO()
+        huge_im.save(buf, format="PNG", compress_level=1)
+        doc = pymupdf.open()
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text((56, 72), "Huge 48MP image preflight speed test line.", fontsize=12)
+        pg.insert_image(pymupdf.Rect(56, 110, 536, 470), stream=buf.getvalue())
+        target_pdf = tmp_path / "synthetic_t11f_48mp.pdf"
+        target_pdf.write_bytes(doc.tobytes())
+        doc.close()
+
+    # Warm file OS page cache once, then measure full analyze_pdf timing
+    _ = target_pdf.read_bytes()
+    t0 = time.perf_counter()
+    pf = analyze_pdf(target_pdf, full_scan=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert pf.is_ok
+    assert pf.page_count == 1
+    assert pf.page_analyses[0].page_type == PageType.NATIVE
+    assert elapsed_ms < 80.0, f"T11f 48MP preflight took {elapsed_ms:.2f}ms (must be < 80ms!)"
+
+    # Verify header_only=True fast validation
+    pf_hdr = analyze_pdf(target_pdf, header_only=True)
+    assert pf_hdr.is_ok
+    assert pf_hdr.page_count == 1
+    assert pf_hdr.page_analyses == []
+    assert not pf_hdr.is_full_scan
+
+
+def test_pipeline_incremental_page_analyses_zero_rescan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify run_conversion incrementally reuses page_analyses and never rescans covered pages."""
+    from inkflow_pdf.engine import pipeline as pipeline_mod
+    from inkflow_pdf.engine import preflight as preflight_mod
+    from inkflow_pdf.engine import preprocessor as preproc_mod
+
+    pdf_25p = tmp_path / "doc_25p.pdf"
+    doc = pymupdf.open()
+    for i in range(25):
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text((72, 100), f"Page {i + 1} content for incremental zero-rescan verification.", fontsize=11)
+    pdf_25p.write_bytes(doc.tobytes())
+    doc.close()
+
+    # Run default preflight (scans first 20 pages: 0..19)
+    pf_20 = pipeline_mod.run_preflight(pdf_25p, full_scan=False)
+    assert pf_20.is_ok and pf_20.page_count == 25
+    assert len(pf_20.page_analyses) == 20
+
+    pf_full = pipeline_mod.run_preflight(pdf_25p, full_scan=True)
+    assert len(pf_full.page_analyses) == 25
+
+    orig_analyze = preflight_mod.analyze_page
+    scanned_indices: list[int] = []
+
+    def _counting_analyze(d: pymupdf.Document, p_idx: int):
+        scanned_indices.append(p_idx)
+        return orig_analyze(d, p_idx)
+
+    monkeypatch.setattr(preflight_mod, "analyze_page", _counting_analyze)
+    monkeypatch.setattr(preproc_mod, "analyze_page", _counting_analyze)
+
+    # Case 1: Full page_analyses supplied -> 0 calls to analyze_page during run_conversion!
+    scanned_indices.clear()
+    rep1 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_full_reuse.docx",
+        ConvertOptions(),
+        page_analyses=pf_full.page_analyses,
+    )
+    assert rep1.is_success and rep1.converted_pages == 25
+    assert scanned_indices == [], f"Expected 0 rescans when full analyses supplied, got {scanned_indices}"
+
+    # Case 2: Partial 20-page sample supplied -> ONLY pages 20..24 (5 pages) scanned once!
+    scanned_indices.clear()
+    rep2 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_partial_reuse.docx",
+        ConvertOptions(),
+        page_analyses=pf_20.page_analyses,
+    )
+    assert rep2.is_success and rep2.converted_pages == 25
+    assert scanned_indices == [20, 21, 22, 23, 24]
+
+    # Case 3: Partial 20-page sample + page_range="19-22" (0-based 18..21) -> ONLY 20, 21 scanned!
+    scanned_indices.clear()
+    rep3 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_sub_reuse.docx",
+        ConvertOptions(page_range="19-22"),
+        page_analyses=pf_20.page_analyses,
+    )
+    assert rep3.is_success and rep3.converted_pages == 4
+    assert scanned_indices == [20, 21]
+
+    # Case 4: No preflight analyses + page_range="2-3" -> ONLY pages 1, 2 scanned (never all 25)!
+    scanned_indices.clear()
+    rep4 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_subset_only.docx",
+        ConvertOptions(page_range="2-3"),
+        page_analyses=None,
+    )
+    assert rep4.is_success and rep4.converted_pages == 2
+    assert scanned_indices == [1, 2]
+
