@@ -284,11 +284,11 @@ class CardFrame(QFrame):
             header_col.setContentsMargins(0, 0, 0, 2)
             header_col.setSpacing(2)
             if title:
-                self._title_label = QLabel(title)
+                self._title_label = QLabel(title, self)
                 self._title_label.setProperty("role", "section")
                 header_col.addWidget(self._title_label)
             if subtitle:
-                self._subtitle_label = QLabel(subtitle)
+                self._subtitle_label = QLabel(subtitle, self)
                 self._subtitle_label.setProperty("role", "subtitle")
                 self._subtitle_label.setWordWrap(True)
                 header_col.addWidget(self._subtitle_label)
@@ -469,18 +469,18 @@ class CollapsibleSection(QFrame):
         header_lay.setContentsMargins(12, 8, 12, 8)
         header_lay.setSpacing(8)
 
-        self._chevron_lbl = QLabel()
+        self._chevron_lbl = QLabel(self._header_btn)
         self._chevron_lbl.setFixedSize(16, 16)
         self._chevron_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._chevron_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         header_lay.addWidget(self._chevron_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._title_lbl = QLabel(title)
+        self._title_lbl = QLabel(title, self._header_btn)
         self._title_lbl.setProperty("role", "section")
         self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         header_lay.addWidget(self._title_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self._summary_lbl = QLabel(summary)
+        self._summary_lbl = QLabel(summary, self._header_btn)
         self._summary_lbl.setProperty("role", "muted")
         self._summary_lbl.setVisible(bool(summary))
         self._summary_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -583,26 +583,26 @@ class EmptyStateWidget(QWidget):
         inner.setSpacing(8)
         inner.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._icon_well = QFrame()
+        self._icon_well = QFrame(self)
         self._icon_well.setObjectName("EmptyStateIconWell")
         self._icon_well.setFixedSize(48, 48)
         well_lay = QVBoxLayout(self._icon_well)
         well_lay.setContentsMargins(0, 0, 0, 0)
         well_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._icon_label = QLabel()
+        self._icon_label = QLabel(self._icon_well)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         well_lay.addWidget(self._icon_label)
         inner.addWidget(self._icon_well, 0, Qt.AlignmentFlag.AlignHCenter)
         inner.addSpacing(4)
 
-        self._title_label = QLabel(title)
+        self._title_label = QLabel(title, self)
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title_label.setProperty("role", "page-title")
         self._title_label.setWordWrap(True)
         self._title_label.setMaximumWidth(420)
         inner.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self._subtitle_label = QLabel(subtitle)
+        self._subtitle_label = QLabel(subtitle, self)
         self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._subtitle_label.setProperty("role", "subtitle")
         self._subtitle_label.setWordWrap(True)
@@ -610,7 +610,7 @@ class EmptyStateWidget(QWidget):
         self._subtitle_label.setVisible(bool(subtitle))
         inner.addWidget(self._subtitle_label, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self._button_container = QWidget()
+        self._button_container = QWidget(self)
         self._button_row = QHBoxLayout(self._button_container)
         self._button_row.setContentsMargins(0, 8, 0, 0)
         self._button_row.setSpacing(10)
@@ -728,16 +728,16 @@ class BannerWidget(QFrame):
         row.setContentsMargins(12, 8, 10, 8)
         row.setSpacing(10)
 
-        self._icon_label = QLabel()
+        self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(16, 16)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self._icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._message_label = QLabel(message)
+        self._message_label = QLabel(message, self)
         self._message_label.setWordWrap(True)
         row.addWidget(self._message_label, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self._action_btn = QPushButton(action_text)
+        self._action_btn = QPushButton(action_text, self)
         self._action_btn.setProperty("variant", "outline")
         self._action_btn.setProperty("size", "sm")
         self._action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -813,7 +813,6 @@ class ToastNotification(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("ToastBanner")
-        self.setWindowFlags(Qt.WindowType.SubWindow)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._tokens = _current_tokens(theme)
         self._tone = "info"
@@ -824,13 +823,13 @@ class ToastNotification(QFrame):
         layout.setContentsMargins(14, 10, 16, 10)
         layout.setSpacing(10)
 
-        self._icon_label = QLabel()
+        self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(18, 18)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(self._icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._label = QLabel("")
+        self._label = QLabel("", self)
         self._label.setWordWrap(True)
         self._label.setMaximumWidth(400)
         self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -930,11 +929,11 @@ class PageHeaderBar(QFrame):
         layout.setContentsMargins(20, 0, 20, 0)
         layout.setSpacing(10)
 
-        self._title_label = QLabel(title)
+        self._title_label = QLabel(title, self)
         self._title_label.setProperty("role", "page-title")
         layout.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._subtitle_label = QLabel(subtitle)
+        self._subtitle_label = QLabel(subtitle, self)
         self._subtitle_label.setProperty("role", "muted")
         self._subtitle_label.setVisible(bool(subtitle))
         layout.addWidget(self._subtitle_label, 0, Qt.AlignmentFlag.AlignVCenter)
