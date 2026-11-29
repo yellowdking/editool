@@ -1,0 +1,316 @@
+            self._portable_toggle_btn.setText("切回本地模式")
+            self._portable_toggle_btn.setToolTip("切回本地目录")
+        else:
+            self._portable_badge.set_badge("本地模式", tone="neutral")
+            self._portable_toggle_btn.setText("开启便携模式")
+            self._portable_toggle_btn.setToolTip("配置与历史保存到程序目录")
+        return portable
+
+    def apply_portable_mode(self, enabled: bool) -> tuple[bool, Path, str]:
+        """Switch portable mode on/off with write-permission guard and concise feedback."""
+        ok, target_dir, msg = set_portable_mode(
+            enabled,
+            current_config_path=self._config_manager.path,
+        )
+        clean_msg = msg.replace("portable.flag ", "").replace("portable.flag", "便携")
+        self.refresh_portable_status()
+        tone = "ok" if ok else "warn"
+        self._portable_banner.set_banner(clean_msg, tone=tone, action_text="")
+        self._portable_banner.setVisible(True)
+        self.toast_requested.emit(clean_msg, tone)
+        if ok:
+            self.portable_mode_changed.emit(bool(enabled), str(target_dir))
+        return ok, target_dir, clean_msg
+
+    def toggle_portable_mode(self) -> tuple[bool, Path, str]:
+        """Toggle between standard local mode and portable mode."""
+        return self.apply_portable_mode(not is_portable_mode())
+
+    def _is_hub_rows_visible(self) -> bool:
+        return self._ocr_provider_segment.current_key() in ("auto", "ocr_hub")
+
+    def _is_local_rows_visible(self) -> bool:
+        return self._ocr_provider_segment.current_key() in ("auto", "local")
+
+    def _sync_ocr_provider_visibility(self, provider_key: str) -> None:
+        key = _normalize_provider_key(provider_key)
+        show_hub = key in ("auto", "ocr_hub")
+        show_local = key in ("auto", "local")
+
+        for w in (
+            self._lbl_ocr_hub_url,
+            self._ocr_hub_url_edit,
+            self._ocr_hub_test_btn,
+            self._lbl_ocr_hub_key,
+            self._ocr_hub_key_edit,
+            self._lbl_ocr_hub_model,
+            self._ocr_hub_model_segment,
+        ):
+            w.setVisible(show_hub)
+
+        self._ocr_hub_status_badge.setVisible(show_hub and bool(self._ocr_hub_status_badge.text()))
+
+        for w in (
+            self._lbl_ocr_lang,
+            self._ocr_lang_combo,
+            self._lbl_ocr_local,
+            self._ocr_badge,
+            self._ocr_langs_lbl,
+            self._ocr_recheck_btn,
+        ):
+            w.setVisible(show_local)
+
+        show_missing_banner = (
+            show_local
+            and self._ocr_status_checked
+            and not (self._ocr_status.available and self._ocr_status.has_chinese)
+        )
+        self._ocr_banner.setVisible(show_missing_banner)
+
+    def test_ocr_hub(self) -> None:
+        """Run asynchronous OCR Hub connectivity & auth probe off the GUI thread."""
+        if not self._loading:
+            self._save_from_controls()
+
+        raw_input = self._ocr_hub_url_edit.text().strip()
+        target_url = raw_input if raw_input else DEFAULT_OCR_HUB_URL
+        api_key = self._ocr_hub_key_edit.text()
+
+        self._hub_probe_seq += 1
+        req_id = self._hub_probe_seq
+
+        self._ocr_hub_test_btn.setEnabled(False)
+        self._ocr_hub_status_badge.set_badge("测试中...", tone="neutral")
+        self._ocr_hub_status_badge.setVisible(self._is_hub_rows_visible())
+
+        def _worker() -> None:
+            try:
+                res = probe_ocr_hub(target_url, api_key=api_key, timeout=5.0)
+                ok = bool(getattr(res, "ok", False))
+                ms = max(0, int(getattr(res, "latency_ms", 0) or 0))
+                raw_msg = str(getattr(res, "message", "") or "")
+            except Exception:
+                ok = False
+                ms = 0
+                raw_msg = "未连接"
+            display = _format_hub_probe_text(ok, ms, raw_msg)
+            try:
+                self._hub_probe_finished.emit(req_id, ok, ms, display)
+            except RuntimeError:
+                pass
+
+        thread = threading.Thread(
+            target=_worker,
+            name="editool-ocr-hub-probe",
+            daemon=True,
+        )
+        thread.start()
+
+    def _on_hub_probe_finished(
+        self,
+        req_id: int,
+        ok: bool,
+        _latency_ms: int,
+        display_text: str,
+    ) -> None:
+        if req_id != self._hub_probe_seq:
+            return
+        self._ocr_hub_test_btn.setEnabled(True)
+        self._ocr_hub_status_badge.set_badge(display_text, tone="ok" if ok else "err")
+        self._ocr_hub_status_badge.setVisible(self._is_hub_rows_visible())
+        self.ocr_hub_probed.emit(ok, display_text)
+
+    def refresh_ocr_status(self, status: Optional[OcrStatusInfo] = None) -> OcrStatusInfo:
+        info = status if status is not None else probe_winrt_ocr_status()
+        self._ocr_status = info
+        self._ocr_status_checked = True
+
+        dedup_langs = list(
+            dict.fromkeys(
+                label for label in (_format_lang_tag(t) for t in info.languages) if label
+            )
+        )
+        formatted = "、".join(dedup_langs)
+        show_local = self._is_local_rows_visible()
+
+        if info.available and info.has_chinese:
+            self._ocr_badge.set_badge("已就绪", tone="ok")
+            self._ocr_langs_lbl.setText(formatted)
+            self._ocr_banner.setVisible(False)
+        elif info.available:
+            self._ocr_badge.set_badge("缺少中文包", tone="warn")
+            self._ocr_langs_lbl.setText(formatted)
+            self._ocr_banner.set_banner(
+                _OCR_MISSING_CN_HINT,
+                tone="warn",
+                action_text="语言设置" if sys.platform == "win32" else "",
+            )
+            self._ocr_banner.setVisible(show_local)
+        else:
+            self._ocr_badge.set_badge("不可用", tone="warn")
+            self._ocr_langs_lbl.setText("")
+            self._ocr_banner.set_banner(
+                _OCR_UNAVAILABLE_HINT,
+                tone="warn",
+                action_text="语言设置" if sys.platform == "win32" else "",
+            )
+            self._ocr_banner.setVisible(show_local)
+        return info
+
+    def apply_theme(self, tokens: ThemeTokens | ThemeMode | str) -> None:
+        self._tokens = _current_tokens(tokens)
+        self._theme_segment.apply_theme(self._tokens)
+        self._out_mode_segment.apply_theme(self._tokens)
+        self._mode_segment.apply_theme(self._tokens)
+        self._workers_segment.apply_theme(self._tokens)
+        self._ocr_provider_segment.apply_theme(self._tokens)
+        self._ocr_hub_model_segment.apply_theme(self._tokens)
+        self._ocr_hub_status_badge.apply_theme(self._tokens)
+        self._ocr_badge.apply_theme(self._tokens)
+        self._ocr_banner.apply_theme(self._tokens)
+        self._portable_badge.apply_theme(self._tokens)
+        self._portable_banner.apply_theme(self._tokens)
+        self._browse_dir_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
+        self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
+        self._open_data_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
+        self._brand_lbl.setPixmap(get_brand_pixmap(28, theme=self._tokens))
+
+    # ------------------------------------------------------------------
+    # Internal Handlers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _sync_output_dir_enabled(self, custom_enabled: bool) -> None:
+        self._out_dir_edit.setEnabled(custom_enabled)
+        self._browse_dir_btn.setEnabled(custom_enabled)
+
+    def _on_theme_selected(self, key: str) -> None:
+        if self._loading:
+            return
+        mode = ThemeMode.from_value(key)
+        self._save_from_controls()
+        self.theme_mode_changed.emit(mode)
+
+    def _on_output_mode_changed(self, key: str) -> None:
+        self._sync_output_dir_enabled(key == "custom")
+        if not self._loading:
+            self._save_from_controls()
+
+    def _on_browse_output_dir(self) -> None:
+        start_dir = self._out_dir_edit.text().strip() or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "选择输出目录", start_dir)
+        if chosen:
+            self._out_dir_edit.setText(chosen)
+            self._out_mode_segment.set_current_key("custom", emit=False)
+            self._sync_output_dir_enabled(True)
+            self._save_from_controls()
+
+    def _on_preset_changed(self) -> None:
+        if not self._loading:
+            self._save_from_controls()
+
+    def _on_after_action_changed(self) -> None:
+        if self._loading:
+            return
+        cfg = self._save_from_controls()
+        self.after_convert_action_changed.emit(cfg.after_convert_action)
+
+    def _on_portable_toggle_clicked(self) -> None:
+        self.toggle_portable_mode()
+
+    def _on_workers_changed(self, key: str) -> None:
+        workers = 2 if key == "2" else 1
+        if not self._loading:
+            self._save_from_controls()
+            self.max_workers_changed.emit(workers)
+
+    def _on_ocr_provider_changed(self, key: str) -> None:
+        self._sync_ocr_provider_visibility(key)
+        if not self._loading:
+            self._save_from_controls()
+
+    def _on_ocr_hub_model_changed(self, _key: str) -> None:
+        if not self._loading:
+            self._save_from_controls()
+
+    def _save_from_controls(self) -> AppConfig:
+        if self._loading:
+            return self._config_manager.config
+        cfg = self._config_manager.config
+        cfg.theme = self._theme_segment.current_key()
+        cfg.use_source_dir = self._out_mode_segment.current_key() != "custom"
+        cfg.default_output_dir = self._out_dir_edit.text().strip()
+        if not cfg.use_source_dir and cfg.default_output_dir:
+            cfg.record_recent_output_dir(cfg.default_output_dir)
+        cfg.conflict_policy = ConflictPolicy(
+            str(self._conflict_combo.currentData() or ConflictPolicy.AUTO_RENAME.value)
+        )
+        cfg.last_mode = ConvertMode(self._mode_segment.current_key())
+        cfg.last_preset = PresetId(
+            str(self._preset_combo.currentData() or PresetId.GENERAL.value)
+        )
+        cfg.after_convert_action = str(self._after_action_combo.currentData() or "none")
+        cfg.max_workers = 2 if self._workers_segment.current_key() == "2" else 1
+        cfg.ocr_lang = str(self._ocr_lang_combo.currentData() or "zh-Hans")
+
+        provider_key = _normalize_provider_key(self._ocr_provider_segment.current_key())
+        ocr_provider_cls = getattr(core_models, "OCRProvider", None)
+        if ocr_provider_cls is not None:
+            try:
+                setattr(cfg, "ocr_provider", ocr_provider_cls(provider_key))
+            except ValueError:
+                setattr(cfg, "ocr_provider", ocr_provider_cls("auto"))
+        else:
+            setattr(cfg, "ocr_provider", provider_key)
+
+        setattr(
+            cfg,
+            "ocr_hub_url",
+            self._ocr_hub_url_edit.text().strip() or DEFAULT_OCR_HUB_URL,
+        )
+        setattr(cfg, "ocr_hub_key", self._ocr_hub_key_edit.text())
+        setattr(
+            cfg,
+            "ocr_hub_model",
+            _normalize_hub_model(self._ocr_hub_model_segment.current_key()),
+        )
+
+        self._config_manager.save(cfg)
+        self._persist_ocr_fields_fallback(cfg)
+        self.config_changed.emit(cfg)
+        return cfg
+
+    def _on_open_data_dir(self) -> None:
+        self._data_dir_path = str(get_app_data_dir())
+        self._data_path_lbl.setText(self._data_dir_path)
+        self.open_data_dir_requested.emit(self._data_dir_path)
+
+    def _on_reset_defaults(self) -> None:
+        fresh = self._config_manager.reset()
+        self.load_from_config(fresh)
+        self.theme_mode_changed.emit(ThemeMode.from_value(fresh.theme))
+        self.max_workers_changed.emit(fresh.max_workers)
+        self.after_convert_action_changed.emit(fresh.after_convert_action)
+        self.config_changed.emit(fresh)
+
+    @staticmethod
+    def _on_open_windows_lang_settings() -> None:
+        if sys.platform == "win32":
+            try:
+                os.startfile("ms-settings:regionlanguage")  # type: ignore[attr-defined]
+            except OSError:
+                pass
+
+
+__all__ = [
+    "DEFAULT_OCR_HUB_URL",
+    "OcrStatusInfo",
+    "SettingsPage",
+    "probe_ocr_hub",
+    "probe_winrt_ocr_status",
+]
