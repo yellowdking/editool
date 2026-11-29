@@ -27,6 +27,7 @@ from inkflow_pdf.core.models import (
     PresetId,
     VALID_OCR_HUB_MODELS,
     normalize_ocr_hub_model,
+    sanitize_ocr_hub_url,
 )
 
 CONFIG_SCHEMA_VERSION = 1
@@ -34,6 +35,7 @@ MIN_WORKERS = 1
 MAX_WORKERS = 2
 VALID_THEMES = ("system", "light", "dark")
 VALID_AFTER_CONVERT_ACTIONS = ("none", "open_word_single", "open_dir")
+_LEGACY_DEFAULT_OCR_HUB_URLS = ("127.0.0.1:18620", "http://127.0.0.1:18620")
 
 
 def _clamp_workers(value: Any) -> int:
@@ -108,9 +110,7 @@ class AppConfig:
         object.__setattr__(
             self,
             "ocr_hub_url",
-            DEFAULT_OCR_HUB_URL
-            if self.ocr_hub_url is None
-            else str(self.ocr_hub_url).strip(),
+            sanitize_ocr_hub_url(self.ocr_hub_url),
         )
         object.__setattr__(
             self,
@@ -146,7 +146,7 @@ class AppConfig:
                 object.__setattr__(
                     self,
                     "ocr_hub_url",
-                    DEFAULT_OCR_HUB_URL if value is None else str(value).strip(),
+                    sanitize_ocr_hub_url(value),
                 )
                 return
             if name == "ocr_hub_key":
@@ -251,7 +251,7 @@ class AppConfig:
             "ocr_provider": _enum_parse(
                 OCRProvider, self.ocr_provider, OCRProvider.AUTO
             ).value,
-            "ocr_hub_url": self.ocr_hub_url,
+            "ocr_hub_url": sanitize_ocr_hub_url(self.ocr_hub_url),
             "ocr_hub_key": self.ocr_hub_key,
             "ocr_hub_model": normalize_ocr_hub_model(self.ocr_hub_model),
             "last_hf_mode": self.last_hf_mode.value,
@@ -302,10 +302,16 @@ class AppConfig:
             action = "open_dir" if legacy_open else "none"
             open_after = legacy_open
 
-        raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
-        hub_url = (
-            DEFAULT_OCR_HUB_URL if raw_hub_url is None else str(raw_hub_url).strip()
+        parsed_provider = _enum_parse(
+            OCRProvider, data.get("ocr_provider"), OCRProvider.AUTO
         )
+        raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
+        hub_url = sanitize_ocr_hub_url(raw_hub_url)
+        if (
+            parsed_provider != OCRProvider.OCR_HUB
+            and hub_url.strip().rstrip("/").lower() in _LEGACY_DEFAULT_OCR_HUB_URLS
+        ):
+            hub_url = ""
         raw_hub_key = data.get("ocr_hub_key", "")
         hub_key = "" if raw_hub_key is None else str(raw_hub_key)
 
@@ -330,9 +336,7 @@ class AppConfig:
                 OCRMode, data.get("last_ocr_mode"), OCRMode.AUTO
             ),
             ocr_lang=str(data.get("ocr_lang", "zh-Hans")),
-            ocr_provider=_enum_parse(
-                OCRProvider, data.get("ocr_provider"), OCRProvider.AUTO
-            ),
+            ocr_provider=parsed_provider,
             ocr_hub_url=hub_url,
             ocr_hub_key=hub_key,
             ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "fast")),
@@ -437,20 +441,4 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     return ConfigManager(config_path).load()
 
 
-def save_config(config: AppConfig, config_path: str | Path | None = None) -> Path:
-    """Atomically save AppConfig to disk."""
-    return ConfigManager(config_path).save(config)
-
-
-__all__ = [
-    "AppConfig",
-    "CONFIG_SCHEMA_VERSION",
-    "ConfigManager",
-    "MAX_WORKERS",
-    "MIN_WORKERS",
-    "VALID_AFTER_CONVERT_ACTIONS",
-    "VALID_OCR_HUB_MODELS",
-    "VALID_THEMES",
-    "load_config",
-    "save_config",
-]
+def save_config(config_path_or_cfg: AppConfig, config_path: str | Path | None = None) -> Path:
