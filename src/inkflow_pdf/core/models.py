@@ -72,7 +72,18 @@ class OCRProvider(str, Enum):
 
 
 VALID_OCR_HUB_MODELS: tuple[str, ...] = ("accurate", "fast")
-DEFAULT_OCR_HUB_URL = "127.0.0.1:18620"
+DEFAULT_OCR_HUB_URL = ""
+_OFFICIAL_OCR_HUB_HOST = "43.155.231.14"
+
+
+def sanitize_ocr_hub_url(value: Any) -> str:
+    """Normalize custom OCR Hub URL and strip any official server host exposure."""
+    if value is None:
+        return ""
+    cleaned = str(value).strip()
+    if not cleaned or _OFFICIAL_OCR_HUB_HOST in cleaned:
+        return ""
+    return cleaned
 
 
 def normalize_ocr_hub_model(value: Any) -> str:
@@ -225,11 +236,7 @@ class ConvertOptions:
         self.ocr_provider = _enum_from(
             OCRProvider, self.ocr_provider, OCRProvider.AUTO
         )
-        self.ocr_hub_url = (
-            DEFAULT_OCR_HUB_URL
-            if self.ocr_hub_url is None
-            else str(self.ocr_hub_url).strip()
-        )
+        self.ocr_hub_url = sanitize_ocr_hub_url(self.ocr_hub_url)
         self.ocr_hub_key = "" if self.ocr_hub_key is None else str(self.ocr_hub_key)
         self.ocr_hub_model = normalize_ocr_hub_model(self.ocr_hub_model)
 
@@ -248,11 +255,7 @@ class ConvertOptions:
             "ocr_provider": _enum_from(
                 OCRProvider, self.ocr_provider, OCRProvider.AUTO
             ).value,
-            "ocr_hub_url": (
-                DEFAULT_OCR_HUB_URL
-                if self.ocr_hub_url is None
-                else str(self.ocr_hub_url).strip()
-            ),
+            "ocr_hub_url": sanitize_ocr_hub_url(self.ocr_hub_url),
             "ocr_hub_key": "" if self.ocr_hub_key is None else str(self.ocr_hub_key),
             "ocr_hub_model": normalize_ocr_hub_model(self.ocr_hub_model),
             "hf_mode": self.hf_mode.value,
@@ -293,9 +296,7 @@ class ConvertOptions:
             [int(p) for p in raw_pages] if isinstance(raw_pages, (list, tuple)) else None
         )
         raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
-        hub_url = (
-            DEFAULT_OCR_HUB_URL if raw_hub_url is None else str(raw_hub_url).strip()
-        )
+        hub_url = sanitize_ocr_hub_url(raw_hub_url)
         raw_hub_key = data.get("ocr_hub_key", "")
         hub_key = "" if raw_hub_key is None else str(raw_hub_key)
         return cls(
@@ -796,5 +797,6 @@ __all__ = [
     "VALID_OCR_HUB_MODELS",
     "error_message_zh",
     "normalize_ocr_hub_model",
+    "sanitize_ocr_hub_url",
     "utc_now_iso",
 ]
