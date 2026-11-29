@@ -625,7 +625,7 @@ class ConvertReport:
             "hyperlinks_restored": int(self.hyperlinks_restored),
             "headings_restored": int(self.headings_restored),
             "elapsed_sec": float(self.elapsed_sec),
-            "peak_rss_mb": int(self.peak_rss_mb) if False else float(self.peak_rss_mb),
+            "peak_rss_mb": float(self.peak_rss_mb),
             "output_size_bytes": int(self.output_size_bytes),
             "warnings": [str(w) for w in self.warnings],
             "sanitized": bool(self.sanitized),
