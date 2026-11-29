@@ -441,4 +441,20 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     return ConfigManager(config_path).load()
 
 
-def save_config(config_path_or_cfg: AppConfig, config_path: str | Path | None = None) -> Path:
+def save_config(config: AppConfig, config_path: str | Path | None = None) -> Path:
+    """Atomically save AppConfig to disk."""
+    return ConfigManager(config_path).save(config)
+
+
+__all__ = [
+    "AppConfig",
+    "CONFIG_SCHEMA_VERSION",
+    "ConfigManager",
+    "MAX_WORKERS",
+    "MIN_WORKERS",
+    "VALID_AFTER_CONVERT_ACTIONS",
+    "VALID_OCR_HUB_MODELS",
+    "VALID_THEMES",
+    "load_config",
+    "save_config",
+]
