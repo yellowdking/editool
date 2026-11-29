@@ -1883,7 +1883,7 @@ class PreviewPanel(QWidget):
                 parent=self._warnings_card,
             )
             if pno is not None:
-                card.clicked.connect(lambda p=pno: self._jump_from_warning(p))
+                card.clicked.connect(lambda *_args, p=pno: self._jump_from_warning(p))
             self._warnings_list_lay.addWidget(card)
             self._warning_buttons.append(card)
 

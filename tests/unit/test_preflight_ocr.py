@@ -2133,7 +2133,8 @@ def test_pipeline_220dpi_skips_stroke_enhance_and_auto_offline_fallback(
 
     clear_ocr_hub_probe_cache()
     sentinel_local = NullOCRBackend(reason="local_sentinel")
-    opts_auto_off = _make_ocr_opts(ocr_provider="auto", ocr_hub_url=closed_url)
+    monkeypatch.setenv("EDITOOL_OCR_HUB_URL", closed_url)
+    opts_auto_off = _make_ocr_opts(ocr_provider="auto")
     t0 = time.perf_counter()
     resolved_1 = resolve_ocr_backend(opts_auto_off, fallback_factory=lambda: sentinel_local)
     dt_first = time.perf_counter() - t0
@@ -2145,6 +2146,7 @@ def test_pipeline_220dpi_skips_stroke_enhance_and_auto_offline_fallback(
     dt_cached = time.perf_counter() - t1
     assert resolved_2 is sentinel_local
     assert dt_cached < 0.015, f"Negative cache lookup took {dt_cached:.4f}s"
+    monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
 
     # 2. Verify 220 DPI rendering + 0 calls to enhance_scan_for_ocr + 1x skew check when using OCRHubBackend
     state = _MockOCRHubState(auth_mode="builtin")
@@ -2514,6 +2516,233 @@ def test_v13_subset_book_filter_5line_divider_noncontiguous_merge_and_fused_marg
     assert "第六章 美好生活之后的僵局" in out_paras
     assert "剧照下方的正文段落内容完整保留。" in out_paras
     assert not any("不稳定当下SURVEILLANCE" in t for t in out_paras)
+
+
+def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify v1.3.1 OFFICIAL_OCR_HUB_URL routing, 'fast' official pin, CI 0ms isolation, and WAN timeout tiers."""
+    import inspect
+    import socket as _socket
+
+    from inkflow_pdf.engine.ocr import (
+        AutoFallbackOCRBackend,
+        DEFAULT_OCR_HUB_URL,
+        OCRHubBackend,
+        OFFICIAL_OCR_HUB_URL,
+        clear_ocr_hub_probe_cache,
+        probe_ocr_hub,
+        resolve_ocr_backend,
+    )
+    import inkflow_pdf.engine.ocr.ocr_hub as hub_mod
+
+    assert DEFAULT_OCR_HUB_URL == "127.0.0.1:18620"
+    assert OFFICIAL_OCR_HUB_URL == "43.155.231.14:18620"
+
+    # 1. Verify default timeouts and model tier on OCRHubBackend & probe_ocr_hub
+    b_def = OCRHubBackend()
+    try:
+        assert b_def._model == "fast"
+        assert b_def._client is not None
+        assert b_def._client.connect_timeout == pytest.approx(4.0)
+        assert b_def._client.read_timeout == pytest.approx(60.0)
+    finally:
+        b_def.close()
+
+    sig_probe = inspect.signature(probe_ocr_hub)
+    assert sig_probe.parameters["url"].default == ""
+    assert sig_probe.parameters["timeout"].default == pytest.approx(6.0)
+
+    # 2. _resolve_hub_settings: official/auto ignore custom URL/key & force 'fast' even on legacy 'accurate' config
+    monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
+    monkeypatch.delenv("OCR_HUB_URL", raising=False)
+    monkeypatch.delenv("EDITOOL_OCR_HUB_KEY", raising=False)
+    monkeypatch.delenv("OCR_HUB_API_KEY", raising=False)
+    monkeypatch.delenv("EDITOOL_OCR_HUB_MODEL", raising=False)
+    monkeypatch.delenv("OCR_HUB_MODEL", raising=False)
+
+    saved_custom_opts = _make_ocr_opts(
+        ocr_provider="auto",
+        ocr_hub_url="192.168.10.20:18620",
+        ocr_hub_key="private-custom-key",
+        ocr_hub_model="accurate",
+    )
+    assert hub_mod._resolve_hub_settings(saved_custom_opts) == (
+        "auto",
+        OFFICIAL_OCR_HUB_URL,
+        "",
+        "fast",
+    )
+    assert hub_mod._resolve_hub_settings(
+        _make_ocr_opts(
+            ocr_provider="official",
+            ocr_hub_url="192.168.10.20:18620",
+            ocr_hub_key="private-custom-key",
+            ocr_hub_model="accurate",
+        )
+    ) == ("official", OFFICIAL_OCR_HUB_URL, "", "fast")
+
+    # Explicit EDITOOL_OCR_HUB_MODEL=accurate overrides official model pin
+    monkeypatch.setenv("EDITOOL_OCR_HUB_MODEL", "accurate")
+    assert hub_mod._resolve_hub_settings(saved_custom_opts)[3] == "accurate"
+    monkeypatch.delenv("EDITOOL_OCR_HUB_MODEL", raising=False)
+
+    # Custom / ocr_hub mode uses user's custom URL, key, and model
+    assert hub_mod._resolve_hub_settings(
+        _make_ocr_opts(
+            ocr_provider="custom",
+            ocr_hub_url="192.168.10.20:18620",
+            ocr_hub_key="private-custom-key",
+            ocr_hub_model="accurate",
+        )
+    ) == ("ocr_hub", "192.168.10.20:18620", "private-custom-key", "accurate")
+
+    # 3. CI / Pytest isolation guardrail: 0 outbound sockets, 0ms instant return
+    monkeypatch.delenv("EDITOOL_ALLOW_OFFICIAL_OCR_IN_TESTS", raising=False)
+    sock_calls: list[tuple] = []
+    orig_create_conn = _socket.create_connection
+
+    def _forbid_wan_socket(address, *args, **kwargs):
+        sock_calls.append(address)
+        raise AssertionError(f"Forbidden network socket attempt during isolated test: {address}")
+
+    monkeypatch.setattr(_socket, "create_connection", _forbid_wan_socket)
+
+    sentinel_fb = NullOCRBackend(reason="isolated_local_fb")
+    t0 = time.perf_counter()
+    res_auto_iso = resolve_ocr_backend(
+        _make_ocr_opts(ocr_provider="auto"),
+        fallback_factory=lambda: sentinel_fb,
+    )
+    assert res_auto_iso is sentinel_fb
+    assert (time.perf_counter() - t0) < 0.02
+    assert sock_calls == []
+
+    res_off_iso = resolve_ocr_backend(_make_ocr_opts(ocr_provider="official"))
+    assert isinstance(res_off_iso, NullOCRBackend)
+    assert res_off_iso.unavailable_reason() == "OCR Hub 不可用（未连接）"
+    assert sock_calls == []
+
+    pr_empty_iso = probe_ocr_hub("")
+    assert not pr_empty_iso.ok and pr_empty_iso.message == "未连接"
+    pr_off_iso = probe_ocr_hub(OFFICIAL_OCR_HUB_URL)
+    assert not pr_off_iso.ok and pr_off_iso.message == "未连接"
+    assert sock_calls == []
+
+    # Also verify GITHUB_ACTIONS=="true" triggers isolation when PYTEST_CURRENT_TEST is absent
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert hub_mod._is_test_or_ci_isolated() is True
+    assert probe_ocr_hub("").message == "未连接"
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    assert hub_mod._is_test_or_ci_isolated() is False
+
+    # Restore socket.create_connection for mock loopback tests
+    monkeypatch.setattr(_socket, "create_connection", orig_create_conn)
+
+    # 4. Loopback vs WAN timeout tiering & non-isolated official probe routing
+    assert hub_mod._is_loopback_host("127.0.0.1") is True
+    assert hub_mod._is_loopback_host("localhost") is True
+    assert hub_mod._is_loopback_host("::1") is True
+    assert hub_mod._is_loopback_host("43.155.231.14") is False
+    assert hub_mod._is_loopback_host("10.0.0.8") is False
+    assert hub_mod._is_loopback_host("ocr.example.com") is False
+
+    # Test probe_ocr_hub("") in non-isolated desktop runtime -> routes to OFFICIAL_OCR_HUB_URL with (3.5s, 6.0s)
+    captured_probes: list[tuple[str, str, float, float]] = []
+
+    class _FakeProbeClient:
+        def __init__(self, url: str, *, api_key: str = "", connect_timeout: float = 4.0, read_timeout: float = 60.0, **_kw) -> None:
+            self.base_url = f"http://{url}"
+            self.api_key = api_key
+            captured_probes.append((url, api_key, connect_timeout, read_timeout))
+
+        def request_signed(self, *_a, **_kw):
+            return 200, "application/json", b'{"object":"list","version":"0.4.0","data":[]}'
+
+        def close(self) -> None:
+            return None
+
+    orig_client_cls = hub_mod._OHPSessionClient
+    monkeypatch.setattr(hub_mod, "_OHPSessionClient", _FakeProbeClient)
+    pr_live_sim = probe_ocr_hub("")
+    assert pr_live_sim.ok is True
+    assert pr_live_sim.version == "0.4.0"
+    assert captured_probes == [(OFFICIAL_OCR_HUB_URL, "", 3.5, 6.0)]
+    monkeypatch.setattr(hub_mod, "_OHPSessionClient", orig_client_cls)
+
+    # Test WAN auto probe skips check_liveness (/health) and uses (1.8s, 2.5s) + 15s negative cache
+    clear_ocr_hub_probe_cache()
+    liveness_calls: list[tuple[float, float]] = []
+    ready_calls: list[tuple[float | None, float]] = []
+    wan_should_succeed = False
+
+    def _spy_liveness(self, *, connect_timeout: float = 0.45, read_timeout: float = 0.45) -> bool:
+        liveness_calls.append((connect_timeout, read_timeout))
+        return True
+
+    def _spy_probe_ready(
+        self,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float = 5.0,
+        force_handshake: bool = False,
+    ) -> bool:
+        ready_calls.append((connect_timeout, read_timeout))
+        return wan_should_succeed
+
+    monkeypatch.setattr(hub_mod._OHPSessionClient, "check_liveness", _spy_liveness)
+    monkeypatch.setattr(OCRHubBackend, "_probe_ready", _spy_probe_ready)
+
+    # First WAN failure -> skips liveness, probes ready(1.8, 2.5), caches negative entry
+    r_wan_fail = resolve_ocr_backend(
+        _make_ocr_opts(ocr_provider="auto"),
+        fallback_factory=lambda: sentinel_fb,
+    )
+    assert r_wan_fail is sentinel_fb
+    assert liveness_calls == []
+    assert ready_calls == [(1.8, 2.5)]
+
+    # Second WAN call within 15s -> hits negative cache in 0ms without calling _probe_ready again
+    r_wan_cached = resolve_ocr_backend(
+        _make_ocr_opts(ocr_provider="auto"),
+        fallback_factory=lambda: sentinel_fb,
+    )
+    assert r_wan_cached is sentinel_fb
+    assert ready_calls == [(1.8, 2.5)]
+
+    # Clear cache & simulate WAN success -> returns AutoFallbackOCRBackend wrapping 'fast' official hub
+    clear_ocr_hub_probe_cache()
+    ready_calls.clear()
+    wan_should_succeed = True
+    r_wan_ok = resolve_ocr_backend(
+        _make_ocr_opts(ocr_provider="auto", ocr_hub_model="accurate"),
+        fallback_factory=lambda: sentinel_fb,
+    )
+    try:
+        assert isinstance(r_wan_ok, AutoFallbackOCRBackend)
+        assert r_wan_ok._hub._model == "fast"
+        assert liveness_calls == []
+        assert ready_calls == [(1.8, 2.5)]
+    finally:
+        r_wan_ok.close()
+
+    # Loopback auto probe -> calls check_liveness(0.35, 0.45) + _probe_ready(0.35, 0.45)
+    clear_ocr_hub_probe_cache()
+    liveness_calls.clear()
+    ready_calls.clear()
+    monkeypatch.setenv("EDITOOL_OCR_HUB_URL", "127.0.0.1:18620")
+    r_loop_ok = resolve_ocr_backend(
+        _make_ocr_opts(ocr_provider="auto"),
+        fallback_factory=lambda: sentinel_fb,
+    )
+    try:
+        assert isinstance(r_loop_ok, AutoFallbackOCRBackend)
+        assert liveness_calls == [(0.35, 0.45)]
+        assert ready_calls == [(0.35, 0.45)]
+    finally:
+        r_loop_ok.close()
+
 
 
 

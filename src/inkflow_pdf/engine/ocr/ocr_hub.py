@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OCR_HUB_PORT = 18620
 DEFAULT_OCR_HUB_URL = f"127.0.0.1:{DEFAULT_OCR_HUB_PORT}"
+OFFICIAL_OCR_HUB_URL = "43.155.231.14:18620"
 OHP_VERSION = "OHP-v1"
 OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
 CLIENT_NAME = "ocr-hub-sdk/1"
@@ -337,8 +338,8 @@ class _KeepAliveTransport:
         *,
         body: bytes = b"",
         headers: dict[str, str] | None = None,
-        connect_timeout: float = 3.0,
-        read_timeout: float = 45.0,
+        connect_timeout: float = 4.0,
+        read_timeout: float = 60.0,
     ) -> tuple[int, str, bytes]:
         """Send an HTTP/1.1 request over Keep-Alive, reconnecting once if socket dropped."""
         target = wire_path if wire_path.startswith("/") else f"/{wire_path}"
@@ -449,8 +450,8 @@ class _OHPSessionClient:
         url: str,
         *,
         api_key: str = "",
-        connect_timeout: float = 3.0,
-        read_timeout: float = 45.0,
+        connect_timeout: float = 4.0,
+        read_timeout: float = 60.0,
         backoff_schedule: Sequence[float] = _DEFAULT_429_BACKOFF,
         cancel_event: threading.Event | None = None,
     ) -> None:
@@ -772,14 +773,14 @@ class OCRHubBackend(OCRBackend):
         url: str = DEFAULT_OCR_HUB_URL,
         *,
         api_key: str = "",
-        model: str = "accurate",
-        connect_timeout: float = 3.0,
-        read_timeout: float = 45.0,
+        model: str = "fast",
+        connect_timeout: float = 4.0,
+        read_timeout: float = 60.0,
         backoff_schedule: Sequence[float] = _DEFAULT_429_BACKOFF,
         cancel_event: threading.Event | None = None,
     ) -> None:
         self._raw_url = url
-        self._model = "fast" if str(model or "").strip().lower() == "fast" else "accurate"
+        self._model = "accurate" if str(model or "").strip().lower() == "accurate" else "fast"
         self._lock = threading.RLock()
         self._closed = False
         self._probed = False
@@ -1114,28 +1115,82 @@ class AutoFallbackOCRBackend(OCRBackend):
         self._hub.close()
 
 
+def _env_hub_url() -> str:
+    return (
+        os.environ.get("EDITOOL_OCR_HUB_URL")
+        or os.environ.get("OCR_HUB_URL")
+        or ""
+    ).strip()
+
+
+def _is_test_or_ci_isolated() -> bool:
+    """Return True inside pytest or GitHub Actions unless explicitly opted into official OCR."""
+    allow = os.environ.get("EDITOOL_ALLOW_OFFICIAL_OCR_IN_TESTS", "").strip().lower()
+    if allow in ("1", "true", "yes"):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return True
+    return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True if ``host`` resolves to a local loopback address."""
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(h).is_loopback
+    return False
+
+
 def probe_ocr_hub(
-    url: str,
+    url: str = "",
     api_key: str = "",
-    timeout: float = 5.0,
+    timeout: float = 6.0,
 ) -> OCRHubProbeResult:
     """Test OCR Hub connectivity & authentication via fresh handshake + signed ``GET /v1/models``.
 
+    When ``url == ""`` (empty string), probes ``EDITOOL_OCR_HUB_URL`` or ``OFFICIAL_OCR_HUB_URL``.
     Returns concise UI-ready status strings: ``f"已连通 {ms}ms"`` on success, or one of
     ``"未连接" | "连接超时" | "认证失败" | "禁止访问" | "请求受限" | "地址无效" | "服务异常"``.
     """
+    env_url = _env_hub_url()
+    if url is None or url == "":
+        if not env_url and _is_test_or_ci_isolated():
+            return OCRHubProbeResult(ok=False, latency_ms=0, message="未连接", version="")
+        target_url = env_url or OFFICIAL_OCR_HUB_URL
+        if env_url and not api_key:
+            api_key = (
+                os.environ.get("EDITOOL_OCR_HUB_KEY")
+                or os.environ.get("OCR_HUB_API_KEY")
+                or ""
+            ).strip()
+    else:
+        target_url = url
+
     try:
-        parse_ocr_hub_endpoint(url)
+        _, _, _, _, base_url = parse_ocr_hub_endpoint(target_url)
     except ValueError:
         return OCRHubProbeResult(ok=False, latency_ms=0, message="地址无效", version="")
 
-    eff_timeout = max(0.2, float(timeout or 5.0))
-    cto = min(3.0, eff_timeout)
+    _, _, _, _, official_base_url = parse_ocr_hub_endpoint(OFFICIAL_OCR_HUB_URL)
+    if base_url == official_base_url and _is_test_or_ci_isolated():
+        env_base = ""
+        if env_url:
+            with contextlib.suppress(ValueError):
+                env_base = parse_ocr_hub_endpoint(env_url)[4]
+        if env_base != official_base_url:
+            return OCRHubProbeResult(ok=False, latency_ms=0, message="未连接", version="")
+
+    eff_timeout = max(0.2, float(timeout or 6.0))
+    cto = min(3.5, eff_timeout)
     t0 = time.perf_counter()
     client: _OHPSessionClient | None = None
     try:
         client = _OHPSessionClient(
-            url,
+            target_url,
             api_key=api_key,
             connect_timeout=cto,
             read_timeout=eff_timeout,
@@ -1184,36 +1239,66 @@ def _resolve_hub_settings(options: Any) -> tuple[str, str, str, str]:
     p_str = str(raw_provider or "auto").strip().lower()
     if p_str in ("local", "winrt", "offline"):
         provider = "local"
-    elif p_str in ("ocr_hub", "ocrhub", "hub", "remote"):
+    elif p_str == "official":
+        provider = "official"
+    elif p_str in ("ocr_hub", "ocrhub", "hub", "remote", "custom"):
         provider = "ocr_hub"
     else:
         provider = "auto"
 
-    opt_url = str(getattr(options, "ocr_hub_url", "") or "").strip() if options is not None else ""
-    env_url = (
-        os.environ.get("EDITOOL_OCR_HUB_URL")
-        or os.environ.get("OCR_HUB_URL")
+    env_url = _env_hub_url()
+    env_key = (
+        os.environ.get("EDITOOL_OCR_HUB_KEY")
+        or os.environ.get("OCR_HUB_API_KEY")
         or ""
     ).strip()
+    env_model = (
+        os.environ.get("EDITOOL_OCR_HUB_MODEL")
+        or os.environ.get("OCR_HUB_MODEL")
+        or ""
+    ).strip().lower()
+
+    if provider in ("auto", "official"):
+        eff_url = env_url or OFFICIAL_OCR_HUB_URL
+        eff_key = env_key if env_url else ""
+        if not env_url:
+            explicit_official_model = (
+                os.environ.get("EDITOOL_OCR_HUB_MODEL") or ""
+            ).strip().lower()
+            eff_model = "accurate" if explicit_official_model == "accurate" else "fast"
+        elif env_model in ("accurate", "fast"):
+            eff_model = env_model
+        else:
+            raw_model = (
+                getattr(options, "ocr_hub_model", "fast") if options is not None else "fast"
+            )
+            if hasattr(raw_model, "value"):
+                raw_model = raw_model.value
+            eff_model = (
+                "accurate" if str(raw_model or "").strip().lower() == "accurate" else "fast"
+            )
+        return provider, eff_url, eff_key, eff_model
+
+    opt_url = str(getattr(options, "ocr_hub_url", "") or "").strip() if options is not None else ""
     if not opt_url or (opt_url == DEFAULT_OCR_HUB_URL and env_url):
         eff_url = env_url or opt_url or DEFAULT_OCR_HUB_URL
     else:
         eff_url = opt_url
 
     opt_key = str(getattr(options, "ocr_hub_key", "") or "").strip() if options is not None else ""
-    env_key = (
-        os.environ.get("EDITOOL_OCR_HUB_KEY")
-        or os.environ.get("OCR_HUB_API_KEY")
-        or ""
-    ).strip()
     eff_key = opt_key or env_key
 
-    raw_model = (
-        getattr(options, "ocr_hub_model", "accurate") if options is not None else "accurate"
-    )
-    if hasattr(raw_model, "value"):
-        raw_model = raw_model.value
-    eff_model = "fast" if str(raw_model or "").strip().lower() == "fast" else "accurate"
+    if env_model in ("accurate", "fast"):
+        eff_model = env_model
+    else:
+        raw_model = (
+            getattr(options, "ocr_hub_model", "fast") if options is not None else "fast"
+        )
+        if hasattr(raw_model, "value"):
+            raw_model = raw_model.value
+        eff_model = (
+            "accurate" if str(raw_model or "").strip().lower() == "accurate" else "fast"
+        )
 
     return provider, eff_url, eff_key, eff_model
 
@@ -1224,11 +1309,27 @@ def resolve_ocr_backend(
     cancel_event: threading.Event | None = None,
     fallback_factory: Callable[[], OCRBackend] = get_default_ocr_backend,
 ) -> OCRBackend:
-    """Resolve the active OCR backend for ``options`` (``auto`` / ``ocr_hub`` / ``local``)."""
+    """Resolve the active OCR backend for ``options`` (``auto`` / ``official`` / ``ocr_hub`` / ``local``)."""
     provider, eff_url, eff_key, eff_model = _resolve_hub_settings(options)
 
     if provider == "local":
         return fallback_factory()
+
+    env_url = _env_hub_url()
+    if provider == "official":
+        if not env_url and _is_test_or_ci_isolated():
+            return NullOCRBackend(reason="OCR Hub 不可用（未连接）")
+        hub_off = OCRHubBackend(
+            eff_url,
+            api_key=eff_key,
+            model=eff_model,
+            cancel_event=cancel_event,
+        )
+        if hub_off.is_available():
+            return hub_off
+        reason = hub_off.unavailable_reason() or "OCR Hub 不可用（未连接）"
+        hub_off.close()
+        return NullOCRBackend(reason=reason)
 
     if provider == "ocr_hub":
         hub = OCRHubBackend(
@@ -1243,9 +1344,13 @@ def resolve_ocr_backend(
         hub.close()
         return NullOCRBackend(reason=reason)
 
-    # provider == "auto": fast <0.5s sniff with 15s offline negative TTL cache
+    # provider == "auto": 0ms test/CI isolation without explicit env_url;
+    # <0.5s loopback sniff or 1-step WAN handshake+models probe with 15s negative TTL cache
+    if not env_url and _is_test_or_ci_isolated():
+        return fallback_factory()
+
     try:
-        _, _, _, _, base_url = parse_ocr_hub_endpoint(eff_url)
+        _, host, _, _, base_url = parse_ocr_hub_endpoint(eff_url)
     except ValueError:
         return fallback_factory()
 
@@ -1261,8 +1366,21 @@ def resolve_ocr_backend(
     )
     try:
         assert hub_auto._client is not None
-        alive = hub_auto._client.check_liveness(connect_timeout=0.30, read_timeout=0.35)
-        if alive and hub_auto._probe_ready(connect_timeout=0.30, read_timeout=0.45):
+        if _is_loopback_host(host):
+            alive = hub_auto._client.check_liveness(
+                connect_timeout=0.35,
+                read_timeout=0.45,
+            )
+            ready = alive and hub_auto._probe_ready(
+                connect_timeout=0.35,
+                read_timeout=0.45,
+            )
+        else:
+            ready = hub_auto._probe_ready(
+                connect_timeout=1.8,
+                read_timeout=2.5,
+            )
+        if ready:
             return AutoFallbackOCRBackend(
                 hub_auto,
                 fallback_factory=fallback_factory,
@@ -1282,6 +1400,7 @@ __all__ = [
     "DEFAULT_OCR_HUB_PORT",
     "DEFAULT_OCR_HUB_URL",
     "OCRHubBackend",
+    "OFFICIAL_OCR_HUB_URL",
     "OHP_PROTOCOL_KEY",
     "OHP_VERSION",
     "clear_ocr_hub_probe_cache",

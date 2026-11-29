@@ -174,27 +174,53 @@ def probe_winrt_ocr_status() -> OcrStatusInfo:
         )
 
 
-def probe_ocr_hub(url: str, api_key: str = "", timeout: float = 5.0) -> Any:
+def probe_ocr_hub(url: str = "", api_key: str = "", timeout: float = 6.0) -> Any:
     """Invoke ``inkflow_pdf.engine.ocr.probe_ocr_hub`` with graceful fallback."""
     cleaned = str(url or "").strip()
-    if not cleaned:
-        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="地址无效")
 
+    ocr_mod: Any = None
+    hub_mod: Any = None
+    fn: Any = None
     try:
-        from inkflow_pdf.engine import ocr as ocr_mod
+        from inkflow_pdf.engine import ocr as _ocr_mod
 
+        ocr_mod = _ocr_mod
         fn = getattr(ocr_mod, "probe_ocr_hub", None)
-        if fn is None:
+        if fn is None or not cleaned:
             try:
-                from inkflow_pdf.engine.ocr import ocr_hub as hub_mod  # type: ignore[import-not-found]
+                from inkflow_pdf.engine.ocr import ocr_hub as _hub_mod  # type: ignore[import-not-found]
 
-                fn = getattr(hub_mod, "probe_ocr_hub", None)
+                hub_mod = _hub_mod
+                if fn is None:
+                    fn = getattr(hub_mod, "probe_ocr_hub", None)
             except Exception:
-                fn = None
-        if callable(fn):
-            return fn(cleaned, api_key=api_key, timeout=timeout)
+                hub_mod = None
     except Exception:
         return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+    if not cleaned:
+        official_target = str(
+            os.environ.get("EDITOOL_OCR_HUB_URL")
+            or os.environ.get("OCR_HUB_URL")
+            or getattr(ocr_mod, "OFFICIAL_OCR_HUB_URL", "")
+            or getattr(hub_mod, "OFFICIAL_OCR_HUB_URL", "")
+            or ""
+        ).strip()
+        if callable(fn):
+            fn_mod = str(getattr(fn, "__module__", "") or "")
+            if not official_target and fn_mod.startswith("inkflow_pdf.engine.ocr"):
+                return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+            try:
+                return fn(official_target, api_key=api_key, timeout=timeout)
+            except Exception:
+                return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+    if callable(fn):
+        try:
+            return fn(cleaned, api_key=api_key, timeout=timeout)
+        except Exception:
+            return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
 
     if "://" in cleaned:
         scheme, _, rest = cleaned.partition("://")
@@ -272,12 +298,14 @@ def _normalize_provider_key(raw: Any) -> str:
     s = str(val or "auto").strip().lower()
     if s == "winrt":
         return "local"
-    return s if s in ("auto", "ocr_hub", "local") else "auto"
+    if s == "custom":
+        return "ocr_hub"
+    return s if s in ("auto", "official", "ocr_hub", "local") else "auto"
 
 
 def _normalize_hub_model(raw: Any) -> str:
-    s = str(raw or "accurate").strip().lower()
-    return s if s in ("accurate", "fast") else "accurate"
+    s = str(raw or "fast").strip().lower()
+    return s if s in ("accurate", "fast") else "fast"
 
 
 class SettingsPage(QWidget):
@@ -428,7 +456,7 @@ class SettingsPage(QWidget):
         dir_row.setSpacing(8)
         self._out_dir_edit = QLineEdit(card)
         self._out_dir_edit.setPlaceholderText("默认与源文件同目录")
-        self._out_dir_edit.editingFinished.connect(self._save_from_controls)
+        self._out_dir_edit.editingFinished.connect(self._on_control_changed)
         dir_row.addWidget(self._out_dir_edit, 1)
 
         self._browse_dir_btn = QPushButton("选择目录", card)
@@ -450,7 +478,7 @@ class SettingsPage(QWidget):
         self._conflict_combo.addItem("自动重命名", ConflictPolicy.AUTO_RENAME.value)
         self._conflict_combo.addItem("覆盖已有文件", ConflictPolicy.OVERWRITE.value)
         self._conflict_combo.addItem("跳过已有文件", ConflictPolicy.SKIP.value)
-        self._conflict_combo.currentIndexChanged.connect(self._save_from_controls)
+        self._conflict_combo.currentIndexChanged.connect(self._on_control_changed)
         grid.addWidget(lbl_conflict, 2, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self._conflict_combo, 2, 1)
 
@@ -466,7 +494,7 @@ class SettingsPage(QWidget):
             theme=self._tokens,
             parent=card,
         )
-        self._mode_segment.current_changed.connect(self._save_from_controls)
+        self._mode_segment.current_changed.connect(self._on_control_changed)
         grid.addWidget(lbl_mode, 3, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self._mode_segment, 3, 1)
 
@@ -532,13 +560,14 @@ class SettingsPage(QWidget):
         grid.setColumnMinimumWidth(0, 118)
         grid.setColumnStretch(1, 1)
 
-        # Row 0: OCR provider selector
+        # Row 0: OCR provider selector (4-state minimalist controls)
         self._lbl_ocr_provider = QLabel("识别引擎", card)
         self._lbl_ocr_provider.setProperty("role", "subtitle")
         self._ocr_provider_segment = SegmentedControl(
             [
                 ("auto", "自动"),
-                ("ocr_hub", "OCR Hub"),
+                ("official", "官方服务"),
+                ("ocr_hub", "自定义"),
                 ("local", "本地离线"),
             ],
             current="auto",
@@ -549,70 +578,68 @@ class SettingsPage(QWidget):
         grid.addWidget(self._lbl_ocr_provider, 0, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self._ocr_provider_segment, 0, 1)
 
-        # Row 1: OCR Hub endpoint + async connectivity test
-        self._lbl_ocr_hub_url = QLabel("服务地址", card)
+        # Row 1: Official node label OR custom endpoint + async connectivity test
+        self._lbl_ocr_hub_url = QLabel("服务节点", card)
         self._lbl_ocr_hub_url.setProperty("role", "subtitle")
         hub_url_row = QHBoxLayout()
         hub_url_row.setContentsMargins(0, 0, 0, 0)
         hub_url_row.setSpacing(8)
 
+        self._ocr_official_lbl = QLabel("官方默认", card)
+        self._ocr_official_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        hub_url_row.addWidget(self._ocr_official_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._ocr_hub_url_edit = QLineEdit(card)
         self._ocr_hub_url_edit.setPlaceholderText(DEFAULT_OCR_HUB_URL)
-        self._ocr_hub_url_edit.editingFinished.connect(self._save_from_controls)
+        self._ocr_hub_url_edit.editingFinished.connect(self._on_control_changed)
         hub_url_row.addWidget(self._ocr_hub_url_edit, 1)
 
         self._ocr_hub_test_btn = QPushButton("测试", card)
         self._ocr_hub_test_btn.setProperty("size", "sm")
         self._ocr_hub_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ocr_hub_test_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._ocr_hub_test_btn.clicked.connect(self.test_ocr_hub)
+        self._ocr_hub_test_btn.clicked.connect(self._on_ocr_hub_test_clicked)
         hub_url_row.addWidget(self._ocr_hub_test_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._ocr_hub_status_badge = StatusBadge("", tone="neutral", parent=card)
         self._ocr_hub_status_badge.setVisible(False)
         hub_url_row.addWidget(self._ocr_hub_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        self._ocr_official_spacer = QWidget(card)
+        self._ocr_official_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._ocr_official_spacer.setFixedHeight(1)
+        self._ocr_official_spacer.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        hub_url_row.addWidget(self._ocr_official_spacer, 1)
+
         grid.addWidget(self._lbl_ocr_hub_url, 1, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addLayout(hub_url_row, 1, 1)
 
-        # Row 2: OCR Hub access key
+        # Row 2: Custom OCR Hub access key (strictly hidden on auto/official/local)
         self._lbl_ocr_hub_key = QLabel("访问密钥", card)
         self._lbl_ocr_hub_key.setProperty("role", "subtitle")
         self._ocr_hub_key_edit = QLineEdit(card)
         self._ocr_hub_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._ocr_hub_key_edit.setPlaceholderText("选填")
-        self._ocr_hub_key_edit.editingFinished.connect(self._save_from_controls)
+        self._ocr_hub_key_edit.editingFinished.connect(self._on_control_changed)
         grid.addWidget(self._lbl_ocr_hub_key, 2, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self._ocr_hub_key_edit, 2, 1)
 
-        # Row 3: OCR Hub model precision
-        self._lbl_ocr_hub_model = QLabel("识别精度", card)
-        self._lbl_ocr_hub_model.setProperty("role", "subtitle")
-        self._ocr_hub_model_segment = SegmentedControl(
-            [
-                ("accurate", "高精度"),
-                ("fast", "标准"),
-            ],
-            current="accurate",
-            theme=self._tokens,
-            parent=card,
-        )
-        self._ocr_hub_model_segment.current_changed.connect(self._on_ocr_hub_model_changed)
-        grid.addWidget(self._lbl_ocr_hub_model, 3, 0, Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self._ocr_hub_model_segment, 3, 1)
-
-        # Row 4: Preferred local language selector
+        # Row 3: Preferred local language selector
         self._lbl_ocr_lang = QLabel("识别语种", card)
         self._lbl_ocr_lang.setProperty("role", "subtitle")
         self._ocr_lang_combo = QComboBox(card)
         self._ocr_lang_combo.addItem("简体中文", "zh-Hans")
         self._ocr_lang_combo.addItem("繁体中文", "zh-Hant")
         self._ocr_lang_combo.addItem("英语", "en-US")
-        self._ocr_lang_combo.currentIndexChanged.connect(self._save_from_controls)
-        grid.addWidget(self._lbl_ocr_lang, 4, 0, Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self._ocr_lang_combo, 4, 1)
+        self._ocr_lang_combo.currentIndexChanged.connect(self._on_control_changed)
+        grid.addWidget(self._lbl_ocr_lang, 3, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_lang_combo, 3, 1)
 
-        # Row 5: Local status badge + recheck button
+        # Row 4: Local status badge + recheck button
         self._lbl_ocr_local = QLabel("本地状态", card)
         self._lbl_ocr_local.setProperty("role", "subtitle")
         status_row = QHBoxLayout()
@@ -633,11 +660,11 @@ class SettingsPage(QWidget):
         self._ocr_recheck_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
         self._ocr_recheck_btn.setIconSize(QSize(13, 13))
-        self._ocr_recheck_btn.clicked.connect(self.refresh_ocr_status)
+        self._ocr_recheck_btn.clicked.connect(self._on_ocr_recheck_clicked)
         status_row.addWidget(self._ocr_recheck_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        grid.addWidget(self._lbl_ocr_local, 5, 0, Qt.AlignmentFlag.AlignVCenter)
-        grid.addLayout(status_row, 5, 1)
+        grid.addWidget(self._lbl_ocr_local, 4, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addLayout(status_row, 4, 1)
 
         card.add_layout(grid)
 
@@ -753,9 +780,7 @@ class SettingsPage(QWidget):
     # ------------------------------------------------------------------
 
     def _hydrate_ocr_fields_fallback(self, cfg: AppConfig) -> None:
-        """Compat shim when ``AppConfig`` has not yet defined ``ocr_provider``."""
-        if hasattr(cfg, "ocr_provider"):
-            return
+        """Compat shim when ``AppConfig`` has not yet defined ``ocr_provider`` or ``OFFICIAL``."""
         raw_disk: dict[str, Any] = {}
         try:
             if self._config_manager.path.is_file():
@@ -765,18 +790,32 @@ class SettingsPage(QWidget):
         except (OSError, ValueError, json.JSONDecodeError):
             raw_disk = {}
 
-        setattr(cfg, "ocr_provider", _normalize_provider_key(raw_disk.get("ocr_provider", "auto")))
-        setattr(cfg, "ocr_hub_url", str(raw_disk.get("ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL))
-        setattr(cfg, "ocr_hub_key", str(raw_disk.get("ocr_hub_key", "") or ""))
-        setattr(cfg, "ocr_hub_model", _normalize_hub_model(raw_disk.get("ocr_hub_model", "accurate")))
+        if not hasattr(cfg, "ocr_provider"):
+            setattr(cfg, "ocr_provider", _normalize_provider_key(raw_disk.get("ocr_provider", "auto")))
+            setattr(cfg, "ocr_hub_url", str(raw_disk.get("ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL))
+            setattr(cfg, "ocr_hub_key", str(raw_disk.get("ocr_hub_key", "") or ""))
+            setattr(cfg, "ocr_hub_model", _normalize_hub_model(raw_disk.get("ocr_hub_model", "fast")))
+            return
 
-    def _persist_ocr_fields_fallback(self, cfg: AppConfig) -> None:
-        """Persist OCR Hub keys into ``config.json`` even before ``AppConfig.to_dict`` upgrade."""
+        ocr_provider_cls = getattr(core_models, "OCRProvider", None)
+        if ocr_provider_cls is not None and getattr(ocr_provider_cls, "OFFICIAL", None) is None:
+            disk_prov = _normalize_provider_key(raw_disk.get("ocr_provider", ""))
+            if disk_prov == "official":
+                object.__setattr__(cfg, "_ui_ocr_provider_override", "official")
+
+    def _persist_ocr_fields_fallback(self, cfg: AppConfig, provider_key: str) -> None:
+        """Persist OCR Hub keys into ``config.json`` even before ``AppConfig`` ``OFFICIAL`` upgrade."""
         try:
             serialized = cfg.to_dict()
         except Exception:
             return
-        if "ocr_provider" in serialized:
+        ocr_provider_cls = getattr(core_models, "OCRProvider", None)
+        needs_official_shim = (
+            provider_key == "official"
+            and ocr_provider_cls is not None
+            and getattr(ocr_provider_cls, "OFFICIAL", None) is None
+        )
+        if "ocr_provider" in serialized and not needs_official_shim:
             return
         try:
             path = self._config_manager.path
@@ -785,10 +824,10 @@ class SettingsPage(QWidget):
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     data = loaded
-            data["ocr_provider"] = _normalize_provider_key(getattr(cfg, "ocr_provider", "auto"))
+            data["ocr_provider"] = provider_key
             data["ocr_hub_url"] = str(getattr(cfg, "ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL)
             data["ocr_hub_key"] = str(getattr(cfg, "ocr_hub_key", "") or "")
-            data["ocr_hub_model"] = _normalize_hub_model(getattr(cfg, "ocr_hub_model", "accurate"))
+            data["ocr_hub_model"] = _normalize_hub_model(getattr(cfg, "ocr_hub_model", "fast"))
 
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.parent / f"~inkflow_cfg_{uuid.uuid4().hex[:8]}.tmp"
@@ -818,16 +857,18 @@ class SettingsPage(QWidget):
 
             self._workers_segment.set_current_key(str(cfg.max_workers), emit=False)
 
-            provider_key = _normalize_provider_key(getattr(cfg, "ocr_provider", "auto"))
+            raw_prov = getattr(cfg, "_ui_ocr_provider_override", None) or getattr(
+                cfg, "ocr_provider", "auto"
+            )
+            provider_key = _normalize_provider_key(raw_prov)
             self._ocr_provider_segment.set_current_key(provider_key, emit=False)
 
             hub_url = str(getattr(cfg, "ocr_hub_url", DEFAULT_OCR_HUB_URL) or "")
             self._ocr_hub_url_edit.setText(hub_url)
             self._ocr_hub_key_edit.setText(str(getattr(cfg, "ocr_hub_key", "") or ""))
-            hub_model = _normalize_hub_model(getattr(cfg, "ocr_hub_model", "accurate"))
-            self._ocr_hub_model_segment.set_current_key(hub_model, emit=False)
 
             self._set_combo_by_data(self._ocr_lang_combo, cfg.ocr_lang)
+            self._clear_hub_probe_badge()
             self._sync_ocr_provider_visibility(provider_key)
         finally:
             self._loading = False
@@ -880,29 +921,44 @@ class SettingsPage(QWidget):
         """Toggle between standard local mode and portable mode."""
         return self.apply_portable_mode(not is_portable_mode())
 
+    def _clear_hub_probe_badge(self) -> None:
+        self._hub_probe_seq += 1
+        self._ocr_hub_test_btn.setEnabled(True)
+        self._ocr_hub_status_badge.set_badge("", tone="neutral")
+        self._ocr_hub_status_badge.setVisible(False)
+
     def _is_hub_rows_visible(self) -> bool:
-        return self._ocr_provider_segment.current_key() in ("auto", "ocr_hub")
+        return _normalize_provider_key(self._ocr_provider_segment.current_key()) in (
+            "auto",
+            "official",
+            "ocr_hub",
+        )
 
     def _is_local_rows_visible(self) -> bool:
-        return self._ocr_provider_segment.current_key() in ("auto", "local")
+        return _normalize_provider_key(self._ocr_provider_segment.current_key()) in (
+            "auto",
+            "local",
+        )
 
     def _sync_ocr_provider_visibility(self, provider_key: str) -> None:
         key = _normalize_provider_key(provider_key)
-        show_hub = key in ("auto", "ocr_hub")
+        show_official_node = key in ("auto", "official")
+        show_custom_hub = key == "ocr_hub"
+        show_hub_row = show_official_node or show_custom_hub
         show_local = key in ("auto", "local")
 
-        for w in (
-            self._lbl_ocr_hub_url,
-            self._ocr_hub_url_edit,
-            self._ocr_hub_test_btn,
-            self._lbl_ocr_hub_key,
-            self._ocr_hub_key_edit,
-            self._lbl_ocr_hub_model,
-            self._ocr_hub_model_segment,
-        ):
-            w.setVisible(show_hub)
+        self._lbl_ocr_hub_url.setText("服务地址" if show_custom_hub else "服务节点")
+        self._lbl_ocr_hub_url.setVisible(show_hub_row)
+        self._ocr_official_lbl.setVisible(show_official_node)
+        self._ocr_official_spacer.setVisible(show_official_node)
+        self._ocr_hub_url_edit.setVisible(show_custom_hub)
+        self._ocr_hub_test_btn.setVisible(show_hub_row)
+        self._ocr_hub_status_badge.setVisible(
+            show_hub_row and bool(self._ocr_hub_status_badge.text())
+        )
 
-        self._ocr_hub_status_badge.setVisible(show_hub and bool(self._ocr_hub_status_badge.text()))
+        self._lbl_ocr_hub_key.setVisible(show_custom_hub)
+        self._ocr_hub_key_edit.setVisible(show_custom_hub)
 
         for w in (
             self._lbl_ocr_lang,
@@ -926,9 +982,14 @@ class SettingsPage(QWidget):
         if not self._loading:
             self._save_from_controls()
 
-        raw_input = self._ocr_hub_url_edit.text().strip()
-        target_url = raw_input if raw_input else DEFAULT_OCR_HUB_URL
-        api_key = self._ocr_hub_key_edit.text()
+        provider_key = _normalize_provider_key(self._ocr_provider_segment.current_key())
+        if provider_key == "ocr_hub":
+            raw_input = self._ocr_hub_url_edit.text().strip()
+            target_url = raw_input if raw_input else DEFAULT_OCR_HUB_URL
+            api_key = self._ocr_hub_key_edit.text()
+        else:
+            target_url = ""
+            api_key = ""
 
         self._hub_probe_seq += 1
         req_id = self._hub_probe_seq
@@ -939,7 +1000,7 @@ class SettingsPage(QWidget):
 
         def _worker() -> None:
             try:
-                res = probe_ocr_hub(target_url, api_key=api_key, timeout=5.0)
+                res = probe_ocr_hub(target_url, api_key=api_key, timeout=6.0)
                 ok = bool(getattr(res, "ok", False))
                 ms = max(0, int(getattr(res, "latency_ms", 0) or 0))
                 raw_msg = str(getattr(res, "message", "") or "")
@@ -975,7 +1036,7 @@ class SettingsPage(QWidget):
         self.ocr_hub_probed.emit(ok, display_text)
 
     def refresh_ocr_status(self, status: Optional[OcrStatusInfo] = None) -> OcrStatusInfo:
-        info = status if status is not None else probe_winrt_ocr_status()
+        info = status if isinstance(status, OcrStatusInfo) else probe_winrt_ocr_status()
         self._ocr_status = info
         self._ocr_status_checked = True
 
@@ -1018,7 +1079,6 @@ class SettingsPage(QWidget):
         self._mode_segment.apply_theme(self._tokens)
         self._workers_segment.apply_theme(self._tokens)
         self._ocr_provider_segment.apply_theme(self._tokens)
-        self._ocr_hub_model_segment.apply_theme(self._tokens)
         self._ocr_hub_status_badge.apply_theme(self._tokens)
         self._ocr_badge.apply_theme(self._tokens)
         self._ocr_banner.apply_theme(self._tokens)
@@ -1043,6 +1103,16 @@ class SettingsPage(QWidget):
         self._out_dir_edit.setEnabled(custom_enabled)
         self._browse_dir_btn.setEnabled(custom_enabled)
 
+    def _on_control_changed(self, *_args: object) -> None:
+        if not self._loading:
+            self._save_from_controls()
+
+    def _on_ocr_hub_test_clicked(self, *_args: object) -> None:
+        self.test_ocr_hub()
+
+    def _on_ocr_recheck_clicked(self, *_args: object) -> None:
+        self.refresh_ocr_status()
+
     def _on_theme_selected(self, key: str) -> None:
         if self._loading:
             return
@@ -1055,7 +1125,7 @@ class SettingsPage(QWidget):
         if not self._loading:
             self._save_from_controls()
 
-    def _on_browse_output_dir(self) -> None:
+    def _on_browse_output_dir(self, *_args: object) -> None:
         start_dir = self._out_dir_edit.text().strip() or str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, "选择输出目录", start_dir)
         if chosen:
@@ -1064,17 +1134,17 @@ class SettingsPage(QWidget):
             self._sync_output_dir_enabled(True)
             self._save_from_controls()
 
-    def _on_preset_changed(self) -> None:
+    def _on_preset_changed(self, *_args: object) -> None:
         if not self._loading:
             self._save_from_controls()
 
-    def _on_after_action_changed(self) -> None:
+    def _on_after_action_changed(self, *_args: object) -> None:
         if self._loading:
             return
         cfg = self._save_from_controls()
         self.after_convert_action_changed.emit(cfg.after_convert_action)
 
-    def _on_portable_toggle_clicked(self) -> None:
+    def _on_portable_toggle_clicked(self, *_args: object) -> None:
         self.toggle_portable_mode()
 
     def _on_workers_changed(self, key: str) -> None:
@@ -1084,11 +1154,8 @@ class SettingsPage(QWidget):
             self.max_workers_changed.emit(workers)
 
     def _on_ocr_provider_changed(self, key: str) -> None:
+        self._clear_hub_probe_badge()
         self._sync_ocr_provider_visibility(key)
-        if not self._loading:
-            self._save_from_controls()
-
-    def _on_ocr_hub_model_changed(self, _key: str) -> None:
         if not self._loading:
             self._save_from_controls()
 
@@ -1117,8 +1184,14 @@ class SettingsPage(QWidget):
         if ocr_provider_cls is not None:
             try:
                 setattr(cfg, "ocr_provider", ocr_provider_cls(provider_key))
+                object.__setattr__(cfg, "_ui_ocr_provider_override", None)
             except ValueError:
                 setattr(cfg, "ocr_provider", ocr_provider_cls("auto"))
+                object.__setattr__(
+                    cfg,
+                    "_ui_ocr_provider_override",
+                    provider_key if provider_key == "official" else None,
+                )
         else:
             setattr(cfg, "ocr_provider", provider_key)
 
@@ -1128,23 +1201,18 @@ class SettingsPage(QWidget):
             self._ocr_hub_url_edit.text().strip() or DEFAULT_OCR_HUB_URL,
         )
         setattr(cfg, "ocr_hub_key", self._ocr_hub_key_edit.text())
-        setattr(
-            cfg,
-            "ocr_hub_model",
-            _normalize_hub_model(self._ocr_hub_model_segment.current_key()),
-        )
 
         self._config_manager.save(cfg)
-        self._persist_ocr_fields_fallback(cfg)
+        self._persist_ocr_fields_fallback(cfg, provider_key)
         self.config_changed.emit(cfg)
         return cfg
 
-    def _on_open_data_dir(self) -> None:
+    def _on_open_data_dir(self, *_args: object) -> None:
         self._data_dir_path = str(get_app_data_dir())
         self._data_path_lbl.setText(self._data_dir_path)
         self.open_data_dir_requested.emit(self._data_dir_path)
 
-    def _on_reset_defaults(self) -> None:
+    def _on_reset_defaults(self, *_args: object) -> None:
         fresh = self._config_manager.reset()
         self.load_from_config(fresh)
         self.theme_mode_changed.emit(ThemeMode.from_value(fresh.theme))
@@ -1153,7 +1221,7 @@ class SettingsPage(QWidget):
         self.config_changed.emit(fresh)
 
     @staticmethod
-    def _on_open_windows_lang_settings() -> None:
+    def _on_open_windows_lang_settings(*_args: object) -> None:
         if sys.platform == "win32":
             try:
                 os.startfile("ms-settings:regionlanguage")  # type: ignore[attr-defined]
