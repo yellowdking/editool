@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-    Build the Windows --onefile release distribution of EdiTool v1.1.
+    Build the Windows --onefile release distribution of EdiTool v1.3.
 .DESCRIPTION
     1. Generates packaging\assets\app.ico (7-size crisp brand icon) and build\version_info.txt
     2. Invokes PyInstaller --clean --noconfirm packaging\inkflow.spec -> dist\EdiTool.exe
-    3. Audits Windows PE VSVersionInfo (1.1.0 / EdiTool) and PyInstaller CArchive/PYZ TOC
-       (verifies pdfium.dll + WinRT + Qt plugins present; cv2, pdf2docx, fontTools,
-       opencv_videoio_ffmpeg* strictly absent)
+    3. Audits Windows PE VSVersionInfo (1.3.0 / EdiTool) and PyInstaller CArchive/PYZ TOC
+       (verifies pdfium.dll + WinRT + Qt plugins present; cryptography/_rust, _cffi_backend,
+       cv2, pdf2docx, fontTools, opencv_videoio_ffmpeg* strictly absent)
     4. Runs dist\EdiTool.exe --check-engine and verifies zero %TEMP%\_MEI* leak
     5. Produces Release 3-asset suite in dist\:
        - dist\EdiTool-windows-x64.exe
        - dist\EdiTool-windows-x64.zip (EdiTool.exe + 便携模式说明.txt)
        - dist\SHA256SUMS.txt (UTF-8 without BOM, lowercase hex)
-    6. Hard-asserts single-file EXE & ZIP size <= 100 MiB (target ~75 MB)
+    6. Hard-asserts single-file EXE & ZIP size <= 100 MiB (target ~67 MiB)
 #>
 [CmdletBinding()]
 param(
@@ -141,6 +141,8 @@ for req_qt in ("qwindows.dll", "qoffscreen.dll", "qmodernwindowsstyle.dll", "qtb
 forbidden_patterns = (
     "opencv_videoio_ffmpeg*",
     "cv2.*",
+    "_rust.*",
+    "_cffi_backend*",
     "qt6webengine*.dll",
     "qt6qml*.dll",
     "qt6quick*.dll",
@@ -150,12 +152,14 @@ forbidden_patterns = (
     "onnxruntime*.dll",
     "_imagingft*",
     "_imagingtk*",
+    "_imagingcms*",
+    "qjpeg.dll",
 )
 violations = []
 for name in toc_names:
     norm = name.replace("\\", "/").lower()
     base = Path(name).name.lower()
-    if norm.startswith(("cv2/", "pdf2docx/", "fonttools/")):
+    if norm.startswith(("cv2/", "pdf2docx/", "fonttools/", "cryptography/", "cffi/")) or ".dist-info/" in norm:
         violations.append(name)
         continue
     for pat in forbidden_patterns:
@@ -168,12 +172,14 @@ for pyz_name in pyz_candidates:
     pyz_reader = pkg.open_embedded_archive(pyz_name)
     if isinstance(pyz_reader, ZlibArchiveReader):
         for mod_name in pyz_reader.toc.keys():
-            if mod_name == "cv2" or mod_name.startswith(("cv2.", "pdf2docx", "fontTools")):
+            if mod_name in ("cv2", "cryptography", "cffi") or mod_name.startswith(
+                ("cv2.", "pdf2docx", "fontTools", "cryptography.", "cffi.")
+            ):
                 violations.append(f"PYZ:{mod_name}")
 
 if violations:
     raise SystemExit("Forbidden bloated modules/binaries in CArchive:\n" + "\n".join(violations))
-print(f"[EdiTool Build] Verified CArchive/PYZ TOC : {len(toc_names)} entries, zero cv2/pdf2docx/fontTools/ffmpeg bloat")
+print(f"[EdiTool Build] Verified CArchive/PYZ TOC : {len(toc_names)} entries, zero cryptography/cffi/cv2/pdf2docx/fontTools bloat")
 '@ | & $PythonExe - $RawExePath
 if ($LASTEXITCODE -ne 0) {
     throw "PE / CArchive verification failed!"
@@ -183,9 +189,23 @@ if ($LASTEXITCODE -ne 0) {
 $TempDir = [System.IO.Path]::GetTempPath()
 $MeiBefore = @(Get-ChildItem -LiteralPath $TempDir -Directory -Filter "_MEI*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
 
-$CheckProc = Start-Process -FilePath $RawExePath -ArgumentList "--check-engine" -NoNewWindow -Wait -PassThru
-if ($CheckProc.ExitCode -ne 0) {
-    throw "Frozen engine import self-check failed (exit code $($CheckProc.ExitCode)): $RawExePath --check-engine"
+@'
+import subprocess
+import sys
+
+exe = sys.argv[1]
+proc = subprocess.Popen([exe, "--check-engine"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+try:
+    out, err = proc.communicate(timeout=30)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.communicate()
+    raise SystemExit(f"Frozen engine import self-check timed out after 30s: {exe} --check-engine")
+if proc.returncode != 0:
+    raise SystemExit(f"Frozen engine import self-check failed (exit code {proc.returncode}): {out} {err}")
+'@ | & $PythonExe - $RawExePath
+if ($LASTEXITCODE -ne 0) {
+    throw "Frozen engine import self-check failed: $RawExePath --check-engine"
 }
 
 Start-Sleep -Milliseconds 300
@@ -208,27 +228,22 @@ Copy-Item -LiteralPath $RawExePath -Destination (Join-Path $ZipStageDir "EdiTool
 
 $PortableNotePath = Join-Path $ZipStageDir "便携模式说明.txt"
 $PortableNoteText = @"
-EdiTool — 本地离线 PDF 转 Word 工作台 (Windows x64 单文件免安装版)
-====================================================================
+EdiTool — PDF 转 Word (Windows x64 免安装版)
+============================================
 
-1. 标准免安装即开即用（默认）
-   - 直接双击运行 EdiTool.exe 即可使用，无需安装 Python 或管理员权限。
-   - 支持直接将 PDF 文件或整个文件夹拖拽到 EdiTool.exe 图标上打开转换。
-   - 默认情况下，配置、历史记录与日志保存在当前系统用户的：
-     %LOCALAPPDATA%\EdiTool\
+1. 免安装运行（默认）
+   - 直接双击 EdiTool.exe 运行，支持将 PDF 文件或文件夹拖拽到图标打开。
+   - 默认数据目录：%LOCALAPPDATA%\EdiTool\
 
-2. 随身 U 盘便携模式（portable.flag）
-   - 方式一（界面一键切换）：打开软件 -> 左侧「设置」->「数据目录与关于」-> 点击开启「随身便携模式」。
-   - 方式二（手动创建标记）：在 EdiTool.exe 同一目录下新建一个空文件，命名为：
-     portable.flag
-   - 启用后，所有配置（config.json）、转换历史（history.db）与日志均存储在同级目录：
-     EdiTool_Data\
-     随 U 盘或移动硬盘拷走即用，不在目标电脑留下用户配置目录。
+2. 便携模式（portable.flag）
+   - 界面开启：「设置」->「数据与关于」-> 开启便携模式。
+   - 手动开启：在 EdiTool.exe 同级目录新建空文件 portable.flag。
+   - 启用后配置与历史记录保存在同级 EdiTool_Data\ 目录。
 
-3. 命令行批量转换（CLI）
-   - 在 PowerShell 或 CMD 中运行：
-     .\EdiTool.exe --version
-     .\EdiTool.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
+3. 命令行（CLI）
+   - .\EdiTool.exe --version
+   - .\EdiTool.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
+   - .\EdiTool.exe convert "扫描书.pdf" --ocr-engine auto --ocr-hub-url 127.0.0.1:18620 --body-only
 "@
 [System.IO.File]::WriteAllText($PortableNotePath, ($PortableNoteText -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 
