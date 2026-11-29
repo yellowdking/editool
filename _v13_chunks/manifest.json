@@ -1,0 +1,26 @@
+{
+  "src/inkflow_pdf/engine/ocr/ocr_hub.py": [
+    "_v13_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p1",
+    "_v13_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p2"
+  ],
+  "src/inkflow_pdf/ui/pages/settings_page.py": [
+    "_v13_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p1",
+    "_v13_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p2"
+  ],
+  "tests/unit/test_core_ipc.py": [
+    "_v13_chunks/tests__unit__test_core_ipc.py.p1",
+    "_v13_chunks/tests__unit__test_core_ipc.py.p2",
+    "_v13_chunks/tests__unit__test_core_ipc.py.p3"
+  ],
+  "tests/unit/test_preflight_ocr.py": [
+    "_v13_chunks/tests__unit__test_preflight_ocr.py.p1",
+    "_v13_chunks/tests__unit__test_preflight_ocr.py.p2",
+    "_v13_chunks/tests__unit__test_preflight_ocr.py.p3",
+    "_v13_chunks/tests__unit__test_preflight_ocr.py.p4"
+  ],
+  "tests/unit/test_ui_shell.py": [
+    "_v13_chunks/tests__unit__test_ui_shell.py.p1",
+    "_v13_chunks/tests__unit__test_ui_shell.py.p2",
+    "_v13_chunks/tests__unit__test_ui_shell.py.p3"
+  ]
+}
