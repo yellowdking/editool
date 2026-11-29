@@ -20,9 +20,13 @@ from inkflow_pdf.core.models import (
     ConflictPolicy,
     ConvertMode,
     ConvertOptions,
+    DEFAULT_OCR_HUB_URL,
     HeaderFooterMode,
     OCRMode,
+    OCRProvider,
     PresetId,
+    VALID_OCR_HUB_MODELS,
+    normalize_ocr_hub_model,
 )
 
 CONFIG_SCHEMA_VERSION = 1
@@ -75,6 +79,10 @@ class AppConfig:
     last_mode: ConvertMode = ConvertMode.FLOWING
     last_ocr_mode: OCRMode = OCRMode.AUTO
     ocr_lang: str = "zh-Hans"
+    ocr_provider: OCRProvider = OCRProvider.AUTO
+    ocr_hub_url: str = DEFAULT_OCR_HUB_URL
+    ocr_hub_key: str = ""
+    ocr_hub_model: str = "accurate"
     last_hf_mode: HeaderFooterMode = HeaderFooterMode.NATIVE
     keep_images: bool = True
     remove_watermarks: bool = True
@@ -92,6 +100,28 @@ class AppConfig:
         object.__setattr__(self, "schema_version", CONFIG_SCHEMA_VERSION)
         object.__setattr__(self, "theme", _normalize_theme(self.theme))
         object.__setattr__(self, "max_workers", _clamp_workers(self.max_workers))
+        object.__setattr__(
+            self,
+            "ocr_provider",
+            _enum_parse(OCRProvider, self.ocr_provider, OCRProvider.AUTO),
+        )
+        object.__setattr__(
+            self,
+            "ocr_hub_url",
+            DEFAULT_OCR_HUB_URL
+            if self.ocr_hub_url is None
+            else str(self.ocr_hub_url).strip(),
+        )
+        object.__setattr__(
+            self,
+            "ocr_hub_key",
+            "" if self.ocr_hub_key is None else str(self.ocr_hub_key),
+        )
+        object.__setattr__(
+            self,
+            "ocr_hub_model",
+            normalize_ocr_hub_model(self.ocr_hub_model),
+        )
 
         norm_action = _normalize_after_convert_action(self.after_convert_action, fallback="")
         legacy_bool = bool(self.open_output_after_convert)
@@ -105,6 +135,34 @@ class AppConfig:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if getattr(self, "_initialized", False):
+            if name == "ocr_provider":
+                object.__setattr__(
+                    self,
+                    "ocr_provider",
+                    _enum_parse(OCRProvider, value, OCRProvider.AUTO),
+                )
+                return
+            if name == "ocr_hub_url":
+                object.__setattr__(
+                    self,
+                    "ocr_hub_url",
+                    DEFAULT_OCR_HUB_URL if value is None else str(value).strip(),
+                )
+                return
+            if name == "ocr_hub_key":
+                object.__setattr__(
+                    self,
+                    "ocr_hub_key",
+                    "" if value is None else str(value),
+                )
+                return
+            if name == "ocr_hub_model":
+                object.__setattr__(
+                    self,
+                    "ocr_hub_model",
+                    normalize_ocr_hub_model(value),
+                )
+                return
             if name == "after_convert_action":
                 norm = _normalize_after_convert_action(value, fallback="none")
                 object.__setattr__(self, "after_convert_action", norm)
@@ -129,6 +187,10 @@ class AppConfig:
             preset=self.last_preset,
             ocr_mode=self.last_ocr_mode,
             ocr_lang=self.ocr_lang,
+            ocr_provider=self.ocr_provider,
+            ocr_hub_url=self.ocr_hub_url,
+            ocr_hub_key=self.ocr_hub_key,
+            ocr_hub_model=self.ocr_hub_model,
             hf_mode=self.last_hf_mode,
             keep_images=self.keep_images,
             remove_watermarks=self.remove_watermarks,
@@ -147,6 +209,10 @@ class AppConfig:
         self.last_preset = options.preset
         self.last_ocr_mode = options.ocr_mode
         self.ocr_lang = options.ocr_lang
+        self.ocr_provider = options.ocr_provider
+        self.ocr_hub_url = options.ocr_hub_url
+        self.ocr_hub_key = options.ocr_hub_key
+        self.ocr_hub_model = options.ocr_hub_model
         self.last_hf_mode = options.hf_mode
         self.keep_images = options.keep_images
         self.remove_watermarks = options.remove_watermarks
@@ -182,6 +248,12 @@ class AppConfig:
             "last_mode": self.last_mode.value,
             "last_ocr_mode": self.last_ocr_mode.value,
             "ocr_lang": self.ocr_lang,
+            "ocr_provider": _enum_parse(
+                OCRProvider, self.ocr_provider, OCRProvider.AUTO
+            ).value,
+            "ocr_hub_url": self.ocr_hub_url,
+            "ocr_hub_key": self.ocr_hub_key,
+            "ocr_hub_model": normalize_ocr_hub_model(self.ocr_hub_model),
             "last_hf_mode": self.last_hf_mode.value,
             "keep_images": bool(self.keep_images),
             "remove_watermarks": bool(self.remove_watermarks),
@@ -230,6 +302,13 @@ class AppConfig:
             action = "open_dir" if legacy_open else "none"
             open_after = legacy_open
 
+        raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
+        hub_url = (
+            DEFAULT_OCR_HUB_URL if raw_hub_url is None else str(raw_hub_url).strip()
+        )
+        raw_hub_key = data.get("ocr_hub_key", "")
+        hub_key = "" if raw_hub_key is None else str(raw_hub_key)
+
         return cls(
             schema_version=CONFIG_SCHEMA_VERSION,
             theme=_normalize_theme(data.get("theme", "system")),
@@ -251,6 +330,12 @@ class AppConfig:
                 OCRMode, data.get("last_ocr_mode"), OCRMode.AUTO
             ),
             ocr_lang=str(data.get("ocr_lang", "zh-Hans")),
+            ocr_provider=_enum_parse(
+                OCRProvider, data.get("ocr_provider"), OCRProvider.AUTO
+            ),
+            ocr_hub_url=hub_url,
+            ocr_hub_key=hub_key,
+            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "accurate")),
             last_hf_mode=_enum_parse(
                 HeaderFooterMode,
                 data.get("last_hf_mode"),
@@ -364,6 +449,7 @@ __all__ = [
     "MAX_WORKERS",
     "MIN_WORKERS",
     "VALID_AFTER_CONVERT_ACTIONS",
+    "VALID_OCR_HUB_MODELS",
     "VALID_THEMES",
     "load_config",
     "save_config",
