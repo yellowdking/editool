@@ -1,0 +1,51 @@
+            "from ctypes import wintypes\n"
+            "from pathlib import Path\n"
+            "from PySide6.QtCore import QCoreApplication, QEventLoop, Qt\n"
+            "from PySide6.QtWidgets import QApplication, QWidget\n"
+            "from inkflow_pdf.core.config import ConfigManager\n"
+            "from inkflow_pdf.core.history import HistoryStore\n"
+            "from inkflow_pdf.ui.contracts import ThemeMode\n"
+            "from inkflow_pdf.ui.theme import ThemeManager\n"
+            "from inkflow_pdf.ui.main_window import MainWindow\n"
+            "from inkflow_pdf.ui.pages.settings_page import OcrStatusInfo\n"
+            "from inkflow_pdf.ui.capture_harness import audit_layout_clipping\n"
+            "app = QApplication(['EdiTool'])\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    tm = ThemeManager(mode=ThemeMode.LIGHT, app=app)\n"
+            "    tm.apply_to_app(app)\n"
+            "    win = MainWindow(\n"
+            "        config_manager=ConfigManager(Path(td)/'c.json'),\n"
+            "        history_store=HistoryStore(Path(td)/'h.db'),\n"
+            "        theme_manager=tm,\n"
+            "        probe_ocr_on_init=False,\n"
+            "        persist_geometry=False,\n"
+            "    )\n"
+            "    win.set_current_page('settings')\n"
+            "    win.show()\n"
+            "    for prov in ('auto', 'official', 'ocr_hub', 'local'):\n"
+            "        win.settings_page._ocr_provider_segment.set_current_key(prov, emit=True)\n"
+            "        win.settings_page.refresh_ocr_status(OcrStatusInfo(available=False, has_chinese=False))\n"
+            "        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):\n"
+            "            tm.set_theme(mode, force_emit=True)\n"
+            "            for w, h in ((1200, 760), (960, 640)):\n"
+            "                win.resize(w, h)\n"
+            "                QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 25)\n"
+            "                assert not audit_layout_clipping(win, scene_label=f'{prov}_{mode.value}_{w}x{h}')\n"
+            "    hwnd = int(win.winId())\n"
+            "    kids = []\n"
+            "    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)\n"
+            "    ctypes.windll.user32.EnumChildWindows(wintypes.HWND(hwnd), PROC(lambda ch, _: kids.append(int(ch)) or True), 0)\n"
+            "    native_w = [type(x).__name__ for x in win.findChildren(QWidget) if x.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)]\n"
+            "    win.close()\n"
+            "    assert kids == [], f'Child HWNDs leaked: {kids}'\n"
+            "    assert native_w == [], f'WA_NativeWindow leaked: {native_w}'\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", native_probe],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
