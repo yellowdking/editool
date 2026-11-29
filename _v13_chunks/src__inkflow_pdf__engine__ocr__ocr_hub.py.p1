@@ -1,0 +1,225 @@
+"""Pure-stdlib OCR Hub (`OHP-v1`) client, backend, probe, and auto-fallback router.
+
+Key guarantees:
+- Zero third-party runtime dependencies beyond ``PIL.Image`` (uses ``http.client``,
+  ``ssl``, ``hmac``, ``hashlib``, ``secrets``, ``ipaddress``, ``socket``, ``urllib.parse``).
+- Persistent thread-safe HTTP/1.1 Keep-Alive connection via ``http.client`` (naturally
+  bypasses system/Clash HTTP proxies for localhost/LAN/VPS endpoints, separates
+  ``connect_timeout`` and ``read_timeout``, and reconnects once on stale socket drop).
+- Full built-in ``OHP-v1`` zero-key two-stage handshake (``POST /v1/handshake``,
+  automatic ``409`` clock-skew calibration, 60s early ticket refresh, ``401`` single
+  re-handshake retry) plus optional ``api_key`` HMAC-SHA256 request signing.
+- Remote ``HTTP 429`` token-bucket rate-limit backoff retry (``1.2s -> 2.0s -> 2.2s ->
+  2.5s -> 3.0s`` with cooperative cancellation awareness; skips retry on IP ban ``"请求受限"``).
+- ``AutoFallbackOCRBackend`` + ``resolve_ocr_backend`` with 15s offline negative TTL
+  cache and ``<0.5s`` local probe so offline desktops and CI incur zero regression.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+import hashlib
+import hmac
+import http.client
+import io
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import socket
+import ssl
+import threading
+import time
+from typing import Any, Callable, Sequence
+import urllib.parse
+
+from PIL import Image
+
+from inkflow_pdf.engine.cjk_fonts import clean_cjk_fake_spaces
+
+from .base import (
+    DEFAULT_OCR_UNAVAILABLE_GUIDE,
+    NullOCRBackend,
+    OCRBackend,
+    OCRHubProbeResult,
+    OCRLine,
+    OCRPageResult,
+    OCRWord,
+    PixelBBox,
+)
+from .winrt_ocr import _to_pil_image, get_default_ocr_backend
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_OCR_HUB_PORT = 18620
+DEFAULT_OCR_HUB_URL = f"127.0.0.1:{DEFAULT_OCR_HUB_PORT}"
+OFFICIAL_OCR_HUB_URL = "43.155.231.14:18620"
+OHP_VERSION = "OHP-v1"
+OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
+CLIENT_NAME = "ocr-hub-sdk/1"
+
+_TICKET_REFRESH_MARGIN_S = 60.0
+_OFFLINE_NEGATIVE_TTL_S = 15.0
+_DEFAULT_429_BACKOFF: tuple[float, ...] = (1.2, 2.0, 2.2, 2.5, 3.0)
+
+_STRIP_PATH_SUFFIXES: tuple[str, ...] = (
+    "/v1/ocr/batch",
+    "/v1/chat/completions",
+    "/v1/handshake",
+    "/v1/models",
+    "/v1/health",
+    "/v1/ocr",
+    "/healthz",
+    "/health",
+    "/v1",
+)
+
+_NEGATIVE_CACHE_LOCK = threading.Lock()
+_NEGATIVE_PROBE_CACHE: dict[tuple[str, str], float] = {}
+
+
+def clear_ocr_hub_probe_cache() -> None:
+    """Clear the process-wide 15s offline negative probe cache."""
+    with _NEGATIVE_CACHE_LOCK:
+        _NEGATIVE_PROBE_CACHE.clear()
+
+
+def _is_negatively_cached(cache_key: tuple[str, str]) -> bool:
+    now_m = time.monotonic()
+    with _NEGATIVE_CACHE_LOCK:
+        ts = _NEGATIVE_PROBE_CACHE.get(cache_key)
+        if ts is None:
+            return False
+        if (now_m - ts) < _OFFLINE_NEGATIVE_TTL_S:
+            return True
+        _NEGATIVE_PROBE_CACHE.pop(cache_key, None)
+        return False
+
+
+def _mark_negative_cache(cache_key: tuple[str, str]) -> None:
+    with _NEGATIVE_CACHE_LOCK:
+        _NEGATIVE_PROBE_CACHE[cache_key] = time.monotonic()
+
+
+def _clear_negative_cache_key(cache_key: tuple[str, str]) -> None:
+    with _NEGATIVE_CACHE_LOCK:
+        _NEGATIVE_PROBE_CACHE.pop(cache_key, None)
+
+
+class _OCRHubTransportError(RuntimeError):
+    """Internal categorized OCR Hub error carrying a concise UI-safe short message."""
+
+    def __init__(
+        self,
+        short_message: str,
+        *,
+        status_code: int = 0,
+        detail: str = "",
+        kind: str = "error",
+    ) -> None:
+        super().__init__(detail or short_message)
+        self.short_message = short_message
+        self.status_code = int(status_code)
+        self.detail = detail
+        self.kind = kind
+
+
+@dataclass(slots=True)
+class _TicketState:
+    ticket: str
+    session_key: str
+    expires_at_mono: float
+    clock_offset_s: float
+
+
+def compute_handshake_proof(
+    ts: int | str,
+    client_nonce: str,
+    client_name: str = CLIENT_NAME,
+) -> str:
+    """Compute Stage-1 ``OHP-v1`` handshake proof (``X-OCR-Proof``)."""
+    msg = f"{OHP_VERSION}|handshake|{int(ts)}|{client_nonce}|{client_name}"
+    return hmac.new(OHP_PROTOCOL_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def derive_session_key(client_nonce: str, server_nonce: str) -> str:
+    """Derive Stage-2 ``OHP-v1`` session HMAC key from ``(client_nonce, server_nonce)``."""
+    msg = f"{OHP_VERSION}|session|{client_nonce}|{server_nonce}"
+    return hmac.new(OHP_PROTOCOL_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sign_request_headers(
+    secret_key: str,
+    method: str,
+    path_with_query: str,
+    body: bytes,
+    *,
+    ticket: str = "",
+    timestamp: int | None = None,
+) -> dict[str, str]:
+    """Compute ``OHP-v1`` / ``api_key`` HMAC-SHA256 request headers with fresh nonce."""
+    ts = str(int(time.time()) if timestamp is None else int(timestamp))
+    nonce = secrets.token_hex(12)
+    norm_path = path_with_query if path_with_query.startswith("/") else f"/{path_with_query}"
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = f"{ts}\n{nonce}\n{method.upper()}\n{norm_path}\n{body_hash}"
+    sig = hmac.new(
+        secret_key.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    hdrs: dict[str, str] = {
+        "X-OCR-Timestamp": ts,
+        "X-OCR-Nonce": nonce,
+        "X-OCR-Signature": sig,
+    }
+    if ticket:
+        hdrs["X-OCR-Ticket"] = ticket
+    return hdrs
+
+
+def parse_ocr_hub_endpoint(
+    raw_url: str,
+    default_port: int = DEFAULT_OCR_HUB_PORT,
+) -> tuple[str, str, int, str, str]:
+    """Normalize endpoint into ``(scheme, host, port, base_path, base_url)``.
+
+    Supports bare ``host``, ``host:port``, ``[::1]:18620``, ``http(s)://...``, and
+    ``ocrhub(s)://...``. Defaults to port ``18620`` (``443`` for ``https`` without port),
+    strips accidental ``/v1/ocr`` / ``/v1/models`` / ``/health`` suffixes, and maps
+    ``"localhost"`` on HTTP to ``"127.0.0.1"`` to avoid Windows IPv6 ``::1`` 1s SYN delay.
+    """
+    raw = (raw_url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError("地址无效")
+
+    try:
+        def_port = int(default_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("地址无效") from exc
+    if not (1 <= def_port <= 65535):
+        raise ValueError("地址无效")
+
+    lower = raw.lower()
+    if lower.startswith("ocrhub://"):
+        rest = raw[len("ocrhub://") :]
+        if not rest:
+            raise ValueError("地址无效")
+        norm = f"http://{rest}"
+    elif lower.startswith("ocrhubs://"):
+        rest = raw[len("ocrhubs://") :]
+        if not rest:
+            raise ValueError("地址无效")
+        norm = f"https://{rest}"
+    elif "://" not in raw:
+        try:
+            ip6 = ipaddress.IPconeAddress(raw) if False else ipaddress.IPv6Address(raw)
+        except ValueError:
+            norm = f"http://{raw}"
+        else:
+            norm = f"http://[{ip6}]"
+    else:
+        norm = raw
