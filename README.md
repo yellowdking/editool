@@ -1,6 +1,6 @@
 # EdiTool
 
-面向 Windows 的免安装单文件 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v1.3.0`）。
+面向 Windows 的免安装单文件 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v1.3.1`）。
 
 ---
 
@@ -15,9 +15,8 @@
 - **表格还原与书籍专注正文**
   - 支持有框线表格、三线表与无框线报表的合并单元格及跨页续表合并。
   - 支持「专注正文」自动跳过封面、版权页、空白页等非正文页，并可保留点状制表位对齐的目录页。
-- **灵活 OCR 引擎（`ocr-hub` + 本地离线兜底）**
-  - 支持接入自建或本机 [`ocr-hub`](https://github.com/yellowdking/ocr-hub) 服务（免配置自动握手或密钥鉴权，可选 `accurate` / `fast` 档位）。
-  - 默认 `auto` 模式优先连接在线 `ocr-hub`，未启动或离线时自动回退系统本地离线 OCR。
+- **在线与本地多模式 OCR**
+  - 默认内置官方在线 OCR 服务开箱即用，离线时自动回退系统本地离线识别；支持自定义接入自建 [`ocr-hub`](https://github.com/yellowdking/ocr-hub) 服务。
 
 ---
 
@@ -69,8 +68,8 @@ EdiTool 数据目录/
 # 常规转换
 .\EdiTool-windows-x64.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
 
-# 指定 ocr-hub 转换扫描书籍并专注正文
-.\EdiTool-windows-x64.exe convert "扫描书.pdf" --preset scan --ocr-engine ocr_hub --ocr-hub-url 127.0.0.1:18620 --body-only --keep-toc-in-body
+# 指定自定义 ocr-hub 转换扫描书籍并专注正文
+.\EdiTool-windows-x64.exe convert "扫描书.pdf" --preset scan --ocr-hub-url 127.0.0.1:18620 --body-only --keep-toc-in-body
 ```
 
 参数说明：
@@ -82,10 +81,10 @@ EdiTool 数据目录/
 | `--preset general\|academic\|table\|scan` | 场景预设 |
 | `--pages "1-5, 8"` | 页码范围 |
 | `--ocr auto\|force\|off` | OCR 触发策略 |
-| `--ocr-engine auto\|ocr_hub\|local` | OCR 识别引擎 |
-| `--ocr-hub-url <url>` | OCR Hub 服务地址（默认 `127.0.0.1:18620`） |
-| `--ocr-hub-key <key>` | OCR Hub 访问密钥 |
-| `--ocr-hub-model accurate\|fast` | OCR Hub 识别精度 |
+| `--ocr-engine auto\|official\|ocr_hub\|custom\|local` | OCR 识别引擎 |
+| `--ocr-hub-url <url>` | 自定义 OCR 服务地址（如 `127.0.0.1:18620`） |
+| `--ocr-hub-key <key>` | 自定义 OCR 访问密钥 |
+| `--ocr-hub-model fast\|accurate` | 自定义 OCR 识别档位 |
 | `--body-only` | 专注正文 |
 | `--keep-toc-in-body` | 专注正文时保留目录页 |
 | `--hf native\|ignore\|keep_body` | 页眉页脚处理 |

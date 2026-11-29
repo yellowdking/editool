@@ -3,8 +3,8 @@
 Usage:
     editool convert <paths...> [-o <dir>] [--mode flowing|exact]
         [--preset general|academic|table|scan] [--pages 1-5]
-        [--ocr auto|force|off] [--ocr-engine auto|ocr_hub|local]
-        [--ocr-hub-url <url>] [--ocr-hub-key <key>] [--ocr-hub-model accurate|fast]
+        [--ocr auto|force|off] [--ocr-engine auto|official|ocr_hub|custom|local]
+        [--ocr-hub-url <url>] [--ocr-hub-key <key>] [--ocr-hub-model fast|accurate]
         [--body-only] [--keep-toc-in-body] [--password <pw>] [--json-report <file>]
 
 Exit codes:
@@ -108,9 +108,9 @@ def _build_parser() -> argparse.ArgumentParser:
     conv.add_argument(
         "--ocr-engine",
         dest="ocr_engine",
-        choices=[p.value for p in OCRProvider],
+        choices=["auto", "official", "ocr_hub", "custom", "local"],
         default=None,
-        help="OCR 识别引擎: auto / ocr_hub / local",
+        help="OCR 识别引擎: auto / official / ocr_hub / custom / local",
     )
     conv.add_argument(
         "--ocr-hub-url",
@@ -263,6 +263,8 @@ def run_cli(
         options.ocr_provider = OCRProvider(args.ocr_engine)
     if args.ocr_hub_url is not None:
         options.ocr_hub_url = str(args.ocr_hub_url).strip()
+        if args.ocr_engine is None:
+            options.ocr_provider = OCRProvider.OCR_HUB
     if args.ocr_hub_key is not None:
         options.ocr_hub_key = str(args.ocr_hub_key)
     if args.ocr_hub_model is not None:
