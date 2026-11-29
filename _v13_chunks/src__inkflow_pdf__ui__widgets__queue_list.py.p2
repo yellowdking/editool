@@ -1,0 +1,871 @@
+        rf = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
+        status = item.status_key
+
+        if status == "LOCKED":
+            bg, fg, bd = _tone_palette(t, "warn")
+            painter.setBrush(QBrush(bg))
+            painter.setPen(QPen(bd, 1.0))
+            painter.drawRoundedRect(rf, 5.0, 5.0)
+            paint_icon(painter, "lock", QRectF(rect).adjusted(11, 18, -11, -18), fg, stroke_width=1.7)
+            return
+
+        if status == "INVALID":
+            bg, fg, bd = _tone_palette(t, "err")
+            painter.setBrush(QBrush(bg))
+            painter.setPen(QPen(bd, 1.0))
+            painter.drawRoundedRect(rf, 5.0, 5.0)
+            paint_icon(painter, "x-circle", QRectF(rect).adjusted(11, 18, -11, -18), fg, stroke_width=1.7)
+            return
+
+        painter.setBrush(QBrush(QColor(t.bg_elevated)))
+        painter.setPen(QPen(QColor(t.border), 1.0))
+        painter.drawRoundedRect(rf, 5.0, 5.0)
+
+        if isinstance(thumb_pm, QPixmap) and not thumb_pm.isNull():
+            inner = rect.adjusted(2, 2, -2, -2)
+            scaled = thumb_pm.scaled(
+                inner.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            tx = inner.left() + (inner.width() - scaled.width()) // 2
+            ty = inner.top() + (inner.height() - scaled.height()) // 2
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(inner), 3.5, 3.5)
+            painter.save()
+            painter.setClipPath(clip)
+            painter.drawPixmap(tx, ty, scaled)
+            painter.restore()
+        else:
+            paint_icon(
+                painter,
+                "file-pdf",
+                QRectF(rect).adjusted(11, 18, -11, -18),
+                t.icon_muted,
+                stroke_width=1.5,
+            )
+
+    def _paint_pill(
+        self,
+        painter: QPainter,
+        rect: QRect,
+        text: str,
+        tone: str,
+        font: QFont,
+    ) -> None:
+        bg, fg, bd = _tone_palette(self._tokens, tone)
+        painter.setBrush(QBrush(bg))
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 9.5, 9.5)
+        painter.setFont(font)
+        painter.setPen(fg)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_action_pill(
+        self,
+        painter: QPainter,
+        rect: QRect,
+        text: str,
+        *,
+        tone: str = "neutral",
+        icon_name: str = "",
+        hovered: bool = False,
+    ) -> None:
+        t = self._tokens
+        if tone == "neutral":
+            bg = QColor(t.bg_hover if hovered else t.bg_elevated)
+            fg = QColor(t.text_primary if hovered else t.text_secondary)
+            bd = QColor(t.border_strong if hovered else t.border)
+        else:
+            bg, fg, bd = _tone_palette(t, tone)
+            if hovered:
+                bd = QColor(fg)
+
+        painter.setBrush(QBrush(bg))
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
+
+        painter.setFont(self._btn_font)
+        painter.setPen(fg)
+        if icon_name:
+            ic_rect = QRectF(rect.left() + 7, rect.top() + 4, 12, 12)
+            paint_icon(painter, icon_name, ic_rect, fg, stroke_width=1.6)
+            text_rect = QRect(rect.left() + 21, rect.top(), rect.width() - 25, rect.height())
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        else:
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_converting_row(
+        self,
+        painter: QPainter,
+        left_x: int,
+        right_x: int,
+        y: int,
+        item: QueueItemState,
+    ) -> None:
+        t = self._tokens
+        total = item.progress_total or item.page_count
+        cur = item.progress_current
+        if total > 0:
+            prog_text = f"第 {cur}/{total} 页 · {format_elapsed(item.elapsed_sec)}"
+        else:
+            prog_text = f"处理中 · {format_elapsed(item.elapsed_sec)}"
+
+        painter.setFont(self._meta_font)
+        fm = QFontMetrics(self._meta_font)
+        text_w = fm.horizontalAdvance(prog_text) + 6
+
+        bar_right = right_x - text_w - 10
+        bar_w = max(80, bar_right - left_x)
+        bar_h = 6
+        bar_y = y + 7
+
+        # Track
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(t.progress_track)))
+        painter.drawRoundedRect(QRectF(left_x, bar_y, bar_w, bar_h), 3.0, 3.0)
+
+        # Fill
+        ratio = item.progress_ratio
+        fill_w = max(6.0, bar_w * ratio) if ratio > 0 else min(28.0, bar_w * 0.12)
+        painter.setBrush(QBrush(QColor(t.progress_fill)))
+        painter.drawRoundedRect(QRectF(left_x, bar_y, min(bar_w, fill_w), bar_h), 3.0, 3.0)
+
+        # Right-aligned mono page & elapsed text
+        painter.setPen(QColor(t.accent))
+        painter.drawText(
+            QRect(right_x - text_w, y, text_w, 20),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            prog_text,
+        )
+
+    def _paint_completed_row(
+        self,
+        painter: QPainter,
+        left_x: int,
+        y: int,
+        item: QueueItemState,
+        hotzones: dict[str, QRect],
+        hovered_action: str,
+    ) -> None:
+        t = self._tokens
+        action_specs = (
+            ("open_word", "打开 Word", "ok"),
+            ("reveal", "定位", "neutral"),
+            ("report", "体检报告", "info"),
+            ("force_ocr", "强制OCR重转", "neutral"),
+        )
+        leftmost_btn = 10_000
+        for key, label, tone in action_specs:
+            rect = hotzones.get(key)
+            if rect is not None:
+                leftmost_btn = min(leftmost_btn, rect.left())
+                self._paint_action_pill(
+                    painter,
+                    rect,
+                    label,
+                    tone=tone,
+                    hovered=(hovered_action == key),
+                )
+
+        summary_right = leftmost_btn - 8 if leftmost_btn < 10_000 else left_x + 260
+        avail = max(40, summary_right - left_x)
+        summary = format_done_summary(item)
+        painter.setFont(self._summary_font)
+        fm = QFontMetrics(self._summary_font)
+        elided = fm.elidedText(summary, Qt.TextElideMode.ElideRight, avail)
+        fg = QColor(t.badge_ok_fg if item.status_key == "DONE" else t.badge_warn_fg)
+        painter.setPen(fg)
+        painter.drawText(
+            QRect(left_x, y, avail, 20),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Virtualized Queue List View
+# ---------------------------------------------------------------------------
+
+
+class QueueListView(QListView):
+    """Virtualized ``QListView`` hosting ``QueueListModel`` & ``QueueItemDelegate``.
+
+    Signals:
+        item_selected(str): Active ``item_id`` (or ``""`` when selection cleared).
+        action_triggered(str, str): ``(item_id, action_key)`` when an inline card
+            hotzone button is clicked (``open_word``, ``reveal``, ``report``,
+            ``force_ocr``, ``unlock``, ``retry``, ``remove``, ``preview``).
+    """
+
+    item_selected = Signal(str)
+    action_triggered = Signal(str, str)
+
+    def __init__(
+        self,
+        model: Optional[QueueListModel] = None,
+        *,
+        theme: Optional[ThemeTokens | ThemeMode | str] = None,
+        thumb_requester: Optional[Callable[[QueueItemState], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = _current_tokens(theme)
+        self._batch_running: bool = False
+        self._queue_model = model if model is not None else QueueListModel(self)
+        self._delegate = QueueItemDelegate(
+            theme=self._tokens,
+            thumb_requester=thumb_requester,
+            parent=self,
+        )
+
+        self.setModel(self._queue_model)
+        self.setItemDelegate(self._delegate)
+        self.setProperty("frameless", True)
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setSpacing(0)
+
+        sel_model = self.selectionModel()
+        if sel_model is not None:
+            sel_model.currentChanged.connect(self._on_current_changed)
+
+    @property
+    def queue_model(self) -> QueueListModel:
+        return self._queue_model
+
+    @property
+    def card_delegate(self) -> QueueItemDelegate:
+        return self._delegate
+
+    def selected_item_id(self) -> str:
+        idx = self.currentIndex()
+        if not idx.isValid():
+            return ""
+        item = self._queue_model.item_at(idx.row())
+        return item.item_id if item is not None else ""
+
+    def select_item_id(self, item_id: str) -> bool:
+        row = self._queue_model.row_of(item_id)
+        if row < 0:
+            return False
+        idx = self._queue_model.index(row, 0)
+        self.setCurrentIndex(idx)
+        self.scrollTo(idx, QAbstractItemView.ScrollHint.EnsureVisible)
+        return True
+
+    def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
+        self._tokens = _current_tokens(theme)
+        self._delegate.apply_theme(self._tokens)
+        self.viewport().update()
+
+    def set_batch_running(self, running: bool) -> None:
+        self._batch_running = bool(running)
+
+    @staticmethod
+    def _build_menu_stylesheet(t: ThemeTokens) -> str:
+        return (
+            f"QMenu {{"
+            f" background-color: {t.bg_surface};"
+            f" color: {t.text_primary};"
+            f" border: 1px solid {t.border_strong};"
+            f" border-radius: 9px;"
+            f" padding: 5px;"
+            f" font-family: {t.font_ui};"
+            f" font-size: 12px;"
+            f"}}"
+            f"QMenu::item {{"
+            f" padding: 6px 22px 6px 10px;"
+            f" border-radius: 6px;"
+            f" color: {t.text_primary};"
+            f"}}"
+            f"QMenu::item:selected {{"
+            f" background-color: {t.bg_hover};"
+            f" color: {t.text_primary};"
+            f"}}"
+            f"QMenu::item:disabled {{"
+            f" color: {t.text_muted};"
+            f" background-color: transparent;"
+            f"}}"
+            f"QMenu::separator {{"
+            f" height: 1px;"
+            f" background-color: {t.border_subtle};"
+            f" margin: 4px 8px;"
+            f"}}"
+        )
+
+    def build_context_menu(
+        self,
+        item: QueueItemState,
+        *,
+        batch_running: Optional[bool] = None,
+    ) -> QMenu:
+        """Construct a dual-theme styled right-click ``QMenu`` for ``item``."""
+        t = self._tokens
+        eff_running = self._batch_running if batch_running is None else bool(batch_running)
+        status = item.status_key
+        out_path = (item.report.output_path if item.report else "") or item.output_path
+        has_done_output = status in ("DONE", "PARTIAL") and bool(out_path)
+        has_any_path = bool(out_path or item.file_path)
+        row = self._queue_model.row_of(item.item_id)
+        total = self._queue_model.rowCount()
+        can_reorder = (not eff_running) and (not item.is_active)
+
+        menu = QMenu(self)
+        menu.setObjectName("QueueItemContextMenu")
+        menu.setStyleSheet(self._build_menu_stylesheet(t))
+
+        def _add_act(
+            label: str,
+            action_key: str,
+            icon_name: str,
+            *,
+            enabled: bool = True,
+            danger: bool = False,
+        ) -> QAction:
+            ic_col = (
+                t.badge_err_fg
+                if (danger and enabled)
+                else (t.icon_default if enabled else t.icon_muted)
+            )
+            act = QAction(get_icon(icon_name, 14, ic_col, theme=t), label, menu)
+            act.setData(action_key)
+            act.setEnabled(bool(enabled))
+            act.triggered.connect(
+                lambda _checked=False, iid=item.item_id, k=action_key: self.action_triggered.emit(
+                    iid, k
+                )
+            )
+            menu.addAction(act)
+            return act
+
+        _add_act("打开生成的 Word", "open_word", "file-word", enabled=has_done_output)
+        _add_act("打开源 PDF", "open_source", "file-pdf", enabled=bool(item.file_path))
+        _add_act("定位所在文件夹", "reveal", "folder-open", enabled=has_any_path)
+        _add_act("复制文件路径", "copy_path", "copy", enabled=has_any_path)
+        menu.addSeparator()
+
+        _add_act("页面预览与选页", "preview", "eye", enabled=(status != "INVALID"))
+        _add_act(
+            "查看质量体检",
+            "report",
+            "check-circle",
+            enabled=(item.report is not None or item.preflight is not None),
+        )
+        _add_act(
+            "强制 OCR 重转",
+            "force_ocr",
+            "scan",
+            enabled=(
+                not item.is_locked
+                and status not in ("INVALID", "CONVERTING", "PREFLIGHTING")
+                and not eff_running
+            ),
+        )
+        menu.addSeparator()
+
+        _add_act("上移一项", "move_up", "chevron-up", enabled=(can_reorder and row > 0))
+        _add_act(
+            "下移一项",
+            "move_down",
+            "chevron-down",
+            enabled=(can_reorder and 0 <= row < total - 1),
+        )
+        menu.addSeparator()
+
+        _add_act(
+            "从列表移除",
+            "remove",
+            "trash",
+            enabled=(status != "CONVERTING"),
+            danger=True,
+        )
+        return menu
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        idx = self.indexAt(event.pos())
+        if not idx.isValid():
+            idx = self.currentIndex()
+        if not idx.isValid():
+            return
+        item = self._queue_model.item_at(idx.row())
+        if item is None:
+            return
+        self.setCurrentIndex(idx)
+        menu = self.build_context_menu(item)
+        menu.exec(event.globalPos())
+        event.accept()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # Strict input focus guard: never hijack keys intended for QLineEdit
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            super().keyPressEvent(event)
+            return
+
+        item_id = self.selected_item_id()
+        item = self._queue_model.item_by_id(item_id) if item_id else None
+        if item is not None:
+            mods = event.modifiers()
+            key = event.key()
+
+            # Alt+Up / Alt+Down: fine-grained queue reordering
+            if (mods & Qt.KeyboardModifier.AltModifier) and key in (
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+            ):
+                if not self._batch_running and not item.is_active:
+                    self.action_triggered.emit(
+                        item.item_id,
+                        "move_up" if key == Qt.Key.Key_Up else "move_down",
+                    )
+                event.accept()
+                return
+
+            no_ctrl_alt = not (
+                mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+            )
+            if no_ctrl_alt and key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                if item.status_key != "CONVERTING":
+                    self.action_triggered.emit(item.item_id, "remove")
+                event.accept()
+                return
+
+            if no_ctrl_alt and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if item.status_key in ("DONE", "PARTIAL"):
+                    self.action_triggered.emit(item.item_id, "open_word")
+                elif item.is_locked:
+                    self.action_triggered.emit(item.item_id, "unlock")
+                elif item.status_key != "INVALID":
+                    self.action_triggered.emit(item.item_id, "preview")
+                event.accept()
+                return
+
+        super().keyPressEvent(event)
+
+    def _on_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if current.isValid():
+            item = self._queue_model.item_at(current.row())
+            self.item_selected.emit(item.item_id if item is not None else "")
+        else:
+            self.item_selected.emit("")
+
+    def _hit_action_at(self, pos: QPoint) -> tuple[int, Optional[QueueItemState], str]:
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            return -1, None, ""
+        item = self._queue_model.item_at(idx.row())
+        if item is None:
+            return -1, None, ""
+        rect = self.visualRect(idx)
+        action = self._delegate.hit_test_action(rect, item, pos)
+        return idx.row(), item, action
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
+        row, _item, action = self._hit_action_at(pos)
+        if self._delegate.set_hover_state(row, action):
+            self.viewport().update()
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor if action else Qt.CursorShape.ArrowCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._delegate.set_hover_state(-1, ""):
+            self.viewport().update()
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            row, item, action = self._hit_action_at(pos)
+            if item is not None and action:
+                # Normalize alias pill keys to canonical action names
+                canonical = {
+                    "retry_pill": "retry",
+                    "preview_pill": "preview",
+                }.get(action, action)
+                if canonical != "remove":
+                    idx = self._queue_model.index(row, 0)
+                    self.setCurrentIndex(idx)
+                self.action_triggered.emit(item.item_id, canonical)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Selected Item Per-File Quick Bar (Scoped page_range & inline password)
+# ---------------------------------------------------------------------------
+
+
+class SelectedItemQuickBar(QFrame):
+    """Compact per-file quick bar anchored below the virtualized queue list.
+
+    Enforces strict single-file scoping for ``page_range`` and in-memory
+    ``password`` unlocking.
+    """
+
+    page_range_changed = Signal(str, str, list)  # (item_id, page_range, selected_pages_1based)
+    unlock_submitted = Signal(str, str)          # (item_id, password)
+    preview_requested = Signal(str)              # (item_id,)
+
+    def __init__(
+        self,
+        *,
+        theme: Optional[ThemeTokens | ThemeMode | str] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("SelectedItemQuickBar")
+        self.setProperty("card", True)
+        self._tokens = _current_tokens(theme)
+        self._current_item: Optional[QueueItemState] = None
+        self._raw_name_text: str = "未选择文件"
+        self._syncing = False
+        self._range_valid = True
+        self._range_focused = False
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self._row_layout = QHBoxLayout(self)
+        self._row_layout.setContentsMargins(12, 8, 12, 8)
+        self._row_layout.setSpacing(8)
+
+        self._file_icon = QLabel(self)
+        self._file_icon.setFixedSize(16, 16)
+        self._file_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._row_layout.addWidget(self._file_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._name_label = QLabel(self._raw_name_text, self)
+        self._name_label.setProperty("role", "section")
+        self._name_label.setMinimumWidth(48)
+        self._name_label.setMaximumWidth(160)
+        self._name_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._row_layout.addWidget(self._name_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._range_label = QLabel("页码:", self)
+        self._range_label.setProperty("role", "muted")
+        self._range_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._row_layout.addWidget(self._range_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._range_box = QFrame(self)
+        self._range_box.setObjectName("RangeInputBox")
+        self._range_box.setMinimumWidth(84)
+        self._range_box.setMaximumWidth(188)
+        self._range_box.setFixedHeight(28)
+        self._range_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        rb_lay = QHBoxLayout(self._range_box)
+        rb_lay.setContentsMargins(8, 0, 3, 0)
+        rb_lay.setSpacing(2)
+
+        self._range_edit = QLineEdit(self._range_box)
+        self._range_edit.setObjectName("PerFilePageRangeEdit")
+        self._range_edit.setProperty("mono", True)
+        self._range_edit.setPlaceholderText("如 1-5, 8")
+        self._range_edit.setClearButtonEnabled(False)
+        self._range_edit.setFrame(False)
+        self._range_edit.setMinimumWidth(0)
+        self._range_edit.setFixedHeight(24)
+        self._range_edit.installEventFilter(self)
+        self._range_edit.textChanged.connect(self._on_range_text_changed)
+        self._range_edit.editingFinished.connect(self._on_range_editing_finished)
+        rb_lay.addWidget(self._range_edit, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_clear_range = IconButton(
+            "x",
+            tooltip="清除页码范围",
+            icon_size=11,
+            button_size=20,
+            variant="ghost",
+            theme=self._tokens,
+            parent=self._range_box,
+        )
+        self._btn_clear_range.setObjectName("ClearRangeBtn")
+        self._btn_clear_range.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_clear_range.clicked.connect(self._range_edit.clear)
+        self._btn_clear_range.setVisible(False)
+        rb_lay.addWidget(self._btn_clear_range, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._row_layout.addWidget(self._range_box, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._range_badge = StatusBadge("全部", tone="neutral", parent=self)
+        self._range_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._row_layout.addWidget(self._range_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Inline password unlock widgets (visible ONLY when selected item is LOCKED)
+        self._pw_edit = QLineEdit(self)
+        self._pw_edit.setObjectName("InlinePasswordEdit")
+        self._pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._pw_edit.setPlaceholderText("输入打开密码")
+        self._pw_edit.setMinimumWidth(84)
+        self._pw_edit.setMaximumWidth(160)
+        self._pw_edit.returnPressed.connect(self._on_unlock_clicked)
+        self._pw_edit.setVisible(False)
+        self._row_layout.addWidget(self._pw_edit, 1)
+
+        self._btn_unlock = QPushButton("解锁", self)
+        self._btn_unlock.setObjectName("InlineUnlockBtn")
+        self._btn_unlock.setProperty("variant", "accent")
+        self._btn_unlock.setProperty("compact", True)
+        self._btn_unlock.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._btn_unlock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_unlock.clicked.connect(self._on_unlock_clicked)
+        self._btn_unlock.setVisible(False)
+        self._row_layout.addWidget(self._btn_unlock, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_preview = QPushButton("选页预览", self)
+        self._btn_preview.setObjectName("QuickBarPreviewBtn")
+        self._btn_preview.setProperty("variant", "outline")
+        self._btn_preview.setProperty("compact", True)
+        self._btn_preview.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._btn_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_preview.setIconSize(QSize(13, 13))
+        self._btn_preview.clicked.connect(self._on_preview_clicked)
+        self._row_layout.addWidget(self._btn_preview, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.set_item(None)
+        self.apply_theme(self._tokens)
+
+    @property
+    def page_range_edit(self) -> QLineEdit:
+        return self._range_edit
+
+    @property
+    def password_edit(self) -> QLineEdit:
+        return self._pw_edit
+
+    @property
+    def is_range_valid(self) -> bool:
+        return self._range_valid
+
+    def current_item_id(self) -> str:
+        return self._current_item.item_id if self._current_item is not None else ""
+
+    def set_item(self, item: Optional[QueueItemState]) -> None:
+        self._current_item = item
+        self._syncing = True
+        try:
+            self._pw_edit.clear()
+            if item is None:
+                self._raw_name_text = "未选择文件"
+                self._name_label.setToolTip("")
+                self._range_edit.clear()
+                self._range_edit.setEnabled(False)
+                self._range_box.setVisible(True)
+                self._range_badge.setVisible(True)
+                self._range_badge.set_badge("—", "neutral")
+                self._pw_edit.setVisible(False)
+                self._btn_unlock.setVisible(False)
+                self._btn_preview.setEnabled(False)
+                self._range_valid = True
+                self._apply_range_border(True)
+                self._update_responsive_layout()
+                return
+
+            self._raw_name_text = item.file_name or "未命名.pdf"
+            self._name_label.setToolTip(item.file_path)
+
+            locked = item.is_locked
+            invalid = item.status_key == "INVALID"
+            if item.error_code == ErrorCode.ERR_WRONG_PASSWORD:
+                self._pw_edit.setPlaceholderText("密码错误，请重试")
+            else:
+                self._pw_edit.setPlaceholderText("输入打开密码")
+            self._pw_edit.setVisible(locked)
+            self._btn_unlock.setVisible(locked)
+
+            self._range_box.setVisible(not locked)
+            self._range_badge.setVisible(not locked)
+            self._range_edit.setEnabled(not locked and not invalid and item.page_count > 0)
+            self._btn_preview.setEnabled(not invalid)
+
+            self._range_edit.setText(item.page_range)
+            self._sync_clear_action()
+            self._update_range_badge(
+                item.page_range,
+                item.page_count,
+                item.selected_pages,
+                explicit_empty=item.is_empty_page_selection,
+            )
+            self._update_responsive_layout()
+        finally:
+            self._syncing = False
+        self._refresh_icon()
+
+    def _update_responsive_layout(self) -> None:
+        """Adapt prefix label, placeholder, and filename elision to narrow widths."""
+        w = self.width() if self.width() > 0 else 520
+        locked = bool(self._current_item is not None and self._current_item.is_locked)
+        compact = w < 540
+
+        if compact:
+            self._row_layout.setContentsMargins(10, 7, 10, 7)
+            self._row_layout.setSpacing(6)
+            pad_x, spacing = 20, 6
+        else:
+            self._row_layout.setContentsMargins(12, 8, 12, 8)
+            self._row_layout.setSpacing(8)
+            pad_x, spacing = 24, 8
+        self._range_edit.setPlaceholderText("如 1-5, 8")
+
+        show_range_lbl = (not locked) and (not compact)
+        self._range_label.setVisible(show_range_lbl)
+
+        for wdg in (self._name_label, self._range_label, self._range_badge, self._btn_preview, self._btn_unlock):
+            wdg.ensurePolished()
+
+        used = pad_x + self._file_icon.width()
+        other_count = 1
+        if show_range_lbl:
+            used += self._range_label.sizeHint().width()
+            other_count += 1
+        if locked:
+            used += self._pw_edit.minimumWidth() + self._btn_unlock.sizeHint().width()
+            other_count += 2
+        else:
+            used += self._range_box.minimumWidth() + self._range_badge.sizeHint().width()
+            other_count += 2
+        used += self._btn_preview.sizeHint().width()
+        other_count += 1
+        used += other_count * spacing
+
+        max_cap = 116 if compact else 164
+        avail_name_w = max(48, min(max_cap, w - used - 6))
+        fm = QFontMetrics(self._name_label.font())
+        elided = fm.elidedText(
+            self._raw_name_text,
+            Qt.TextElideMode.ElideRight,
+            max(40, avail_name_w - 4),
+        )
+        self._name_label.setMinimumWidth(min(48, avail_name_w))
+        self._name_label.setMaximumWidth(avail_name_w)
+        self._name_label.setText(elided)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_responsive_layout()
+
+    def sync_page_range_from_preview(
+        self,
+        item_id: str,
+        page_range: str,
+        selected_pages: Sequence[int],
+    ) -> None:
+        """Update inline text box when checkboxes change in PreviewPanel."""
+        if self._current_item is None or self._current_item.item_id != item_id:
+            return
+        self._syncing = True
+        try:
+            self._range_edit.setText(page_range)
+            self._sync_clear_action()
+            self._update_range_badge(
+                page_range,
+                self._current_item.page_count,
+                selected_pages,
+                explicit_empty=(not (page_range or "").strip() and len(selected_pages) == 0),
+            )
+            self._update_responsive_layout()
+        finally:
+            self._syncing = False
+
+    def _update_range_badge(
+        self,
+        expr: str,
+        total_pages: int,
+        selected_pages: Optional[Sequence[int]] = None,
+        *,
+        explicit_empty: bool = False,
+    ) -> None:
+        cleaned = (expr or "").strip()
+        if total_pages <= 0:
+            self._range_valid = True
+            self._apply_range_border(True)
+            self._range_badge.set_badge("待预检", "neutral")
+            self._range_edit.setToolTip("")
+            return
+
+        if not cleaned:
+            self._range_valid = True
+            self._apply_range_border(True)
+            if explicit_empty:
+                self._range_badge.set_badge(f"0/{total_pages} 页", "warn")
+                self._range_edit.setToolTip("未选择页面，请至少勾选 1 页")
+            else:
+                self._range_badge.set_badge(f"全部 {total_pages} 页", "neutral")
+                self._range_edit.setToolTip(f"当前转换全部 {total_pages} 页")
+            return
+
+        try:
+            pages = parse_page_range(cleaned, total_pages)
+            self._range_valid = True
+            self._apply_range_border(True)
+            self._range_badge.set_badge(f"已选 {len(pages)}/{total_pages} 页", "info")
+            self._range_edit.setToolTip(f"有效页码：{format_page_range(pages, total_pages=total_pages)}")
+        except PageRangeError as exc:
+            self._range_valid = False
+            self._apply_range_border(False)
+            self._range_badge.set_badge("格式有误", "err")
+            self._range_edit.setToolTip(str(exc))
+        self._update_responsive_layout()
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        if watched is self._range_edit:
+            etype = event.type()
+            if etype == QEvent.Type.FocusIn:
+                self._range_focused = True
+                self._apply_range_border(self._range_valid)
+            elif etype == QEvent.Type.FocusOut:
+                self._range_focused = False
+                self._apply_range_border(self._range_valid)
+        return super().eventFilter(watched, event)
+
+    def _sync_clear_action(self) -> None:
+        has_text = bool(self._range_edit.text().strip())
+        self._btn_clear_range.setVisible(has_text and self._range_edit.isEnabled())
+
+    def _apply_range_border(self, valid: bool) -> None:
+        t = self._tokens
+        enabled = self._range_edit.isEnabled()
+        bg = t.bg_input if enabled else t.bg_elevated
+        if not valid:
+            border_css = f"1.5px solid {t.badge_err_fg}"
+        elif self._range_focused and enabled:
+            border_css = f"1px solid {t.accent}"
+        elif not enabled:
+            border_css = f"1px solid {t.border_subtle}"
+        else:
+            border_css = f"1px solid {t.border}"
+
+        self._range_box.setStyleSheet(
+            f"QFrame#RangeInputBox {{"
+            f" background-color: {bg};"
+            f" border: {border_css};"
+            f" border-radius: 7px;"
+            f"}}"
+        )
+        self._range_edit.setStyleSheet(
+            f"QLineEdit#PerFilePageRangeEdit {{"
+            f" background: transparent;"
+            f" border: none;"
+            f" padding: 0px;"
+            f" margin: 0px;"
+            f" min-height: 0px;"
+            f" color: {t.text_primary if enabled else t.btn_disabled_fg};"
+            f"}}"
+        )
+        self._btn_clear_range.setStyleSheet(
+            f"QToolButton#ClearRangeBtn {{"
+            f" background: transparent;"
+            f" border: none;"
+            f" border-radius: 4px;"
+            f" padding: 0px;"
+            f" min-width: 20px;"
