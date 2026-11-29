@@ -1,0 +1,228 @@
+    assert reloaded.ocr_hub_model == "accurate"
+    reloaded_opts = reloaded.to_convert_options()
+    assert reloaded_opts.ocr_provider == OCRProvider.OCR_HUB
+    assert reloaded_opts.ocr_hub_url == "https://ocr.example.com:8443"
+    assert reloaded_opts.ocr_hub_key == "hub-secret-123"
+    assert reloaded_opts.ocr_hub_model == "accurate"
+
+    # Switching to OFFICIAL / AUTO preserves user's saved custom ocr_hub_url & ocr_hub_key
+    reloaded_opts.ocr_provider = OCRProvider.OFFICIAL
+    reloaded.update_from_options(reloaded_opts)
+    mgr.save(reloaded)
+    official_reloaded = ConfigManager(cfg_file).load()
+    assert official_reloaded.ocr_provider == OCRProvider.OFFICIAL
+    assert official_reloaded.ocr_hub_url == "https://ocr.example.com:8443"
+    assert official_reloaded.ocr_hub_key == "hub-secret-123"
+
+    # Legacy config.json missing V1.3 fields or using "winrt" / "custom"
+    raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    raw["ocr_provider"] = "custom"
+    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+    assert ConfigManager(cfg_file).load().ocr_provider == OCRProvider.OCR_HUB
+
+    raw["ocr_provider"] = "winrt"
+    raw["ocr_hub_model"] = "bogus"
+    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+    winrt_cfg = ConfigManager(cfg_file).load()
+    assert winrt_cfg.ocr_provider == OCRProvider.LOCAL
+    assert winrt_cfg.ocr_hub_model == "fast"
+
+    for k in ("ocr_provider", "ocr_hub_url", "ocr_hub_key", "ocr_hub_model"):
+        raw.pop(k, None)
+    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+    missing_cfg = ConfigManager(cfg_file).load()
+    assert missing_cfg.ocr_provider == OCRProvider.AUTO
+    assert missing_cfg.ocr_hub_url == "127.0.0.1:18620"
+    assert missing_cfg.ocr_hub_key == ""
+    assert missing_cfg.ocr_hub_model == "fast"
+
+
+def test_v130_cli_ocr_engine_and_hub_flags(tmp_path: Path) -> None:
+    """Verify CLI --ocr-engine (auto/official/ocr_hub/custom/local) and --ocr-hub-* flags."""
+    from inkflow_pdf.cli import _build_parser
+
+    captured: list[ConvertOptions] = []
+
+    class _DummyHubWM:
+        def convert(
+            self,
+            task_id: str,
+            pdf_path: Path,
+            output_path: Path,
+            options: ConvertOptions,
+            **kwargs: object,
+        ) -> ConvertReport:
+            captured.append(options)
+            return ConvertReport(
+                task_id=task_id,
+                source_path=str(pdf_path),
+                output_path=str(output_path),
+                status=QueueItemStatus.DONE,
+                error_code=ErrorCode.OK,
+                mode=options.mode,
+                preset=options.preset,
+                ocr_mode=options.ocr_mode,
+                total_pages=1,
+                converted_pages=1,
+            )
+
+        def shutdown(self) -> None:
+            pass
+
+        def cancel_all(self) -> None:
+            pass
+
+    pdf = tmp_path / "hub_cli.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+
+    code = run_cli(
+        [
+            "convert",
+            str(pdf),
+            "--ocr-engine",
+            "ocr_hub",
+            "--ocr-hub-url",
+            "10.0.0.8:18620",
+            "--ocr-hub-key",
+            "cli-key-99",
+            "--ocr-hub-model",
+            "fast",
+            "--quiet",
+        ],
+        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+    )
+    assert code == EXIT_OK
+    assert len(captured) == 1
+    assert captured[0].ocr_provider == OCRProvider.OCR_HUB
+    assert captured[0].ocr_hub_url == "10.0.0.8:18620"
+    assert captured[0].ocr_hub_key == "cli-key-99"
+    assert captured[0].ocr_hub_model == "fast"
+
+    # Explicit --ocr-hub-url without --ocr-engine automatically promotes ocr_provider to OCR_HUB
+    code_url_only = run_cli(
+        ["convert", str(pdf), "--ocr-hub-url", "127.0.0.1:19000", "--quiet"],
+        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+    )
+    assert code_url_only == EXIT_OK
+    assert captured[1].ocr_provider == OCRProvider.OCR_HUB
+    assert captured[1].ocr_hub_url == "127.0.0.1:19000"
+
+    # Explicit --ocr-engine auto alongside --ocr-hub-url preserves AUTO
+    code_explicit_auto = run_cli(
+        [
+            "convert",
+            str(pdf),
+            "--ocr-engine",
+            "auto",
+            "--ocr-hub-url",
+            "127.0.0.1:19000",
+            "--quiet",
+        ],
+        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+    )
+    assert code_explicit_auto == EXIT_OK
+    assert captured[2].ocr_provider == OCRProvider.AUTO
+
+    # --ocr-engine official and --ocr-engine custom
+    assert (
+        run_cli(
+            ["convert", str(pdf), "--ocr-engine", "official", "--quiet"],
+            worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+        )
+        == EXIT_OK
+    )
+    assert captured[3].ocr_provider == OCRProvider.OFFICIAL
+
+    assert (
+        run_cli(
+            [
+                "convert",
+                str(pdf),
+                "--ocr-engine",
+                "custom",
+                "--ocr-hub-url",
+                "10.0.0.9:18620",
+                "--quiet",
+            ],
+            worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+        )
+        == EXIT_OK
+    )
+    assert captured[4].ocr_provider == OCRProvider.OCR_HUB
+    assert captured[4].ocr_hub_url == "10.0.0.9:18620"
+
+    # Invalid enum choices exit with code 2
+    assert run_cli(["convert", str(pdf), "--ocr-engine", "bad_engine"]) == EXIT_BAD_ARGS
+    assert run_cli(["convert", str(pdf), "--ocr-hub-model", "bad_model"]) == EXIT_BAD_ARGS
+
+    # Minimalist CLI help check (never exposes official IP or verbose disclaimers)
+    parser = _build_parser()
+    help_top = parser.format_help()
+    assert "绝不落盘" not in help_top
+    assert "43.155.231.14" not in help_top
+
+
+def test_v130_rthook_stub_crypto_pdfplumber_table_extract() -> None:
+    """Verify packaging/rthook_stub_crypto.py allows pdfplumber table extraction
+    in a clean subprocess where cryptography/cffi are completely blocked."""
+    repo_root = Path(__file__).resolve().parents[2]
+    rthook_path = repo_root / "packaging" / "rthook_stub_crypto.py"
+    assert rthook_path.is_file()
+
+    script = textwrap.dedent(
+        f"""
+        import importlib.abc
+        import io
+        import runpy
+        import sys
+
+        class _CryptoBlocker(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname in ("cryptography", "cffi", "_cffi_backend") or fullname.startswith(
+                    ("cryptography.", "cffi.")
+                ):
+                    raise ImportError(f"Blocked {{fullname}}")
+                return None
+
+        sys.meta_path.insert(0, _CryptoBlocker())
+        runpy.run_path({str(rthook_path)!r}, run_name="__main__")
+
+        import pymupdf
+        import pdfplumber
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=400, height=300)
+        # Draw a 2x2 grid table
+        for x in (50, 180, 310):
+            page.draw_line((x, 60), (x, 140))
+        for y in (60, 100, 140):
+            page.draw_line((50, y), (310, y))
+        page.insert_text((65, 85), "HeaderA", fontsize=11)
+        page.insert_text((195, 85), "HeaderB", fontsize=11)
+        page.insert_text((65, 125), "Val1", fontsize=11)
+        page.insert_text((195, 125), "Val2", fontsize=11)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            tables = pdf.pages[0].extract_tables()
+            assert len(tables) == 1, f"Expected 1 table, got {{tables}}"
+            assert tables[0][0] == ["HeaderA", "HeaderB"]
+            assert tables[0][1] == ["Val1", "Val2"]
+        assert "_cffi_backend" not in sys.modules
+        print("CRYPTO_STUB_TABLE_OK")
+        """
+    )
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "CRYPTO_STUB_TABLE_OK" in proc.stdout
+
+
+
+
+
