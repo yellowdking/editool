@@ -1,0 +1,864 @@
+"""Universal book page role filtering, OCR header/footer stripping, and cross-page refinement.
+
+Pure Python + Pillow + NumPy implementation (strictly zero OpenCV / cv2 runtime dependency).
+All heuristics are 100% generic across Chinese and English books (never hardcoding any
+specific book title, author, or publisher name).
+
+Two-pass architecture:
+- Pass A (Pre-OCR, zero/low cost):
+  * ``classify_pre_ocr_role`` / ``should_skip_page_before_ocr``
+  * Globally intercepts blank scanned pages (regardless of ``body_only``).
+  * Under ``body_only=True``, intercepts abnormal-dimension spines/dust-jackets and
+    high-saturation/high-ink covers & back covers before invoking OCR.
+- Pass B (Post-OCR, document-wide state machine):
+  * ``filter_and_refine_ocr_pages``
+  * Under ``body_only=True``, classifies and filters non-body pages (``COPYRIGHT``,
+    ``TITLE_PAGE``, ``FRONT_MATTER``, ``BACK_MATTER``, and ``TOC`` unless
+    ``body_only_keep_toc=True``), while keeping ``CHAPTER_DIVIDER`` (normalized to
+    ``Heading 1``), ``BODY``, and ``NOTES_REFS``.
+  * Strips repeating OCR running headers/footers and page numbers (and backfills
+    ``meta.header_footer`` when ``hf_mode == HeaderFooterMode.NATIVE``).
+  * Merges broken cross-page OCR prose paragraphs while deferring page-bottom
+    footnotes so footnotes never wedge into the middle of a sentence.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from enum import Enum
+import re
+import statistics
+from typing import Any, Sequence
+
+import numpy as np
+from PIL import Image
+
+from inkflow_pdf.core.models import ConvertOptions, HeaderFooterMode
+from inkflow_pdf.engine.ir import (
+    PageGeometry,
+    PageIR,
+    ParagraphBlock,
+    PreprocessMeta,
+    TextSpan,
+)
+
+
+class BookPageRole(str, Enum):
+    """Semantic structural role of a book page."""
+
+    COVER = "cover"
+    BACK_COVER = "back_cover"
+    SPINE_JACKET = "spine_jacket"
+    BLANK = "blank"
+    TITLE_PAGE = "title_page"
+    COPYRIGHT = "copyright"
+    TOC = "toc"
+    FRONT_MATTER = "front_matter"
+    CHAPTER_DIVIDER = "chapter_divider"
+    BODY = "body"
+    NOTES_REFS = "notes_refs"
+    BACK_MATTER = "back_matter"
+
+
+# ---------------------------------------------------------------------------
+# Generic Lexical & Structural Patterns (No Hardcoded Book / Publisher Names)
+# ---------------------------------------------------------------------------
+
+_SPINE_JACKET_TOC_RE = re.compile(
+    r"(?:书脊|护封|封套|腰封|勒口|环衬|spine|dust\s*jacket|jacket|endpaper|book\s*flap)",
+    re.IGNORECASE,
+)
+_BACK_COVER_TOC_RE = re.compile(
+    r"^(?:外?封底|内封底|后封面|封三|封四|back\s*cover|inside\s*back\s*cover|rear\s*cover)$",
+    re.IGNORECASE,
+)
+_COVER_TOC_RE = re.compile(
+    r"^(?:外?封面|内封面|前封面|封一|封二|封面图|cover|front\s*cover|inside\s*front\s*cover)$",
+    re.IGNORECASE,
+)
+_COPYRIGHT_TOC_RE = re.compile(
+    r"(?:版权页|版权信息|版权|copyright|colophon)",
+    re.IGNORECASE,
+)
+_TITLE_PAGE_TOC_RE = re.compile(
+    r"^(?:扉页|书名页|内封|主书名页|副书名页|title\s*page|half\s*title)$",
+    re.IGNORECASE,
+)
+_TOC_HEADING_RE = re.compile(
+    r"^(?:总?目录|目\s*次|contents|table\s*of\s*contents)$",
+    re.IGNORECASE,
+)
+
+# Copyright / CIP page independent feature groups (score >= 3 triggers COPYRIGHT)
+_COPYRIGHT_KEYWORD_GROUPS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:isbn|issn|标准书号|统一书号|书号)", re.IGNORECASE),
+    re.compile(r"(?:图书在版编目|在版编目|\bcip\b|cataloging[- ]in[- ]publication|library\s*of\s*congress)", re.IGNORECASE),
+    re.compile(r"(?:出版发行|出版社出版|published\s+by|出版者)", re.IGNORECASE),
+    re.compile(r"(?:责任编辑|策划编辑|特约编辑|文字编辑|装帧设计|封面设计|责任印制|责任校对|监制)"),
+    re.compile(r"(?:印张|开本)"),
+    re.compile(r"(?:字数|千字)"),
+    re.compile(r"(?:定价|书价)"),
+    re.compile(r"(?:版次|印次|第\d+版|第\d+次印刷|first\s+edition|first\s+published)", re.IGNORECASE),
+    re.compile(r"(?:版权所有|翻印必究|侵权必究|copyright|all\s+rights\s+reserved|©)", re.IGNORECASE),
+    re.compile(r"(?:印刷厂|印刷有限公司|印务|装订|经销|新华书店|发行部)"),
+    re.compile(r"(?:社址|邮编|邮政编码|客服电话|发行电话|举报电话|质量监督)"),
+)
+
+_PUBLISHER_CUE_RE = re.compile(
+    r"(?:出版社|出版公司|出版集团|印书馆|书局|出版中心|press|publishing|publishers)",
+    re.IGNORECASE,
+)
+_AUTHOR_TRANSLATOR_CUE_RE = re.compile(
+    r"(?:[\[（(][美英法德日俄意西澳加韩荷瑞挪奥比中港台][\]）)]"
+    r"|[著译编校辑]\s*$"
+    r"|编著|主编|副主编|编译|译注|审校"
+    r"|translated\s+by|edited\s+by|by\s+[A-Z][a-z]+)",
+    re.IGNORECASE,
+)
+
+_FRONT_MATTER_HEADING_RE = re.compile(
+    r"^(?:致谢|鸣谢|谢辞|感谢|前言|序|序言|自序|代序|总序|再版序|新版序|中文版序|"
+    r"译者序|译序|译前言|推荐序|导读|译者导读|献辞|献词|题献|凡例|体例说明|出版说明|"
+    r"编者按|内容简介|内容提要|作者简介|译者简介|文前|前记|"
+    r"acknowledgments?|acknowledgements?|preface|foreword|dedication|"
+    r"translator['’]?s?\s*(?:note|preface)|editor['’]?s?\s*note|about\s+the\s+author)$",
+    re.IGNORECASE,
+)
+
+_BODY_START_HEADING_RE = re.compile(
+    r"^(?:导论|绪论|引言|引论|总论|正文|"
+    r"第[一1][章节篇部卷回编]|"
+    r"chapter\s*(?:1|i|one)\b|part\s*(?:1|i|one)\b|introduction|prologue)",
+    re.IGNORECASE,
+)
+
+_CHAPTER_PREFIX_ONLY_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百千万零〇0-9]{1,5}[章节篇部卷回编]|"
+    r"(?:chapter|part|section|book)\s*(?:[0-9]{1,3}|[ivxlcdm]{1,6}|one|two|three|four|five|six|seven|eight|nine|ten))$",
+    re.IGNORECASE,
+)
+
+_CHAPTER_HEADING_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百千万零〇0-9]{1,5}[章节篇部卷回编]\b|"
+    r"第[一二三四五六七八九十百千万零〇0-9]{1,5}[章节篇部卷回编]|"
+    r"(?:chapter|part|section|book)\s*(?:[0-9]{1,3}|[ivxlcdm]{1,6})\b|"
+    r"(?:导论|绪论|引言|引论|结语|结论|尾声|总论|introduction|conclusion|epilogue)(?:$|[:：\s]))",
+    re.IGNORECASE,
+)
+
+_NOTES_REFS_HEADING_RE = re.compile(
+    r"^(?:注释|尾注|脚注|参考文献|参考书目|引用文献|征引文献|文献目录|索引|术语表|"
+    r"附录(?:[A-Z0-9一二三四五六七八九十]*)?|"
+    r"notes|endnotes|references|bibliography|works\s*cited|index|glossary|appendix(?:\s*[A-Z0-9]+)?)$",
+    re.IGNORECASE,
+)
+
+_BACK_MATTER_HEADING_RE = re.compile(
+    r"^(?:后记|跋|译后记|编后记|译者后记|作者后记|出版后记|致谢|鸣谢|版权说明|"
+    r"延伸阅读|书目推荐|相关书目|封底文字|作者简介|译者简介|"
+    r"afterword|postscript|colophon|acknowledgments?|acknowledgements?|about\s+the\s+author)$",
+    re.IGNORECASE,
+)
+
+_ROMAN_NUM_RE = re.compile(r"^[IVXLCDM]{1,6}$|^[ivxlcdm]{1,6}$")
+_ARABIC_NUM_RE = re.compile(r"^\d{1,4}$")
+_STANDALONE_PAGE_NUM_RE = re.compile(
+    r"^\s*(?:[-—–·•~]\s*)?"
+    r"(?P<num>\d{1,4}|[IVXLCDM]{1,6}|[ivxlcdm]{1,6}|第\s*\d{1,4}\s*页|page\s*\d{1,4}(?:\s*/\s*\d{1,4})?)"
+    r"\s*(?:[-—–·•~]\s*)?$",
+    re.IGNORECASE,
+)
+_COMPOSITE_LEADING_NUM_RE = re.compile(
+    r"^\s*(?P<num>\d{1,4}|[IVXLCDM]{1,6}|[ivxlcdm]{1,6})(?:\s+|(?<=0\d{2})(?=[\u4e00-\u9fff]))(?P<label>.+?)\s*$"
+)
+_COMPOSITE_TRAILING_NUM_RE = re.compile(
+    r"^\s*(?P<label>.+?)(?:\s+|(?=0\d{2}$))(?P<num>\d{1,4}|[IVXLCDM]{1,6}|[ivxlcdm]{1,6})\s*$"
+)
+_TOC_ENTRY_LINE_RE = re.compile(
+    r"(?:\t\s*(?:\d{1,4}|[IVXLCDM]{1,6}|[ivxlcdm]{1,6})\s*$"
+    r"|(?:[.·…]{2,}|\s{2,})\s*(?:\d{1,4}|[IVXLCDM]{1,6}|[ivxlcdm]{1,6})\s*$"
+    r"|^\s*(?:\d{1,4}|[IVXLCDM]{1,6}|[ivxlcdm]{1,6})\s{2,}\S+)"
+)
+_FOOTNOTE_START_RE = re.compile(
+    r"^(?:[\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u2776-\u277f]"
+    r"|\[\d{1,3}\]\s*\S"
+    r"|(?:译注|原注|编者注|作者注|注\s*\d*|Note\s*\d*)[：:\s])",
+    re.IGNORECASE,
+)
+_LIST_OR_CLAUSE_START_RE = re.compile(
+    r"^(?:[•●▪■◆◇○►▶✓✔★☆]\s*"
+    r"|[-–—\*]\s+"
+    r"|[\u2460-\u2473\u2474-\u249b\u3220-\u3229]\s*"
+    r"|\d{1,3}(?:\.\d{1,3}){0,2}[.、)）]\s*"
+    r"|[（(]\d{1,3}[)）]\s*"
+    r"|[一二三四五六七八九十]+[、.．]\s*"
+    r"|[（(][一二三四五六七八九十]+[)）]\s*"
+    r"|第[一二三四五六七八九十百千0-9]+[章节条款篇部])"
+)
+_SENTENCE_END_PUNCT = set("。！？.!?;；…")
+_CLOSING_WRAPPER_PUNCT = set("”’\"'）】》」』)>")
+
+
+# ---------------------------------------------------------------------------
+# Image Helpers (Pure Pillow + NumPy, Zero cv2)
+# ---------------------------------------------------------------------------
+
+
+def _to_rgb_ndarray(img_rgb: Any) -> np.ndarray | None:
+    if img_rgb is None:
+        return None
+    if isinstance(img_rgb, Image.Image) or (hasattr(img_rgb, "convert") and hasattr(img_rgb, "size")):
+        return np.asarray(img_rgb.convert("RGB"), dtype=np.uint8)
+    arr = np.asarray(img_rgb)
+    if arr.size == 0:
+        return None
+    if arr.ndim == 2:
+        g = arr.astype(np.uint8)
+        return np.stack([g, g, g], axis=-1)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        return arr[:, :, :3].astype(np.uint8)
+    return None
+
+
+def _is_effectively_blank_fallback(img_rgb: Any) -> bool:
+    """Pure NumPy fallback blank-scan detector (matches image_enhance contract)."""
+    arr = _to_rgb_ndarray(img_rgb)
+    if arr is None or arr.size == 0:
+        return False
+    h, w = arr.shape[:2]
+    if h < 4 or w < 4:
+        return True
+    scale = min(1.0, 300.0 / float(max(h, w)))
+    if scale < 1.0:
+        sw = max(4, int(round(w * scale)))
+        sh = max(4, int(round(h * scale)))
+        gray_im = Image.fromarray(arr, mode="RGB").resize((sw, sh), Image.Resampling.BILINEAR).convert("L")
+        gray = np.asarray(gray_im, dtype=np.uint8)
+    else:
+        gray = np.asarray(Image.fromarray(arr, mode="RGB").convert("L"), dtype=np.uint8)
+
+    gh, gw = gray.shape[:2]
+    by = max(0, int(gh * 0.03))
+    bx = max(0, int(gw * 0.03))
+    inner = gray[by : max(by + 1, gh - by), bx : max(bx + 1, gw - bx)]
+    if inner.size == 0:
+        inner = gray
+
+    dark_ratio = float(np.mean(inner < 210))
+    if dark_ratio < 0.0005:
+        return True
+    p02, p98 = np.percentile(inner, [2, 98])
+    return dark_ratio < 0.0015 and float(p98 - p02) < 25.0
+
+
+def _check_blank_image(img_rgb: Any) -> bool:
+    """Call image_enhance.is_effectively_blank_image when available, else pure NumPy fallback."""
+    if img_rgb is None:
+        return False
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import is_effectively_blank_image
+
+        arr = _to_rgb_ndarray(img_rgb)
+        if arr is None:
+            return False
+        return bool(is_effectively_blank_image(arr))
+    except Exception:
+        return _is_effectively_blank_fallback(img_rgb)
+
+
+def _compute_visual_cover_metrics(img_rgb: Any) -> tuple[float, float, float, float]:
+    """Return (rgb_sat_mean, ink_ratio, dark_bg_ratio, p90_gray) on a fast <=240px downsample."""
+    arr = _to_rgb_ndarray(img_rgb)
+    if arr is None or arr.size == 0:
+        return 0.0, 0.0, 0.0, 255.0
+    h, w = arr.shape[:2]
+    scale = min(1.0, 240.0 / float(max(h, w, 1)))
+    if scale < 1.0:
+        sw = max(4, int(round(w * scale)))
+        sh = max(4, int(round(h * scale)))
+        small = np.asarray(
+            Image.fromarray(arr, mode="RGB").resize((sw, sh), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+    else:
+        small = arr
+
+    r = small[:, :, 0].astype(np.float32)
+    g = small[:, :, 1].astype(np.float32)
+    b = small[:, :, 2].astype(np.float32)
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    rgb_sat = float(np.mean(sat))
+
+    gray = 0.299 * r + 0.587 * g + 0.114 * b
+    ink_ratio = float(np.mean(gray < 180.0))
+    dark_bg_ratio = float(np.mean(gray < 120.0))
+    p90 = float(np.percentile(gray, 90))
+    return rgb_sat, ink_ratio, dark_bg_ratio, p90
+
+
+# ---------------------------------------------------------------------------
+# Pass A: Pre-OCR Zero/Low-Cost Filtering
+# ---------------------------------------------------------------------------
+
+
+def _normalize_compact(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").strip()
+
+
+def _normalize_toc_titles(toc_title: str | Sequence[str] | None) -> list[str]:
+    if not toc_title:
+        return []
+    if isinstance(toc_title, str):
+        s = toc_title.strip()
+        return [s] if s else []
+    return [str(t).strip() for t in toc_title if str(t or "").strip()]
+
+
+def _extract_median_dims(
+    median_geom: PageGeometry | tuple[float, float] | None,
+) -> tuple[float, float]:
+    if median_geom is None:
+        return 0.0, 0.0
+    if isinstance(median_geom, PageGeometry):
+        return float(median_geom.width_pt), float(median_geom.height_pt)
+    if isinstance(median_geom, (tuple, list)) and len(median_geom) >= 2:
+        return float(median_geom[0]), float(median_geom[1])
+    return 0.0, 0.0
+
+
+def classify_pre_ocr_role(
+    page_index: int,
+    total_pages: int,
+    page_geom: PageGeometry,
+    img_rgb: Any = None,
+    toc_title: str | Sequence[str] = "",
+    median_geom: PageGeometry | tuple[float, float] | None = None,
+) -> BookPageRole | None:
+    """Pass A pre-OCR classifier returning a non-body ``BookPageRole`` or ``None`` if uncertain.
+
+    Detects:
+    1. ``BLANK``: pure white / effectively empty scanned image.
+    2. ``SPINE_JACKET``: abnormal width or height (>40% deviation from median page size)
+       within first/last 5 pages, or explicit spine/jacket PDF bookmark.
+    3. ``COVER`` / ``BACK_COVER``: high color saturation / high ink / shaded full-bleed
+       graphic within first/last 3 pages, or explicit cover/back-cover PDF bookmark.
+    """
+    # 1. Pure blank scanned image check
+    if img_rgb is not None and _check_blank_image(img_rgb):
+        return BookPageRole.BLANK
+
+    total = max(1, int(total_pages))
+    in_front_5 = page_index < 5
+    in_back_5 = total >= 4 and page_index >= max(0, total - 5)
+    in_front_3 = page_index < min(3, max(1, total // 2 if total >= 2 else 1))
+    in_back_3 = total >= 4 and page_index >= max(0, total - 3)
+
+    # 2. Bookmark / TOC title cues on outer pages
+    titles = _normalize_toc_titles(toc_title)
+    for raw_t in titles:
+        compact = _normalize_compact(raw_t)
+        if not compact:
+            continue
+        if (in_front_5 or in_back_5) and _SPINE_JACKET_TOC_RE.search(raw_t):
+            return BookPageRole.SPINE_JACKET
+        if in_back_5 and _BACK_COVER_TOC_RE.match(compact):
+            return BookPageRole.BACK_COVER
+        if in_front_5 and _COVER_TOC_RE.match(compact):
+            return BookPageRole.COVER
+        if in_back_5 and _COVER_TOC_RE.match(compact):
+            return BookPageRole.BACK_COVER
+
+    # 3. Abnormal page dimensions in first/last 5 pages (e.g. narrow spine or unfolded jacket)
+    med_w, med_h = _extract_median_dims(median_geom)
+    if (in_front_5 or in_back_5) and med_w > 1.0 and med_h > 1.0:
+        w_dev = abs(float(page_geom.width_pt) - med_w) / med_w
+        h_dev = abs(float(page_geom.height_pt) - med_h) / med_h
+        if w_dev > 0.40 or h_dev > 0.40:
+            return BookPageRole.SPINE_JACKET
+
+    # 4. Visual cover / back-cover features in first/last 3 pages
+    if img_rgb is not None and (in_front_3 or in_back_3) and total >= 3:
+        rgb_sat, ink_ratio, dark_bg_ratio, p90 = _compute_visual_cover_metrics(img_rgb)
+        is_cover_visual = (
+            rgb_sat >= 18.0
+            or ink_ratio > 0.22
+            or dark_bg_ratio > 0.16
+            or (p90 < 230.0 and ink_ratio >= 0.15)
+        )
+        if is_cover_visual:
+            return BookPageRole.COVER if in_front_3 else BookPageRole.BACK_COVER
+
+    return None
+
+
+def should_skip_page_before_ocr(
+    page_index: int,
+    total_pages: int,
+    geom: PageGeometry,
+    median_w: float,
+    median_h: float,
+    img_rgb: Any,
+    toc_titles: Sequence[str] | str | None,
+    options: ConvertOptions,
+) -> tuple[bool, BookPageRole]:
+    """Frozen Pass A gate deciding whether a page should be skipped before OCR.
+
+    - ``BLANK`` is ALWAYS skipped (regardless of ``options.body_only``) so blank
+      scans never fall back to full-page white JPEGs.
+    - ``SPINE_JACKET``, ``COVER``, and ``BACK_COVER`` are skipped only when
+      ``options.body_only`` is ``True``.
+    """
+    if img_rgb is not None and _check_blank_image(img_rgb):
+        return True, BookPageRole.BLANK
+
+    if not getattr(options, "body_only", False):
+        return False, BookPageRole.BODY
+
+    role = classify_pre_ocr_role(
+        page_index=page_index,
+        total_pages=total_pages,
+        page_geom=geom,
+        img_rgb=img_rgb,
+        toc_title=toc_titles or "",
+        median_geom=(median_w, median_h) if (median_w > 0 and median_h > 0) else None,
+    )
+    if role in (
+        BookPageRole.BLANK,
+        BookPageRole.SPINE_JACKET,
+        BookPageRole.COVER,
+        BookPageRole.BACK_COVER,
+    ):
+        return True, role
+    return False, BookPageRole.BODY
+
+
+# ---------------------------------------------------------------------------
+# Pass B Helpers: Page-Level Feature Extraction & Role State Machine
+# ---------------------------------------------------------------------------
+
+
+def _is_cjk_char(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        0x3000 <= cp <= 0x303F
+        or 0x3040 <= cp <= 0x31FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFE30 <= cp <= 0xFE4F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x20000 <= cp <= 0x323AF
+    )
+
+
+def _char_jaccard(a: str, b: str) -> float:
+    sa = {ch for ch in re.sub(r"\s+", "", a).lower() if ch.isalnum() or _is_cjk_char(ch)}
+    sb = {ch for ch in re.sub(r"\s+", "", b).lower() if ch.isalnum() or _is_cjk_char(ch)}
+    if not sa or not sb:
+        return 0.0
+    inter = len(sa & sb)
+    union = len(sa | sb)
+    return inter / float(union) if union > 0 else 0.0
+
+
+def _parse_roman_int(token: str) -> int | None:
+    s = token.strip().upper()
+    if not s or not _ROMAN_NUM_RE.match(s):
+        return None
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = vals.get(ch, 0)
+        if v < prev:
+            total -= v
+        else:
+            total += v
+            prev = v
+    return total if 1 <= total <= 200 else None
+
+
+def _parse_page_num_token(text: str) -> tuple[str | None, int | None, str]:
+    """Extract (kind='arabic'|'roman'|None, int_value, remaining_label) from a short edge line."""
+    s = (text or "").strip()
+    if not s or len(s) > 60:
+        return None, None, ""
+
+    m_standalone = _STANDALONE_PAGE_NUM_RE.match(s)
+    if m_standalone:
+        tok = m_standalone.group("num").strip()
+        m_digits = re.search(r"\d{1,4}", tok)
+        if m_digits:
+            return "arabic", int(m_digits.group(0)), ""
+        rv = _parse_roman_int(tok)
+        if rv is not None:
+            return "roman", rv, ""
+
+    m_lead = _COMPOSITE_LEADING_NUM_RE.match(s)
+    if m_lead:
+        tok = m_lead.group("num")
+        label = m_lead.group("label").strip(" -—–·•|")
+        if label:
+            if _ARABIC_NUM_RE.match(tok):
+                return "arabic", int(tok), label
+            rv = _parse_roman_int(tok)
+            if rv is not None and len(tok) <= 5:
+                return "roman", rv, label
+
+    m_trail = _COMPOSITE_TRAILING_NUM_RE.match(s)
+    if m_trail:
+        tok = m_trail.group("num")
+        label = m_trail.group("label").strip(" -—–·•|")
+        if label:
+            if _ARABIC_NUM_RE.match(tok):
+                return "arabic", int(tok), label
+            rv = _parse_roman_int(tok)
+            if rv is not None and len(tok) <= 5:
+                return "roman", rv, label
+
+    return None, None, ""
+
+
+def _page_paragraphs(page: PageIR) -> list[ParagraphBlock]:
+    return [b for b in page.blocks if isinstance(b, ParagraphBlock) and (b.text or "").strip()]
+
+
+def _detect_edge_page_number(page: PageIR) -> tuple[str | None, int | None]:
+    """Inspect top/bottom 14% short lines of a page for Roman or Arabic page numbering."""
+    paras = _page_paragraphs(page)
+    if not paras:
+        return None, None
+    page_h = max(float(page.geometry.height_pt or 842.0), 100.0)
+    # Check bottom band first (most books put page numbers at footer), then top band
+    candidates: list[ParagraphBlock] = []
+    for p in reversed(paras[-2:]):
+        if p.bbox[1] >= page_h * 0.84 and len(p.text.strip()) <= 55 and not _FOOTNOTE_START_RE.match(p.text.strip()):
+            candidates.append(p)
+    for p in paras[:2]:
+        if p.bbox[3] <= page_h * 0.16 and len(p.text.strip()) <= 55:
+            candidates.append(p)
+
+    for cand in candidates:
+        kind, val, _ = _parse_page_num_token(cand.text)
+        if kind is not None and val is not None:
+            return kind, val
+    return None, None
+
+
+def _copyright_keyword_score(full_text_compact: str, full_text_raw: str) -> int:
+    score = 0
+    for pat in _COPYRIGHT_KEYWORD_GROUPS:
+        if pat.search(full_text_compact) or pat.search(full_text_raw):
+            score += 1
+    return score
+
+
+def _is_toc_page(
+    page: PageIR,
+    toc_titles: list[str],
+    prev_was_toc: bool,
+    page_pos_idx: int,
+    total_pages: int,
+) -> bool:
+    if str(getattr(page, "page_role", "") or "").lower() == BookPageRole.TOC.value:
+        return True
+    paras = _page_paragraphs(page)
+    if not paras:
+        return False
+
+    flagged_toc = sum(1 for p in paras if getattr(p, "is_toc_entry", False))
+    top_compact = [_normalize_compact(p.text) for p in paras[:3]]
+    has_toc_heading = any(_TOC_HEADING_RE.match(c) for c in top_compact)
+    has_toc_bookmark = any(_TOC_HEADING_RE.match(_normalize_compact(t)) for t in toc_titles)
+
+    if flagged_toc >= 2:
+        return True
+    if flagged_toc >= 1 and (has_toc_heading or has_toc_bookmark):
+        return True
+
+    entry_like = sum(1 for p in paras if _TOC_ENTRY_LINE_RE.search(p.text))
+    if (has_toc_heading or has_toc_bookmark) and (entry_like >= 2 or len(paras) >= 3):
+        # Verify lines are reasonably short (not a body page accidentally titled "目录")
+        short_ratio = sum(1 for p in paras if len(p.text.strip()) <= 65) / float(len(paras))
+        if short_ratio >= 0.70:
+            return True
+
+    in_front_zone = page_pos_idx < max(15, int(total_pages * 0.18))
+    if (prev_was_toc or in_front_zone) and entry_like >= 4 and (entry_like / float(len(paras))) >= 0.40:
+        return True
+
+    return False
+
+
+def _is_chapter_divider_page(page: PageIR, toc_titles: list[str]) -> bool:
+    """Return True if page is a sparse half-title chapter divider (e.g. '第X章 + 标题')."""
+    if any(b.block_type == "table" for b in page.blocks):
+        return False
+    paras = _page_paragraphs(page)
+    if not (1 <= len(paras) <= 6):
+        return False
+    # Exclude publisher/title pages and TOC pages
+    full_compact = _normalize_compact(" ".join(p.text for p in paras))
+    if len(full_compact) > 110:
+        return False
+    if max(len(p.text.strip()) for p in paras) > 55:
+        return False
+    if _PUBLISHER_CUE_RE.search(full_compact) or _copyright_keyword_score(full_compact, " ".join(p.text for p in paras)) >= 2:
+        return False
+    if any(_TOC_HEADING_RE.match(_normalize_compact(p.text)) for p in paras[:3]):
+        return False
+
+    for p in paras[:5]:
+        txt = p.text.strip()
+        if _CHAPTER_HEADING_RE.match(txt) or _CHAPTER_PREFIX_ONLY_RE.match(_normalize_compact(txt)):
+            return True
+    for t in toc_titles:
+        if _CHAPTER_HEADING_RE.match(t.strip()):
+            return True
+    return False
+
+
+def _normalize_chapter_divider_page(page: PageIR) -> None:
+    """Normalize a chapter divider page's chapter heading into Heading 1 and demote decorative text."""
+    paras = _page_paragraphs(page)
+    if not paras:
+        return
+
+    # Reset decorative running/display lines first so only the true chapter heading gets Heading 1
+    for p in paras:
+        p.heading_level = 0
+        p.bold = False
+        for sp in p.spans or ():
+            sp.bold = False
+
+    match_idx = -1
+    is_prefix_only = False
+    for idx, p in enumerate(paras):
+        txt = p.text.strip()
+        if _CHAPTER_PREFIX_ONLY_RE.match(_normalize_compact(txt)):
+            match_idx = idx
+            is_prefix_only = True
+            break
+        if _CHAPTER_HEADING_RE.match(txt):
+            match_idx = idx
+            break
+
+    if (
+        match_idx >= 0
+        and is_prefix_only
+        and (match_idx + 1) < len(paras)
+        and len(paras[match_idx + 1].text.strip()) <= 45
+        and not _CHAPTER_HEADING_RE.match(paras[match_idx + 1].text.strip())
+    ):
+        p_chap = paras[match_idx]
+        p_title = paras[match_idx + 1]
+        merged_txt = f"{p_chap.text.strip()} {p_title.text.strip()}"
+        p_chap.text = merged_txt
+        p_chap.heading_level = 1
+        p_chap.bold = True
+        p_chap.first_line_indent_pt = 0.0
+        p_chap.spans = [
+            TextSpan(
+                text=merged_txt,
+                font_name=p_chap.spans[0].font_name if p_chap.spans else "",
+                font_size_pt=max(p_chap.font_size_pt, p_title.font_size_pt, 15.0),
+                bold=True,
+                color_hex=p_chap.color_hex,
+            )
+        ]
+        page.blocks = [b for b in page.blocks if b is not p_title]
+    elif match_idx >= 0:
+        target = paras[match_idx]
+        target.heading_level = 1
+        target.bold = True
+        target.first_line_indent_pt = 0.0
+        for sp in target.spans or ():
+            sp.bold = True
+    else:
+        paras[0].heading_level = 1
+        paras[0].bold = True
+        paras[0].first_line_indent_pt = 0.0
+        for sp in paras[0].spans or ():
+            sp.bold = True
+
+
+def _is_title_page(page: PageIR, toc_titles: list[str], total_pages: int = 10) -> bool:
+    """Detect front title/half-title page before body starts (short lines + publisher/author/centered)."""
+    if any(b.block_type == "table" for b in page.blocks):
+        return False
+    paras = _page_paragraphs(page)
+    if not paras:
+        return False
+
+    raw_join = "\n".join(p.text.strip() for p in paras)
+    compact = _normalize_compact(raw_join)
+    if len(compact) >= 120:
+        return False
+    if max(len(_normalize_compact(p.text)) for p in paras) >= 40:
+        return False
+
+    if any(_TITLE_PAGE_TOC_RE.match(_normalize_compact(t)) for t in toc_titles):
+        return True
+    if _PUBLISHER_CUE_RE.search(raw_join) or _PUBLISHER_CUE_RE.search(compact):
+        return True
+    if _AUTHOR_TRANSLATOR_CUE_RE.search(raw_join):
+        return True
+
+    # Prose sentences ending with Chinese period are body text, not title pages
+    if any(p.text.strip().endswith("。") for p in paras):
+        return False
+
+    # Multi-page book half-title page: all short centered lines before body/TOC
+    if total_pages >= 4 and len(paras) <= 5 and all(len(_normalize_compact(p.text)) <= 24 for p in paras):
+        centered_cnt = sum(1 for p in paras if p.alignment == "center")
+        if centered_cnt == len(paras) and (len(paras) >= 2 or paras[0].font_size_pt >= 14.0):
+            return True
+    return False
+
+
+def _classify_pages_pass_b(
+    pages: list[PageIR],
+    meta: PreprocessMeta,
+) -> dict[int, BookPageRole]:
+    """Classify every PageIR into a semantic ``BookPageRole`` via a generic book state machine."""
+    total = len(pages)
+    if total == 0:
+        return {}
+
+    # Map page_index -> list of PDF bookmark titles
+    toc_by_page: dict[int, list[str]] = {}
+    for item in getattr(meta, "toc", None) or []:
+        t = str(getattr(item, "title", "") or "").strip()
+        pidx = int(getattr(item, "page_index", -1))
+        if t and pidx >= 0:
+            toc_by_page.setdefault(pidx, []).append(t)
+
+    # First pass: inspect edge page numbers & basic text metrics
+    edge_nums: list[tuple[str | None, int | None]] = [_detect_edge_page_number(p) for p in pages]
+
+    roles: dict[int, BookPageRole] = {}
+    body_started = False
+    in_front_matter = False
+    front_matter_pages = 0
+    in_notes_refs = False
+    in_back_matter = False
+    prev_was_toc = False
+
+    orig_total = max(total, int(getattr(meta, "original_page_count", 0) or 0))
+    is_subset = orig_total > total
+    eff_total = orig_total if is_subset else total
+
+    front_cap = max(15, int(eff_total * 0.22))
+    back_zone_start = int(eff_total * 0.85) if eff_total >= 8 else max(1, eff_total - 2)
+    copyright_front_limit = min(12, max(4, int(eff_total * 0.12))) if eff_total > 20 else eff_total
+    copyright_back_start = max(0, eff_total - max(12, int(eff_total * 0.12))) if eff_total > 20 else 0
+    title_front_limit = min(10, max(4, int(eff_total * 0.15)))
+
+    for pos, page in enumerate(pages):
+        pidx = page.page_index
+        eff_idx = (
+            int(getattr(page.geometry, "source_page_index", pidx)) if is_subset else pos
+        )
+        existing_role = str(getattr(page, "page_role", "") or getattr(page, "book_role", "") or "").lower()
+        if existing_role in (
+            BookPageRole.COVER.value,
+            BookPageRole.BACK_COVER.value,
+            BookPageRole.SPINE_JACKET.value,
+            BookPageRole.BLANK.value,
+        ):
+            roles[pos] = BookPageRole(existing_role)
+            prev_was_toc = False
+            continue
+
+        paras = _page_paragraphs(page)
+        has_non_para = any(b.block_type in ("table", "image") for b in page.blocks)
+        if page.source_kind == "blank_scan" or (not paras and not has_non_para):
+            roles[pos] = BookPageRole.BLANK
+            prev_was_toc = False
+            continue
+
+        toc_titles = toc_by_page.get(pidx, [])
+        raw_text = "\n".join(p.text.strip() for p in paras)
+        compact_text = _normalize_compact(raw_text)
+        total_chars = len(compact_text)
+        top_compacts = [_normalize_compact(p.text) for p in paras[:2]]
+        edge_kind, edge_val = edge_nums[pos]
+
+        # 1. Explicit Cover / Back-Cover / Spine bookmark check
+        if eff_idx < 5 or eff_idx >= eff_total - 5:
+            for t in toc_titles:
+                tc = _normalize_compact(t)
+                if _SPINE_JACKET_TOC_RE.search(t):
+                    roles[pos] = BookPageRole.SPINE_JACKET
+                    break
+                if eff_idx >= eff_total - 5 and _BACK_COVER_TOC_RE.match(tc):
+                    roles[pos] = BookPageRole.BACK_COVER
+                    break
+                if eff_idx < 5 and _COVER_TOC_RE.match(tc):
+                    roles[pos] = BookPageRole.COVER
+                    break
+            if pos in roles:
+                prev_was_toc = False
+                continue
+
+        # 2. COPYRIGHT page (front/back edges, or anywhere in small <=20p docs)
+        in_copyright_zone = (eff_idx < copyright_front_limit) or (eff_idx >= copyright_back_start)
+        if in_copyright_zone:
+            c_score = _copyright_keyword_score(compact_text, raw_text)
+            bm_copyright = any(_COPYRIGHT_TOC_RE.search(t) for t in toc_titles)
+            if (c_score >= 4) or (c_score >= 3 and total_chars < 1600) or (bm_copyright and c_score >= 1):
+                roles[pos] = BookPageRole.COPYRIGHT
+                prev_was_toc = False
+                continue
+
+        # 3. TOC page
+        if _is_toc_page(page, toc_titles, prev_was_toc, eff_idx, eff_total):
+            roles[pos] = BookPageRole.TOC
+            prev_was_toc = True
+            in_front_matter = False
+            continue
+        prev_was_toc = False
+
+        # 4. CHAPTER_DIVIDER (before checking TITLE_PAGE so "第一章" divider isn't confused with title page)
+        if _is_chapter_divider_page(page, toc_titles):
+            roles[pos] = BookPageRole.CHAPTER_DIVIDER
+            body_started = True
+            in_front_matter = False
+            in_notes_refs = False
+            continue
+
+        # 5. Pre-body zone: check BODY start triggers, TITLE_PAGE, FRONT_MATTER
+        if not body_started:
+            # Explicit body-start heading or bookmark (e.g. "导论", "第一章", "Introduction")
+            has_body_start_heading = any(
+                _BODY_START_HEADING_RE.match(c) for c in top_compacts
+            ) or any(_BODY_START_HEADING_RE.match(_normalize_compact(t)) for t in toc_titles)
+            has_front_heading = any(
+                _FRONT_MATTER_HEADING_RE.match(c) for c in top_compacts
+            ) or any(_FRONT_MATTER_HEADING_RE.match(_normalize_compact(t)) for t in toc_titles)
+
+            # Arabic page number 1 / 001 (or small Arabic page number when not a front-matter heading)
+            is_arabic_start = (edge_kind == "arabic" and edge_val is not None and 1 <= edge_val <= 3 and not has_front_heading)
+
+            if has_body_start_heading or is_arabic_start:
+                body_started = True
+                in_front_matter = False
+                roles[pos] = BookPageRole.BODY
+                continue
+
+            # Front matter entry (heading match or Roman numeral page footer)
+            if has_front_heading or (edge_kind == "roman" and eff_idx < front_cap):
+                roles[pos] = BookPageRole.FRONT_MATTER
+                in_front_matter = True
+                front_matter_pages += 1
+                continue
+
+            # Front matter continuation (e.g. page 2 of Acknowledgments)
+            if in_front_matter and front_matter_pages < front_cap and eff_idx < front_cap:
+                roles[pos] = BookPageRole.FRONT_MATTER
+                front_matter_pages += 1
+                continue
+
+            # Title / half-title page in front pages before body begins
