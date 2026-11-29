@@ -216,10 +216,707 @@ def parse_ocr_hub_endpoint(
         norm = f"https://{rest}"
     elif "://" not in raw:
         try:
-            ip6 = ipaddress.IPconeAddress(raw) if False else ipaddress.IPv6Address(raw)
+            ip6 = ipaddress.IPv6Address(raw)
+            norm = f"http://[{ip6}]"
         except ValueError:
             norm = f"http://{raw}"
-        else:
-            norm = f"http://[{ip6}]"
     else:
         norm = raw
+
+    split = urllib.parse.urlsplit(norm)
+    eff_scheme = split.scheme.lower()
+    if eff_scheme not in ("http", "https") or not split.hostname:
+        raise ValueError("地址无效")
+
+    host_clean = split.hostname.strip()
+    if not host_clean or ".." in host_clean:
+        raise ValueError("地址无效")
+
+    try:
+        raw_port = split.port
+    except ValueError as exc:
+        raise ValueError("地址无效") from exc
+
+    eff_port = int(raw_port) if raw_port is not None else (443 if eff_scheme == "https" else def_port)
+    if not (1 <= eff_port <= 65535):
+        raise ValueError("地址无效")
+
+    # Prefer IPv4 127.0.0.1 for "localhost" to avoid Windows dual-stack ::1 1s SYN delay
+    if host_clean.lower() == "localhost" and eff_scheme == "http":
+        host_clean = "127.0.0.1"
+
+    path = re.sub(r"/+", "/", split.path or "").rstrip("/")
+    for _ in range(2):
+        matched = False
+        lower_path = path.lower()
+        for suffix in _STRIP_PATH_SUFFIXES:
+            if lower_path.endswith(suffix):
+                path = path[: len(path) - len(suffix)].rstrip("/")
+                matched = True
+                break
+        if not matched:
+            break
+    base_path = path
+
+    netloc_host = f"[{host_clean}]" if ":" in host_clean else host_clean
+    if eff_scheme == "https" and eff_port == 443 and raw_port is None:
+        netloc = netloc_host
+    else:
+        netloc = f"{netloc_host}:{eff_port}"
+    base_url = f"{eff_scheme}://{netloc}{base_path}"
+    return (eff_scheme, host_clean, eff_port, base_path, base_url)
+
+
+class _DirectHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection preferring IPv4 ``127.0.0.1`` when host is ``localhost``."""
+
+    def connect(self) -> None:
+        target_host = "127.0.0.1" if self.host.lower() == "localhost" else self.host
+        self.sock = socket.create_connection(
+            (target_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        with contextlib.suppress(OSError):
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+class _DirectHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS/1.1 connection preserving SNI ``self.host`` while connecting IPv4 on ``localhost``."""
+
+    def connect(self) -> None:
+        target_host = "127.0.0.1" if self.host.lower() == "localhost" else self.host
+        raw_sock = socket.create_connection(
+            (target_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        with contextlib.suppress(OSError):
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class _KeepAliveTransport:
+    """Thread-safe HTTP/1.1 Keep-Alive connection wrapper with split connect/read timeouts."""
+
+    def __init__(self, scheme: str, host: str, port: int) -> None:
+        self.scheme = scheme
+        self.host = host
+        self.port = int(port)
+        self._lock = threading.RLock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._ssl_ctx: ssl.SSLContext | None = (
+            ssl.create_default_context() if scheme == "https" else None
+        )
+
+    def _new_conn(self, connect_timeout: float) -> http.client.HTTPConnection:
+        cto = max(0.1, float(connect_timeout))
+        if self.scheme == "https":
+            assert self._ssl_ctx is not None
+            return _DirectHTTPSConnection(
+                self.host,
+                self.port,
+                timeout=cto,
+                context=self._ssl_ctx,
+            )
+        return _DirectHTTPConnection(self.host, self.port, timeout=cto)
+
+    def _close_unlocked(self) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
+
+    def request(
+        self,
+        method: str,
+        wire_path: str,
+        *,
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+        connect_timeout: float = 4.0,
+        read_timeout: float = 60.0,
+    ) -> tuple[int, str, bytes]:
+        """Send an HTTP/1.1 request over Keep-Alive, reconnecting once if socket dropped."""
+        target = wire_path if wire_path.startswith("/") else f"/{wire_path}"
+        upper_method = method.upper()
+        rto = max(0.1, float(read_timeout))
+
+        with self._lock:
+            for attempt in range(2):
+                conn = self._conn
+                reused = conn is not None and conn.sock is not None
+                if not reused:
+                    self._close_unlocked()
+                    conn = self._new_conn(connect_timeout=connect_timeout)
+                    try:
+                        conn.connect()
+                    except (TimeoutError, socket.timeout) as exc:
+                        self._close_unlocked()
+                        raise _OCRHubTransportError("连接超时", kind="timeout") from exc
+                    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+                        self._close_unlocked()
+                        raise _OCRHubTransportError("未连接", kind="connect") from exc
+                    self._conn = conn
+
+                assert conn is not None
+                try:
+                    if conn.sock is not None:
+                        conn.sock.settimeout(rto)
+                    req_headers: dict[str, str] = {"Connection": "keep-alive"}
+                    if headers:
+                        req_headers.update(headers)
+                    payload = body if upper_method not in ("GET", "HEAD") else None
+                    conn.request(upper_method, target, body=payload, headers=req_headers)
+                    resp = conn.getresponse()
+                    resp_bytes = resp.read()
+                    status = int(resp.status)
+                    ctype = str(resp.getheader("Content-Type") or "")
+                    conn_hdr = str(resp.getheader("Connection") or "").lower()
+                    if resp.will_close or "close" in conn_hdr:
+                        self._close_unlocked()
+                    return status, ctype, resp_bytes
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.CannotSendRequest,
+                    http.client.BadStatusLine,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                ) as exc:
+                    self._close_unlocked()
+                    if attempt == 0:
+                        continue
+                    raise _OCRHubTransportError("未连接", kind="connect") from exc
+                except (TimeoutError, socket.timeout) as exc:
+                    self._close_unlocked()
+                    raise _OCRHubTransportError("连接超时", kind="timeout") from exc
+                except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+                    self._close_unlocked()
+                    if reused and attempt == 0:
+                        continue
+                    raise _OCRHubTransportError("未连接", kind="connect") from exc
+
+        raise _OCRHubTransportError("未连接", kind="connect")
+
+
+def _parse_json_dict(raw: bytes) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    with contextlib.suppress(ValueError, UnicodeDecodeError):
+        obj = json.loads(raw.decode("utf-8"))
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _parse_error_detail(raw: bytes) -> str:
+    obj = _parse_json_dict(raw)
+    if obj is not None and obj.get("detail") is not None:
+        return str(obj["detail"]).strip()
+    return ""
+
+
+def _status_to_short_error(status: int) -> str:
+    if status == 401:
+        return "认证失败"
+    if status == 403:
+        return "禁止访问"
+    if status == 429:
+        return "请求受限"
+    return "服务异常"
+
+
+def _sleep_cancellable(seconds: float, cancel_event: threading.Event | None) -> bool:
+    """Sleep up to ``seconds``; return True if cancelled early."""
+    dur = max(0.0, float(seconds))
+    if dur <= 0.0:
+        return bool(cancel_event is not None and cancel_event.is_set())
+    if cancel_event is not None:
+        return bool(cancel_event.wait(timeout=dur))
+    time.sleep(dur)
+    return False
+
+
+class _OHPSessionClient:
+    """Thread-safe ``OHP-v1`` + optional ``api_key`` session client over Keep-Alive HTTP/1.1."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        api_key: str = "",
+        connect_timeout: float = 4.0,
+        read_timeout: float = 60.0,
+        backoff_schedule: Sequence[float] = _DEFAULT_429_BACKOFF,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        self.scheme, self.host, self.port, self.base_path, self.base_url = (
+            parse_ocr_hub_endpoint(url)
+        )
+        self.api_key = (api_key or "").strip()
+        self.connect_timeout = max(0.1, float(connect_timeout))
+        self.read_timeout = max(0.2, float(read_timeout))
+        self.backoff_schedule: tuple[float, ...] = tuple(float(x) for x in backoff_schedule)
+        self.cancel_event = cancel_event
+        self._lock = threading.RLock()
+        self._ticket_state: _TicketState | None = None
+        self._transport = _KeepAliveTransport(self.scheme, self.host, self.port)
+
+    def close(self) -> None:
+        self._transport.close()
+        with self._lock:
+            self._ticket_state = None
+
+    def check_liveness(
+        self,
+        *,
+        connect_timeout: float = 0.45,
+        read_timeout: float = 0.45,
+    ) -> bool:
+        """Unauthenticated fast liveness check against ``GET {base_path}/health``."""
+        status, _, raw = self._transport.request(
+            "GET",
+            f"{self.base_path}/health",
+            headers={"Accept": "application/json"},
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+        )
+        if status != 200:
+            return False
+        obj = _parse_json_dict(raw)
+        return bool(obj is not None and obj.get("status") == "ok")
+
+    def handshake(
+        self,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> _TicketState:
+        """Execute Stage-1 ``POST /v1/handshake`` with automatic ``409`` clock-skew recovery."""
+        cto = self.connect_timeout if connect_timeout is None else max(0.1, float(connect_timeout))
+        rto = (
+            min(self.read_timeout, 10.0)
+            if read_timeout is None
+            else max(0.2, float(read_timeout))
+        )
+
+        with self._lock:
+            clock_offset = (
+                self._ticket_state.clock_offset_s if self._ticket_state is not None else 0.0
+            )
+            for skew_attempt in range(2):
+                client_nonce = secrets.token_hex(16)
+                ts = int(time.time() + clock_offset)
+                proof = compute_handshake_proof(ts, client_nonce, CLIENT_NAME)
+                body = json.dumps(
+                    {
+                        "client_nonce": client_nonce,
+                        "ts": ts,
+                        "client": CLIENT_NAME,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+
+                status, _, resp_bytes = self._transport.request(
+                    "POST",
+                    f"{self.base_path}/v1/handshake",
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "X-OCR-Proof": proof,
+                    },
+                    connect_timeout=cto,
+                    read_timeout=rto,
+                )
+
+                if status == 409 and skew_attempt == 0:
+                    err_obj = _parse_json_dict(resp_bytes)
+                    srv_time = err_obj.get("server_time") if err_obj else None
+                    if isinstance(srv_time, (int, float)) and not isinstance(srv_time, bool):
+                        clock_offset = float(srv_time) - time.time()
+                        continue
+
+                if status != 200:
+                    detail = _parse_error_detail(resp_bytes)
+                    raise _OCRHubTransportError(
+                        _status_to_short_error(status),
+                        status_code=status,
+                        detail=detail,
+                    )
+
+                data = _parse_json_dict(resp_bytes)
+                if data is None:
+                    raise _OCRHubTransportError("服务异常", status_code=200)
+
+                ticket = str(data.get("ticket") or "").strip()
+                server_nonce = str(data.get("server_nonce") or "").strip()
+                if not ticket or not server_nonce:
+                    raise _OCRHubTransportError("服务异常", status_code=200)
+
+                try:
+                    expires_in = float(data.get("expires_in") or 600.0)
+                except (TypeError, ValueError):
+                    expires_in = 600.0
+                srv_time = data.get("server_time")
+                if isinstance(srv_time, (int, float)) and not isinstance(srv_time, bool):
+                    clock_offset = float(srv_time) - time.time()
+
+                state = _TicketState(
+                    ticket=ticket,
+                    session_key=derive_session_key(client_nonce, server_nonce),
+                    expires_at_mono=time.monotonic() + max(30.0, expires_in),
+                    clock_offset_s=clock_offset,
+                )
+                self._ticket_state = state
+                return state
+
+        raise _OCRHubTransportError("认证失败", status_code=409)
+
+    def _get_ticket(
+        self,
+        *,
+        force: bool = False,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> _TicketState:
+        with self._lock:
+            if not force and self._ticket_state is not None:
+                remaining = self._ticket_state.expires_at_mono - time.monotonic()
+                if remaining > _TICKET_REFRESH_MARGIN_S:
+                    return self._ticket_state
+            return self.handshake(connect_timeout=connect_timeout, read_timeout=read_timeout)
+
+    def request_signed(
+        self,
+        method: str,
+        canonical_path: str,
+        *,
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+        force_handshake: bool = False,
+        retry_429: bool = True,
+    ) -> tuple[int, str, bytes]:
+        """Send an ``OHP-v1`` or ``api_key`` signed request with ``401`` re-handshake & ``429`` backoff."""
+        cto = self.connect_timeout if connect_timeout is None else max(0.1, float(connect_timeout))
+        rto = self.read_timeout if read_timeout is None else max(0.2, float(read_timeout))
+        norm_path = canonical_path if canonical_path.startswith("/") else f"/{canonical_path}"
+        wire_path = f"{self.base_path}{norm_path}" if self.base_path else norm_path
+        max_429 = len(self.backoff_schedule) if retry_429 else 0
+
+        for rate_attempt in range(max_429 + 1):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise _OCRHubTransportError("已取消", kind="cancelled")
+
+            status = 0
+            ctype = ""
+            resp_bytes = b""
+
+            for auth_attempt in range(2):
+                req_hdrs: dict[str, str] = {}
+                if headers:
+                    req_hdrs.update(headers)
+
+                if self.api_key:
+                    req_hdrs.update(
+                        sign_request_headers(self.api_key, method, norm_path, body)
+                    )
+                else:
+                    need_force = (
+                        force_handshake
+                        if (rate_attempt == 0 and auth_attempt == 0)
+                        else (auth_attempt > 0)
+                    )
+                    st = self._get_ticket(
+                        force=need_force,
+                        connect_timeout=cto,
+                        read_timeout=min(rto, 10.0),
+                    )
+                    ts = int(time.time() + st.clock_offset_s)
+                    req_hdrs.update(
+                        sign_request_headers(
+                            st.session_key,
+                            method,
+                            norm_path,
+                            body,
+                            ticket=st.ticket,
+                            timestamp=ts,
+                        )
+                    )
+
+                status, ctype, resp_bytes = self._transport.request(
+                    method,
+                    wire_path,
+                    body=body,
+                    headers=req_hdrs,
+                    connect_timeout=cto,
+                    read_timeout=rto,
+                )
+
+                if status == 401 and not self.api_key and auth_attempt == 0:
+                    with self._lock:
+                        self._ticket_state = None
+                    continue
+                break
+
+            if 200 <= status < 300:
+                return status, ctype, resp_bytes
+
+            detail = _parse_error_detail(resp_bytes)
+            if status == 429:
+                # Never retry IP authentication ban ("请求受限")
+                if detail == "请求受限" or not retry_429 or rate_attempt >= max_429:
+                    raise _OCRHubTransportError(
+                        "请求受限",
+                        status_code=429,
+                        detail=detail,
+                        kind="rate_limit",
+                    )
+                delay = self.backoff_schedule[rate_attempt]
+                logger.info(
+                    "OCR Hub HTTP 429 (%s), backing off %.1fs (%d/%d)...",
+                    detail or "rate_limited",
+                    delay,
+                    rate_attempt + 1,
+                    max_429,
+                )
+                if _sleep_cancellable(delay, self.cancel_event):
+                    raise _OCRHubTransportError("已取消", kind="cancelled")
+                continue
+
+            raise _OCRHubTransportError(
+                _status_to_short_error(status),
+                status_code=status,
+                detail=detail,
+            )
+
+        raise _OCRHubTransportError("请求受限", status_code=429)
+
+
+def _pil_to_rgb_white_bg(pil_img: Image.Image) -> Image.Image:
+    """Convert PIL Image to opaque RGB (compositing transparency onto white)."""
+    if pil_img.mode in ("RGBA", "LA", "PA") or (
+        pil_img.mode == "P" and "transparency" in pil_img.info
+    ):
+        rgba = pil_img.convert("RGBA")
+        canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(canvas, rgba).convert("RGB")
+    if pil_img.mode != "RGB":
+        return pil_img.convert("RGB")
+    return pil_img
+
+
+def _extract_line_pixel_bbox(
+    item: dict[str, Any],
+    inv_sx: float,
+    inv_sy: float,
+    orig_w: int,
+    orig_h: int,
+) -> PixelBBox | None:
+    """Extract ``(x0, y0, x1, y1)`` from 4-point ``box`` polygon or ``[x, y, w, h]`` ``rect``."""
+    raw_box = item.get("box")
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) >= 4:
+        xs: list[float] = []
+        ys: list[float] = []
+        valid_pts = True
+        for pt in raw_box:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                valid_pts = False
+                break
+            try:
+                xs.append(float(pt[0]))
+                ys.append(float(pt[1]))
+            except (TypeError, ValueError):
+                valid_pts = False
+                break
+        if valid_pts and xs and ys:
+            x0 = max(0.0, min(float(orig_w), min(xs) * inv_sx))
+            y0 = max(0.0, min(float(orig_h), min(ys) * inv_sy))
+            x1 = max(x0, min(float(orig_w), max(xs) * inv_sx))
+            y1 = max(y0, min(float(orig_h), max(ys) * inv_sy))
+            return (x0, y0, x1, y1)
+
+    raw_rect = item.get("rect")
+    if isinstance(raw_rect, (list, tuple)) and len(raw_rect) >= 4:
+        try:
+            rx = float(raw_rect[0])
+            ry = float(raw_rect[1])
+            rw = float(raw_rect[2])
+            rh = float(raw_rect[3])
+        except (TypeError, ValueError):
+            return None
+        x0 = max(0.0, min(float(orig_w), rx * inv_sx))
+        y0 = max(0.0, min(float(orig_h), ry * inv_sy))
+        x1 = max(x0, min(float(orig_w), (rx + rw) * inv_sx))
+        y1 = max(y0, min(float(orig_h), (ry + rh) * inv_sy))
+        return (x0, y0, x1, y1)
+
+    return None
+
+
+class OCRHubBackend(OCRBackend):
+    """Remote / local ``ocr-hub`` PP-OCRv6 backend over persistent HTTP/1.1 Keep-Alive."""
+
+    needs_stroke_enhancement: bool = False
+    preferred_dpi: int = 220
+    max_image_dimension: int = 4096
+
+    def __init__(
+        self,
+        url: str = DEFAULT_OCR_HUB_URL,
+        *,
+        api_key: str = "",
+        model: str = "fast",
+        connect_timeout: float = 4.0,
+        read_timeout: float = 60.0,
+        backoff_schedule: Sequence[float] = _DEFAULT_429_BACKOFF,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        self._raw_url = url
+        self._model = "accurate" if str(model or "").strip().lower() == "accurate" else "fast"
+        self._lock = threading.RLock()
+        self._closed = False
+        self._probed = False
+        self._available = False
+        self._unavailable_reason = ""
+        self._client: _OHPSessionClient | None = None
+
+        try:
+            self._client = _OHPSessionClient(
+                url,
+                api_key=api_key,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+                backoff_schedule=backoff_schedule,
+                cancel_event=cancel_event,
+            )
+        except ValueError:
+            self._probed = True
+            self._available = False
+            self._unavailable_reason = "OCR Hub 不可用（地址无效）"
+
+    @property
+    def name(self) -> str:
+        return "ocr_hub"
+
+    @property
+    def base_url(self) -> str:
+        return self._client.base_url if self._client is not None else ""
+
+    def _probe_ready(
+        self,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float = 5.0,
+        force_handshake: bool = False,
+    ) -> bool:
+        with self._lock:
+            if self._closed or self._client is None:
+                self._available = False
+                if not self._unavailable_reason:
+                    self._unavailable_reason = "OCR Hub 不可用（未连接）"
+                self._probed = True
+                return False
+
+            try:
+                _, _, resp_bytes = self._client.request_signed(
+                    "GET",
+                    "/v1/models",
+                    headers={"Accept": "application/json"},
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    force_handshake=force_handshake,
+                    retry_429=False,
+                )
+                obj = _parse_json_dict(resp_bytes)
+                if obj is None or ("data" not in obj and "models" not in obj and "object" not in obj):
+                    raise _OCRHubTransportError("服务异常", status_code=200)
+                self._available = True
+                self._unavailable_reason = ""
+                self._probed = True
+                _clear_negative_cache_key((self._client.base_url, self._client.api_key))
+                return True
+            except _OCRHubTransportError as exc:
+                self._available = False
+                self._unavailable_reason = f"OCR Hub 不可用（{exc.short_message}）"
+                self._probed = True
+                return False
+
+    def is_available(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            if not self._probed:
+                return self._probe_ready()
+            return self._available
+
+    def available_languages(self) -> list[str]:
+        if not self.is_available():
+            return []
+        return ["zh-Hans", "zh-Hant", "en-US"]
+
+    def unavailable_reason(self) -> str:
+        with self._lock:
+            if not self._probed and not self._closed:
+                self._probe_ready()
+            return self._unavailable_reason
+
+    def recognize_or_raise(self, image: Any, lang_hint: str = "zh-Hans") -> OCRPageResult:
+        """Recognize ``image`` via ``POST /v1/ocr``, raising ``_OCRHubTransportError`` on failure."""
+        t0 = time.perf_counter()
+        pil_img = _to_pil_image(image)
+        orig_w, orig_h = pil_img.size
+
+        if orig_w <= 0 or orig_h <= 0:
+            return OCRPageResult(
+                lines=[],
+                image_width=orig_w,
+                image_height=orig_h,
+                backend_name=self.name,
+                warnings=["输入图像尺寸无效（宽或高为 0）。"],
+            )
+
+        with self._lock:
+            if self._closed or self._client is None:
+                raise _OCRHubTransportError(
+                    "未连接" if self._closed else "地址无效",
+                    kind="closed",
+                )
+
+            rgb_img = _pil_to_rgb_white_bg(pil_img)
+            warnings: list[str] = []
+            work_img = rgb_img
+            max_dim = int(self.max_image_dimension)
+            if orig_w > max_dim or orig_h > max_dim:
+                scale = min(max_dim / float(orig_w), max_dim / float(orig_h))
+                new_w = max(1, int(round(orig_w * scale)))
+                new_h = max(1, int(round(orig_h * scale)))
+                work_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                warnings.append(
+                    f"OCR 图像超限 ({orig_w}x{orig_h})，已降采样至 {new_w}x{new_h} 后反算坐标。"
+                )
+
+            work_w, work_h = work_img.size
+            inv_sx = orig_w / float(max(1, work_w))
+            inv_sy = orig_h / float(max(1, work_h))
+
+            buf = io.BytesIO()
+            work_img.save(buf, format="JPEG", quality=88, subsampling=0)
+            jpeg_bytes = buf.getvalue()
+
+            query_path = (
+                f"/v1/ocr?format=json&model={self._model}&preprocess=true&sort=true"
+            )
+            _, _, resp_bytes = self._client.request_signed(
+                "POST",
+                query_path,
+                body=jpeg_bytes,
+                headers={
+                    "Content-Type": "image/jpeg",
