@@ -57,8 +57,22 @@ class OCRPageResult:
         return not any(line.text.strip() for line in self.lines)
 
 
+@dataclass
+class OCRHubProbeResult:
+    """Connectivity and authentication probe result for an OCR Hub endpoint."""
+
+    ok: bool
+    latency_ms: int = 0
+    message: str = ""
+    version: str = ""
+
+
 class OCRBackend(ABC):
-    """Abstract interface for offline OCR backends."""
+    """Abstract interface for OCR backends."""
+
+    needs_stroke_enhancement: bool = False
+    preferred_dpi: int = 300
+    max_image_dimension: int = 3600
 
     @property
     @abstractmethod
