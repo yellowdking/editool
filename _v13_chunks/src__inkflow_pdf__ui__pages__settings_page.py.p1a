@@ -1,0 +1,434 @@
+"""Preferences & OCR configuration page backed by ``ConfigManager``."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+from typing import Any, Optional
+import uuid
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from inkflow_pdf import __version__
+from inkflow_pdf.core import models as core_models
+from inkflow_pdf.core.config import (
+    VALID_AFTER_CONVERT_ACTIONS,
+    AppConfig,
+    ConfigManager,
+)
+from inkflow_pdf.core.fs_utils import (
+    get_app_data_dir,
+    is_portable_mode,
+    safe_remove,
+    set_portable_mode,
+)
+from inkflow_pdf.core.models import ConflictPolicy, ConvertMode, PresetId
+from inkflow_pdf.core.presets import list_presets
+from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
+from inkflow_pdf.ui.icons import get_brand_pixmap, get_icon
+from inkflow_pdf.ui.theme import get_theme_manager, resolve_theme_tokens
+from inkflow_pdf.ui.widgets.common import (
+    BannerWidget,
+    CardFrame,
+    Divider,
+    PageHeaderBar,
+    SegmentedControl,
+    StatusBadge,
+)
+
+APP_NAME = "EdiTool"
+APP_SUBTITLE = "PDF 转 Word"
+DEFAULT_OCR_HUB_URL = ""
+OCR_HUB_URL_PLACEHOLDER = "如 192.168.1.10:18620"
+OCR_HUB_REPO_URL = "https://github.com/yellowdking/ocr-hub"
+OCR_HUB_DOCKER_CMD = (
+    "docker run -d --name ocr-hub -p 18620:18620 "
+    "-v ocr-models:/opt/ocr-hub/models --restart unless-stopped bbplin/ocr-hub:latest"
+)
+OCR_HUB_GUIDE_HINT = (
+    "默认端口 18620，启动后在上方填入 IP:18620 并点击「测试」；"
+    "未设置 OCR_API_KEY 时访问密钥留空即可。"
+)
+
+_OFFICIAL_HOST_SHA256 = "c7bbc796014dcf5f41dc58d4c096d73b79f7d141e0e114ed3162a1a4d882c909"
+_IPV4_TOKEN_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_LEGACY_LOOPBACK_URLS = frozenset({"127.0.0.1:18620", "http://127.0.0.1:18620"})
+
+_LANG_FRIENDLY_NAMES: dict[str, str] = {
+    "zh-hans-cn": "简体中文",
+    "zh-hans": "简体中文",
+    "zh-cn": "简体中文",
+    "zh-sg": "简体中文",
+    "zh-hant-tw": "繁体中文",
+    "zh-hant-hk": "繁体中文",
+    "zh-hant": "繁体中文",
+    "zh-tw": "繁体中文",
+    "zh-hk": "繁体中文",
+    "en-us": "英语",
+    "en-gb": "英语",
+    "en": "英语",
+    "ja": "日语",
+    "ja-jp": "日语",
+    "ko": "韩语",
+    "ko-kr": "韩语",
+    "system-profile": "系统默认",
+}
+
+_OCR_MISSING_CN_HINT = "未安装中文识别语言包"
+_OCR_UNAVAILABLE_HINT = "未检测到本地识别语言包"
+
+_ALLOWED_HUB_ERRORS = frozenset(
+    {
+        "请填写地址",
+        "未连接",
+        "连接超时",
+        "请求超时",
+        "认证失败",
+        "密钥错误",
+        "禁止访问",
+        "请求受限",
+        "地址无效",
+        "服务异常",
+    }
+)
+
+
+def _extract_url_host(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    authority = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    host_port = authority.rsplit("@", 1)[-1]
+    if host_port.startswith("[") and "]" in host_port:
+        return host_port[1 : host_port.index("]")]
+    return host_port.split(":", 1)[0].strip()
+
+
+def _is_official_hub_url(raw_url: str) -> bool:
+    s = str(raw_url or "").strip().lower()
+    if not s:
+        return False
+    cand_host = _extract_url_host(s)
+    if cand_host and hashlib.sha256(cand_host.encode("utf-8")).hexdigest() == _OFFICIAL_HOST_SHA256:
+        return True
+    for token in _IPV4_TOKEN_RE.findall(s):
+        if hashlib.sha256(token.encode("utf-8")).hexdigest() == _OFFICIAL_HOST_SHA256:
+            return True
+    try:
+        from inkflow_pdf.engine import ocr as _ocr_mod
+
+        off_raw = str(getattr(_ocr_mod, "OFFICIAL_OCR_HUB_URL", "") or "")
+        off_host = _extract_url_host(off_raw)
+        if off_host and off_host in s:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _sanitize_custom_hub_url(raw_url: Any, provider_key: str) -> str:
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if _is_official_hub_url(cleaned):
+        return ""
+    if provider_key != "ocr_hub" and cleaned.rstrip("/").lower() in _LEGACY_LOOPBACK_URLS:
+        return ""
+    return cleaned
+
+
+@dataclass
+class OcrStatusInfo:
+    """Snapshot of local offline OCR availability."""
+
+    available: bool = False
+    has_chinese: bool = False
+    languages: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+@dataclass
+class _FallbackHubProbeResult:
+    """Fallback probe payload when ``engine.ocr.probe_ocr_hub`` is unavailable."""
+
+    ok: bool = False
+    latency_ms: int = 0
+    message: str = ""
+    version: str = ""
+
+
+def probe_winrt_ocr_status() -> OcrStatusInfo:
+    """Lightweight read-only probe of local offline OCR language packs."""
+    if sys.platform != "win32":
+        return OcrStatusInfo(
+            available=False,
+            has_chinese=False,
+            languages=[],
+            reason="仅支持 Windows 10/11",
+        )
+    try:
+        from winrt.windows.media.ocr import OcrEngine
+
+        langs: list[str] = []
+        for lang_obj in OcrEngine.available_recognizer_languages:
+            tag = str(getattr(lang_obj, "language_tag", "") or "").strip()
+            if not tag:
+                continue
+            try:
+                if OcrEngine.is_language_supported(lang_obj):
+                    langs.append(tag)
+            except Exception:
+                langs.append(tag)
+
+        has_cn = any(t.lower().startswith("zh") for t in langs)
+        if langs:
+            return OcrStatusInfo(
+                available=True,
+                has_chinese=has_cn,
+                languages=langs,
+                reason="" if has_cn else _OCR_MISSING_CN_HINT,
+            )
+
+        try:
+            if OcrEngine.try_create_from_user_profile_languages() is not None:
+                return OcrStatusInfo(
+                    available=True,
+                    has_chinese=False,
+                    languages=["system-profile"],
+                    reason=_OCR_MISSING_CN_HINT,
+                )
+        except Exception:
+            pass
+
+        return OcrStatusInfo(
+            available=False,
+            has_chinese=False,
+            languages=[],
+            reason=_OCR_UNAVAILABLE_HINT,
+        )
+    except Exception:
+        return OcrStatusInfo(
+            available=False,
+            has_chinese=False,
+            languages=[],
+            reason=_OCR_UNAVAILABLE_HINT,
+        )
+
+
+def probe_ocr_hub(
+    url: str = "",
+    api_key: str = "",
+    timeout: float = 6.0,
+    *,
+    use_official: bool = False,
+) -> Any:
+    """Invoke ``inkflow_pdf.engine.ocr.probe_ocr_hub`` with strict custom vs official routing."""
+    cleaned = str(url or "").strip()
+    if not use_official:
+        if not cleaned or _is_official_hub_url(cleaned):
+            return _FallbackHubProbeResult(ok=False, latency_ms=0, message="请填写地址")
+
+    ocr_mod: Any = None
+    hub_mod: Any = None
+    fn: Any = None
+    try:
+        from inkflow_pdf.engine import ocr as _ocr_mod
+
+        ocr_mod = _ocr_mod
+        fn = getattr(ocr_mod, "probe_ocr_hub", None)
+        if fn is None or use_official:
+            try:
+                from inkflow_pdf.engine.ocr import ocr_hub as _hub_mod  # type: ignore[import-not-found]
+
+                hub_mod = _hub_mod
+                if fn is None:
+                    fn = getattr(hub_mod, "probe_ocr_hub", None)
+            except Exception:
+                hub_mod = None
+    except Exception:
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+    if use_official:
+        if callable(fn):
+            try:
+                return fn("", api_key="", timeout=timeout, use_official=True)
+            except TypeError:
+                official_target = str(
+                    os.environ.get("EDITOOL_OCR_HUB_URL")
+                    or os.environ.get("OCR_HUB_URL")
+                    or getattr(ocr_mod, "OFFICIAL_OCR_HUB_URL", "")
+                    or getattr(hub_mod, "OFFICIAL_OCR_HUB_URL", "")
+                    or ""
+                ).strip()
+                fn_mod = str(getattr(fn, "__module__", "") or "")
+                if not official_target and fn_mod.startswith("inkflow_pdf.engine.ocr"):
+                    return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+                try:
+                    return fn(official_target, api_key="", timeout=timeout)
+                except Exception:
+                    return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+            except Exception:
+                return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+    if callable(fn):
+        try:
+            return fn(cleaned, api_key=api_key, timeout=timeout, use_official=False)
+        except TypeError:
+            try:
+                return fn(cleaned, api_key=api_key, timeout=timeout)
+            except Exception:
+                return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+        except Exception:
+            return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+    if "://" in cleaned:
+        scheme, _, rest = cleaned.partition("://")
+        if scheme.lower() not in ("http", "https", "ocrhub", "ocrhubs") or not rest.strip("/"):
+            return _FallbackHubProbeResult(ok=False, latency_ms=0, message="地址无效")
+    elif cleaned.startswith(":"):
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="地址无效")
+
+    return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+
+def _format_hub_probe_text(ok: bool, latency_ms: int, raw_message: str) -> str:
+    """Normalize OCR Hub probe results to concise minimalist status text."""
+    if ok:
+        return f"已连通 {max(0, int(latency_ms))}ms"
+
+    msg = str(raw_message or "").strip()
+    if msg in _ALLOWED_HUB_ERRORS:
+        return msg
+
+    lower = msg.lower()
+    if "超时" in msg or "timeout" in lower or "timed out" in lower:
+        return "连接超时"
+    if "认证" in msg or "密钥" in msg or "401" in lower or "auth" in lower or "signature" in lower:
+        return "认证失败"
+    if "禁止" in msg or "403" in lower or "forbidden" in lower:
+        return "禁止访问"
+    if "受限" in msg or "频繁" in msg or "429" in lower or "rate" in lower:
+        return "请求受限"
+    if "地址" in msg or "无效" in msg or "invalid" in lower or "url" in lower:
+        return "地址无效"
+    if "异常" in msg or "500" in lower or "502" in lower or "503" in lower:
+        return "服务异常"
+    return "未连接"
+
+
+def _current_tokens(theme: Optional[ThemeTokens | ThemeMode | str] = None) -> ThemeTokens:
+    if theme is not None:
+        return resolve_theme_tokens(theme)
+    mgr = get_theme_manager()
+    if mgr is not None:
+        return mgr.tokens
+    return resolve_theme_tokens(ThemeMode.LIGHT)
+
+
+def _format_lang_tag(tag: str) -> str:
+    norm = str(tag or "").strip().lower()
+    if not norm:
+        return ""
+    if norm in _LANG_FRIENDLY_NAMES:
+        return _LANG_FRIENDLY_NAMES[norm]
+    if norm.startswith(("zh-hant", "zh-tw", "zh-hk", "zh-mo")):
+        return "繁体中文"
+    if norm.startswith("zh"):
+        return "简体中文"
+    if norm.startswith("en"):
+        return "英语"
+    if norm.startswith("ja"):
+        return "日语"
+    if norm.startswith("ko"):
+        return "韩语"
+    if norm.startswith("fr"):
+        return "法语"
+    if norm.startswith("de"):
+        return "德语"
+    if norm.startswith("es"):
+        return "西班牙语"
+    if norm.startswith("ru"):
+        return "俄语"
+    return "其他语言"
+
+
+def _normalize_provider_key(raw: Any) -> str:
+    val = getattr(raw, "value", raw)
+    s = str(val or "auto").strip().lower()
+    if s == "winrt":
+        return "local"
+    if s == "custom":
+        return "ocr_hub"
+    return s if s in ("auto", "official", "ocr_hub", "local") else "auto"
+
+
+def _normalize_hub_model(raw: Any) -> str:
+    s = str(raw or "fast").strip().lower()
+    return s if s in ("accurate", "fast") else "fast"
+
+
+class SettingsPage(QWidget):
+    """Scrollable card-based settings page synced with ``ConfigManager``."""
+
+    config_changed = Signal(object)  # AppConfig
+    theme_mode_changed = Signal(object)  # ThemeMode
+    max_workers_changed = Signal(int)
+    after_convert_action_changed = Signal(str)
+    portable_mode_changed = Signal(bool, str)
+    toast_requested = Signal(str, str)
+    open_data_dir_requested = Signal(str)
+    ocr_hub_probed = Signal(bool, str)
+    _hub_probe_finished = Signal(int, bool, int, str)
+
+    def __init__(
+        self,
+        config_manager: Optional[ConfigManager] = None,
+        *,
+        theme: Optional[ThemeTokens | ThemeMode | str] = None,
+        probe_ocr_on_init: bool = True,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config_manager = config_manager or ConfigManager()
+        self._tokens = _current_tokens(theme)
+        self._loading = False
+        self._ocr_status = OcrStatusInfo()
+        self._ocr_status_checked = False
+        self._hub_probe_seq = 0
+
+        self._copy_feedback_timer = QTimer(self)
+        self._copy_feedback_timer.setSingleShot(True)
+        self._copy_feedback_timer.timeout.connect(self._reset_copy_cmd_button)
+
+        self._hub_probe_finished.connect(self._on_hub_probe_finished)
+
+        self._build_ui()
+        self.load_from_config(self._config_manager.config)
+        self.refresh_portable_status()
+        if probe_ocr_on_init:
+            self.refresh_ocr_status()
+
