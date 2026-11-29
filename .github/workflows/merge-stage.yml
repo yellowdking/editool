@@ -1,0 +1,71 @@
+name: Merge V1.3.2 Stage Branches
+on:
+  push:
+    branches: ["main"]
+    paths: [".github/workflows/merge-stage.yml"]
+permissions:
+  contents: write
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge all stage/v13-* branches, reassemble chunks & clean up
+        run: |
+          set -euo pipefail
+          git config user.name "EdiTool Release Bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git fetch origin '+refs/heads/stage/*:refs/remotes/origin/stage/*'
+
+          BRANCHES=$(git for-each-ref --format='%(refname:short)' refs/remotes/origin/stage/ | sort)
+          echo "Merging $(echo "$BRANCHES" | wc -l) stage branches..."
+
+          for b in $BRANCHES; do
+            git merge --no-edit -X theirs "$b" >/dev/null
+          done
+
+          python3 - <<'PY'
+          import ast, json
+          from pathlib import Path
+
+          p1a = Path("_v13_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p1a")
+          p1b = Path("_v13_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p1b")
+          if p1a.is_file() and p1b.is_file():
+              Path("_v13_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p1").write_text(
+                  p1a.read_text(encoding="utf-8") + p1b.read_text(encoding="utf-8"),
+                  encoding="utf-8",
+                  newline="\n",
+              )
+
+          manifest_path = Path("_v13_chunks/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          for target, parts in sorted(manifest.items()):
+              missing = [p for p in parts if not Path(p).is_file()]
+              if missing:
+                  raise RuntimeError(f"Missing chunks for {target}: {missing}")
+              joined = "".join(Path(p).read_text(encoding="utf-8") for p in parts)
+              tpath = Path(target)
+              tpath.parent.mkdir(parents=True, exist_ok=True)
+              tpath.write_text(joined, encoding="utf-8", newline="\n")
+              print(f"Reassembled {target}: {len(joined.encode('utf-8'))} bytes")
+
+          for root_dir in ("src", "tests", "packaging"):
+              for pyf in Path(root_dir).rglob("*.py"):
+                  ast.parse(pyf.read_text(encoding="utf-8-sig"), filename=str(pyf))
+          print("AST syntax check PASSED for all Python files!")
+          PY
+
+          rm -rf _v13_chunks .github/workflows/merge-stage.yml
+          git add -A
+          git commit -m "feat(v1.3.2): default custom OCR URL to empty & add self-hosted setup guide"
+          git push origin main
+
+          SHORTS=""
+          for b in $BRANCHES; do
+            SHORTS="$SHORTS ${b#origin/}"
+          done
+          if [ -n "$SHORTS" ]; then
+            git push origin --delete $SHORTS || true
+          fi
