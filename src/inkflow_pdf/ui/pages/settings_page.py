@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Any, Optional
 import uuid
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -56,7 +59,21 @@ from inkflow_pdf.ui.widgets.common import (
 
 APP_NAME = "EdiTool"
 APP_SUBTITLE = "PDF 转 Word"
-DEFAULT_OCR_HUB_URL = "127.0.0.1:18620"
+DEFAULT_OCR_HUB_URL = ""
+OCR_HUB_URL_PLACEHOLDER = "如 192.168.1.10:18620"
+OCR_HUB_REPO_URL = "https://github.com/yellowdking/ocr-hub"
+OCR_HUB_DOCKER_CMD = (
+    "docker run -d --name ocr-hub -p 18620:18620 "
+    "-v ocr-models:/opt/ocr-hub/models --restart unless-stopped bbplin/ocr-hub:latest"
+)
+OCR_HUB_GUIDE_HINT = (
+    "默认端口 18620，启动后在上方填入 IP:18620 并点击「测试」；"
+    "未设置 OCR_API_KEY 时访问密钥留空即可。"
+)
+
+_OFFICIAL_HOST_SHA256 = "c7bbc796014dcf5f41dc58d4c096d73b79f7d141e0e114ed3162a1a4d882c909"
+_IPV4_TOKEN_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_LEGACY_LOOPBACK_URLS = frozenset({"127.0.0.1:18620", "http://127.0.0.1:18620"})
 
 _LANG_FRIENDLY_NAMES: dict[str, str] = {
     "zh-hans-cn": "简体中文",
@@ -83,6 +100,7 @@ _OCR_UNAVAILABLE_HINT = "未检测到本地识别语言包"
 
 _ALLOWED_HUB_ERRORS = frozenset(
     {
+        "请填写地址",
         "未连接",
         "连接超时",
         "请求超时",
@@ -94,6 +112,52 @@ _ALLOWED_HUB_ERRORS = frozenset(
         "服务异常",
     }
 )
+
+
+def _extract_url_host(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    authority = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    host_port = authority.rsplit("@", 1)[-1]
+    if host_port.startswith("[") and "]" in host_port:
+        return host_port[1 : host_port.index("]")]
+    return host_port.split(":", 1)[0].strip()
+
+
+def _is_official_hub_url(raw_url: str) -> bool:
+    s = str(raw_url or "").strip().lower()
+    if not s:
+        return False
+    cand_host = _extract_url_host(s)
+    if cand_host and hashlib.sha256(cand_host.encode("utf-8")).hexdigest() == _OFFICIAL_HOST_SHA256:
+        return True
+    for token in _IPV4_TOKEN_RE.findall(s):
+        if hashlib.sha256(token.encode("utf-8")).hexdigest() == _OFFICIAL_HOST_SHA256:
+            return True
+    try:
+        from inkflow_pdf.engine import ocr as _ocr_mod
+
+        off_raw = str(getattr(_ocr_mod, "OFFICIAL_OCR_HUB_URL", "") or "")
+        off_host = _extract_url_host(off_raw)
+        if off_host and off_host in s:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _sanitize_custom_hub_url(raw_url: Any, provider_key: str) -> str:
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if _is_official_hub_url(cleaned):
+        return ""
+    if provider_key != "ocr_hub" and cleaned.rstrip("/").lower() in _LEGACY_LOOPBACK_URLS:
+        return ""
+    return cleaned
 
 
 @dataclass
@@ -174,9 +238,18 @@ def probe_winrt_ocr_status() -> OcrStatusInfo:
         )
 
 
-def probe_ocr_hub(url: str = "", api_key: str = "", timeout: float = 6.0) -> Any:
-    """Invoke ``inkflow_pdf.engine.ocr.probe_ocr_hub`` with graceful fallback."""
+def probe_ocr_hub(
+    url: str = "",
+    api_key: str = "",
+    timeout: float = 6.0,
+    *,
+    use_official: bool = False,
+) -> Any:
+    """Invoke ``inkflow_pdf.engine.ocr.probe_ocr_hub`` with strict custom vs official routing."""
     cleaned = str(url or "").strip()
+    if not use_official:
+        if not cleaned or _is_official_hub_url(cleaned):
+            return _FallbackHubProbeResult(ok=False, latency_ms=0, message="请填写地址")
 
     ocr_mod: Any = None
     hub_mod: Any = None
@@ -186,7 +259,7 @@ def probe_ocr_hub(url: str = "", api_key: str = "", timeout: float = 6.0) -> Any
 
         ocr_mod = _ocr_mod
         fn = getattr(ocr_mod, "probe_ocr_hub", None)
-        if fn is None or not cleaned:
+        if fn is None or use_official:
             try:
                 from inkflow_pdf.engine.ocr import ocr_hub as _hub_mod  # type: ignore[import-not-found]
 
@@ -198,27 +271,37 @@ def probe_ocr_hub(url: str = "", api_key: str = "", timeout: float = 6.0) -> Any
     except Exception:
         return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
 
-    if not cleaned:
-        official_target = str(
-            os.environ.get("EDITOOL_OCR_HUB_URL")
-            or os.environ.get("OCR_HUB_URL")
-            or getattr(ocr_mod, "OFFICIAL_OCR_HUB_URL", "")
-            or getattr(hub_mod, "OFFICIAL_OCR_HUB_URL", "")
-            or ""
-        ).strip()
+    if use_official:
         if callable(fn):
-            fn_mod = str(getattr(fn, "__module__", "") or "")
-            if not official_target and fn_mod.startswith("inkflow_pdf.engine.ocr"):
-                return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
             try:
-                return fn(official_target, api_key=api_key, timeout=timeout)
+                return fn("", api_key="", timeout=timeout, use_official=True)
+            except TypeError:
+                official_target = str(
+                    os.environ.get("EDITOOL_OCR_HUB_URL")
+                    or os.environ.get("OCR_HUB_URL")
+                    or getattr(ocr_mod, "OFFICIAL_OCR_HUB_URL", "")
+                    or getattr(hub_mod, "OFFICIAL_OCR_HUB_URL", "")
+                    or ""
+                ).strip()
+                fn_mod = str(getattr(fn, "__module__", "") or "")
+                if not official_target and fn_mod.startswith("inkflow_pdf.engine.ocr"):
+                    return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+                try:
+                    return fn(official_target, api_key="", timeout=timeout)
+                except Exception:
+                    return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
             except Exception:
                 return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
         return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
 
     if callable(fn):
         try:
-            return fn(cleaned, api_key=api_key, timeout=timeout)
+            return fn(cleaned, api_key=api_key, timeout=timeout, use_official=False)
+        except TypeError:
+            try:
+                return fn(cleaned, api_key=api_key, timeout=timeout)
+            except Exception:
+                return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
         except Exception:
             return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
 
@@ -336,6 +419,10 @@ class SettingsPage(QWidget):
         self._ocr_status = OcrStatusInfo()
         self._ocr_status_checked = False
         self._hub_probe_seq = 0
+
+        self._copy_feedback_timer = QTimer(self)
+        self._copy_feedback_timer.setSingleShot(True)
+        self._copy_feedback_timer.timeout.connect(self._reset_copy_cmd_button)
 
         self._hub_probe_finished.connect(self._on_hub_probe_finished)
 
@@ -590,7 +677,9 @@ class SettingsPage(QWidget):
         hub_url_row.addWidget(self._ocr_official_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._ocr_hub_url_edit = QLineEdit(card)
-        self._ocr_hub_url_edit.setPlaceholderText(DEFAULT_OCR_HUB_URL)
+        self._ocr_hub_url_edit.setText("")
+        self._ocr_hub_url_edit.setPlaceholderText(OCR_HUB_URL_PLACEHOLDER)
+        self._ocr_hub_url_edit.textChanged.connect(self._on_ocr_hub_url_text_changed)
         self._ocr_hub_url_edit.editingFinished.connect(self._on_control_changed)
         hub_url_row.addWidget(self._ocr_hub_url_edit, 1)
 
@@ -667,6 +756,77 @@ class SettingsPage(QWidget):
         grid.addLayout(status_row, 4, 1)
 
         card.add_layout(grid)
+
+        # Self-hosted OCR Hub setup guide (strictly visible ONLY in custom 'ocr_hub' mode)
+        self._ocr_hub_guide_box = QFrame(card)
+        self._ocr_hub_guide_box.setObjectName("OcrHubGuideBox")
+        self._ocr_hub_guide_box.setProperty("summaryStrip", True)
+        self._ocr_hub_guide_box.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        guide_lay = QVBoxLayout(self._ocr_hub_guide_box)
+        guide_lay.setContentsMargins(12, 10, 12, 10)
+        guide_lay.setSpacing(8)
+
+        guide_hdr = QHBoxLayout()
+        guide_hdr.setContentsMargins(0, 0, 0, 0)
+        guide_hdr.setSpacing(10)
+
+        self._ocr_guide_title_lbl = QLabel("自定义服务端搭建说明", self._ocr_hub_guide_box)
+        self._ocr_guide_title_lbl.setProperty("role", "section")
+        guide_hdr.addWidget(self._ocr_guide_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        guide_hdr.addStretch(1)
+
+        self._ocr_guide_repo_lbl = QLabel(self._ocr_hub_guide_box)
+        self._ocr_guide_repo_lbl.setProperty("role", "subtitle")
+        self._ocr_guide_repo_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._ocr_guide_repo_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self._ocr_guide_repo_lbl.setOpenExternalLinks(True)
+        self._ocr_guide_repo_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        guide_hdr.addWidget(self._ocr_guide_repo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        guide_lay.addLayout(guide_hdr)
+
+        self._ocr_guide_cmd_frame = QFrame(self._ocr_hub_guide_box)
+        self._ocr_guide_cmd_frame.setObjectName("OcrHubCmdFrame")
+        self._ocr_guide_cmd_frame.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        cmd_lay = QHBoxLayout(self._ocr_guide_cmd_frame)
+        cmd_lay.setContentsMargins(10, 7, 8, 7)
+        cmd_lay.setSpacing(10)
+
+        self._ocr_guide_cmd_lbl = QLabel(OCR_HUB_DOCKER_CMD, self._ocr_guide_cmd_frame)
+        self._ocr_guide_cmd_lbl.setProperty("mono", True)
+        self._ocr_guide_cmd_lbl.setProperty("role", "subtitle")
+        self._ocr_guide_cmd_lbl.setWordWrap(True)
+        self._ocr_guide_cmd_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self._ocr_guide_cmd_lbl.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        cmd_lay.addWidget(self._ocr_guide_cmd_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_copy_cmd_btn = QPushButton("复制命令", self._ocr_guide_cmd_frame)
+        self._ocr_copy_cmd_btn.setProperty("size", "sm")
+        self._ocr_copy_cmd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ocr_copy_cmd_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._ocr_copy_cmd_btn.setIcon(get_icon("copy", 13, theme=self._tokens))
+        self._ocr_copy_cmd_btn.setIconSize(QSize(13, 13))
+        self._ocr_copy_cmd_btn.clicked.connect(self._on_copy_ocr_docker_cmd)
+        cmd_lay.addWidget(self._ocr_copy_cmd_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        guide_lay.addWidget(self._ocr_guide_cmd_frame)
+
+        self._ocr_guide_hint_lbl = QLabel(OCR_HUB_GUIDE_HINT, self._ocr_hub_guide_box)
+        self._ocr_guide_hint_lbl.setProperty("role", "subtitle")
+        self._ocr_guide_hint_lbl.setWordWrap(True)
+        guide_lay.addWidget(self._ocr_guide_hint_lbl)
+
+        self._refresh_ocr_guide_theme()
+        self._ocr_hub_guide_box.setVisible(False)
+        card.add_widget(self._ocr_hub_guide_box)
 
         # Concise missing-language-pack banner (strictly hidden when ready!)
         self._ocr_banner = BannerWidget(
@@ -791,8 +951,13 @@ class SettingsPage(QWidget):
             raw_disk = {}
 
         if not hasattr(cfg, "ocr_provider"):
-            setattr(cfg, "ocr_provider", _normalize_provider_key(raw_disk.get("ocr_provider", "auto")))
-            setattr(cfg, "ocr_hub_url", str(raw_disk.get("ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL))
+            prov_key = _normalize_provider_key(raw_disk.get("ocr_provider", "auto"))
+            setattr(cfg, "ocr_provider", prov_key)
+            setattr(
+                cfg,
+                "ocr_hub_url",
+                _sanitize_custom_hub_url(raw_disk.get("ocr_hub_url", ""), prov_key),
+            )
             setattr(cfg, "ocr_hub_key", str(raw_disk.get("ocr_hub_key", "") or ""))
             setattr(cfg, "ocr_hub_model", _normalize_hub_model(raw_disk.get("ocr_hub_model", "fast")))
             return
@@ -825,7 +990,9 @@ class SettingsPage(QWidget):
                 if isinstance(loaded, dict):
                     data = loaded
             data["ocr_provider"] = provider_key
-            data["ocr_hub_url"] = str(getattr(cfg, "ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL)
+            data["ocr_hub_url"] = _sanitize_custom_hub_url(
+                getattr(cfg, "ocr_hub_url", ""), "ocr_hub"
+            )
             data["ocr_hub_key"] = str(getattr(cfg, "ocr_hub_key", "") or "")
             data["ocr_hub_model"] = _normalize_hub_model(getattr(cfg, "ocr_hub_model", "fast"))
 
@@ -863,7 +1030,10 @@ class SettingsPage(QWidget):
             provider_key = _normalize_provider_key(raw_prov)
             self._ocr_provider_segment.set_current_key(provider_key, emit=False)
 
-            hub_url = str(getattr(cfg, "ocr_hub_url", DEFAULT_OCR_HUB_URL) or "")
+            raw_hub_url = str(getattr(cfg, "ocr_hub_url", "") or "")
+            hub_url = _sanitize_custom_hub_url(raw_hub_url, provider_key)
+            if hub_url != raw_hub_url:
+                setattr(cfg, "ocr_hub_url", hub_url)
             self._ocr_hub_url_edit.setText(hub_url)
             self._ocr_hub_key_edit.setText(str(getattr(cfg, "ocr_hub_key", "") or ""))
 
@@ -959,6 +1129,7 @@ class SettingsPage(QWidget):
 
         self._lbl_ocr_hub_key.setVisible(show_custom_hub)
         self._ocr_hub_key_edit.setVisible(show_custom_hub)
+        self._ocr_hub_guide_box.setVisible(show_custom_hub)
 
         for w in (
             self._lbl_ocr_lang,
@@ -977,6 +1148,23 @@ class SettingsPage(QWidget):
         )
         self._ocr_banner.setVisible(show_missing_banner)
 
+    def _refresh_ocr_guide_theme(self) -> None:
+        t = self._tokens
+        self._ocr_guide_repo_lbl.setText(
+            f'项目仓库：<a href="{OCR_HUB_REPO_URL}" '
+            f'style="color: {t.accent}; text-decoration: none;">'
+            f"{OCR_HUB_REPO_URL}</a>"
+        )
+        self._ocr_guide_cmd_frame.setStyleSheet(
+            f"QFrame#OcrHubCmdFrame {{"
+            f" background-color: {t.bg_surface};"
+            f" border: 1px solid {t.border};"
+            f" border-radius: 6px;"
+            f" }}"
+        )
+        icon_name = "check" if self._ocr_copy_cmd_btn.text() == "已复制" else "copy"
+        self._ocr_copy_cmd_btn.setIcon(get_icon(icon_name, 13, theme=t))
+
     def test_ocr_hub(self) -> None:
         """Run asynchronous OCR Hub connectivity & auth probe off the GUI thread."""
         if not self._loading:
@@ -984,12 +1172,21 @@ class SettingsPage(QWidget):
 
         provider_key = _normalize_provider_key(self._ocr_provider_segment.current_key())
         if provider_key == "ocr_hub":
-            raw_input = self._ocr_hub_url_edit.text().strip()
-            target_url = raw_input if raw_input else DEFAULT_OCR_HUB_URL
+            raw_input = _sanitize_custom_hub_url(self._ocr_hub_url_edit.text(), "ocr_hub")
+            if not raw_input:
+                self._hub_probe_seq += 1
+                self._ocr_hub_test_btn.setEnabled(True)
+                self._ocr_hub_status_badge.set_badge("请填写地址", tone="warn")
+                self._ocr_hub_status_badge.setVisible(self._is_hub_rows_visible())
+                self.ocr_hub_probed.emit(False, "请填写地址")
+                return
+            target_url = raw_input
             api_key = self._ocr_hub_key_edit.text()
+            use_official = False
         else:
             target_url = ""
             api_key = ""
+            use_official = True
 
         self._hub_probe_seq += 1
         req_id = self._hub_probe_seq
@@ -1000,7 +1197,15 @@ class SettingsPage(QWidget):
 
         def _worker() -> None:
             try:
-                res = probe_ocr_hub(target_url, api_key=api_key, timeout=6.0)
+                try:
+                    res = probe_ocr_hub(
+                        target_url,
+                        api_key=api_key,
+                        timeout=6.0,
+                        use_official=use_official,
+                    )
+                except TypeError:
+                    res = probe_ocr_hub(target_url, api_key=api_key, timeout=6.0)
                 ok = bool(getattr(res, "ok", False))
                 ms = max(0, int(getattr(res, "latency_ms", 0) or 0))
                 raw_msg = str(getattr(res, "message", "") or "")
@@ -1088,6 +1293,7 @@ class SettingsPage(QWidget):
         self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
         self._open_data_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
         self._brand_lbl.setPixmap(get_brand_pixmap(28, theme=self._tokens))
+        self._refresh_ocr_guide_theme()
 
     # ------------------------------------------------------------------
     # Internal Handlers
@@ -1106,6 +1312,24 @@ class SettingsPage(QWidget):
     def _on_control_changed(self, *_args: object) -> None:
         if not self._loading:
             self._save_from_controls()
+
+    def _on_ocr_hub_url_text_changed(self, *_args: object) -> None:
+        if not self._loading and self._ocr_hub_status_badge.text() == "请填写地址":
+            if self._ocr_hub_url_edit.text().strip():
+                self._clear_hub_probe_badge()
+
+    def _on_copy_ocr_docker_cmd(self, *_args: object) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(OCR_HUB_DOCKER_CMD)
+        self._ocr_copy_cmd_btn.setText("已复制")
+        self._ocr_copy_cmd_btn.setIcon(get_icon("check", 13, theme=self._tokens))
+        self._copy_feedback_timer.start(1600)
+        self.toast_requested.emit("已复制", "ok")
+
+    def _reset_copy_cmd_button(self) -> None:
+        self._ocr_copy_cmd_btn.setText("复制命令")
+        self._ocr_copy_cmd_btn.setIcon(get_icon("copy", 13, theme=self._tokens))
 
     def _on_ocr_hub_test_clicked(self, *_args: object) -> None:
         self.test_ocr_hub()
@@ -1195,11 +1419,10 @@ class SettingsPage(QWidget):
         else:
             setattr(cfg, "ocr_provider", provider_key)
 
-        setattr(
-            cfg,
-            "ocr_hub_url",
-            self._ocr_hub_url_edit.text().strip() or DEFAULT_OCR_HUB_URL,
-        )
+        sanitized_url = _sanitize_custom_hub_url(self._ocr_hub_url_edit.text(), "ocr_hub")
+        if sanitized_url != self._ocr_hub_url_edit.text().strip():
+            self._ocr_hub_url_edit.setText(sanitized_url)
+        setattr(cfg, "ocr_hub_url", sanitized_url)
         setattr(cfg, "ocr_hub_key", self._ocr_hub_key_edit.text())
 
         self._config_manager.save(cfg)
@@ -1231,6 +1454,9 @@ class SettingsPage(QWidget):
 
 __all__ = [
     "DEFAULT_OCR_HUB_URL",
+    "OCR_HUB_DOCKER_CMD",
+    "OCR_HUB_REPO_URL",
+    "OCR_HUB_URL_PLACEHOLDER",
     "OcrStatusInfo",
     "SettingsPage",
     "probe_ocr_hub",

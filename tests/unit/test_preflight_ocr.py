@@ -2536,7 +2536,7 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     )
     import inkflow_pdf.engine.ocr.ocr_hub as hub_mod
 
-    assert DEFAULT_OCR_HUB_URL == "127.0.0.1:18620"
+    assert DEFAULT_OCR_HUB_URL == ""
     assert OFFICIAL_OCR_HUB_URL == "43.155.231.14:18620"
 
     # 1. Verify default timeouts and model tier on OCRHubBackend & probe_ocr_hub
@@ -2552,6 +2552,7 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     sig_probe = inspect.signature(probe_ocr_hub)
     assert sig_probe.parameters["url"].default == ""
     assert sig_probe.parameters["timeout"].default == pytest.approx(6.0)
+    assert sig_probe.parameters["use_official"].default is False
 
     # 2. _resolve_hub_settings: official/auto ignore custom URL/key & force 'fast' even on legacy 'accurate' config
     monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
@@ -2623,7 +2624,10 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     assert res_off_iso.unavailable_reason() == "OCR Hub 不可用（未连接）"
     assert sock_calls == []
 
-    pr_empty_iso = probe_ocr_hub("")
+    pr_empty_custom = probe_ocr_hub("", use_official=False)
+    assert not pr_empty_custom.ok and pr_empty_custom.latency_ms == 0 and pr_empty_custom.message == "请填写地址"
+    assert probe_ocr_hub("").message == "请填写地址"
+    pr_empty_iso = probe_ocr_hub("", use_official=True)
     assert not pr_empty_iso.ok and pr_empty_iso.message == "未连接"
     pr_off_iso = probe_ocr_hub(OFFICIAL_OCR_HUB_URL)
     assert not pr_off_iso.ok and pr_off_iso.message == "未连接"
@@ -2633,7 +2637,8 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     assert hub_mod._is_test_or_ci_isolated() is True
-    assert probe_ocr_hub("").message == "未连接"
+    assert probe_ocr_hub("", use_official=True).message == "未连接"
+    assert probe_ocr_hub("", use_official=False).message == "请填写地址"
     monkeypatch.setenv("GITHUB_ACTIONS", "false")
     assert hub_mod._is_test_or_ci_isolated() is False
 
@@ -2648,7 +2653,8 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     assert hub_mod._is_loopback_host("10.0.0.8") is False
     assert hub_mod._is_loopback_host("ocr.example.com") is False
 
-    # Test probe_ocr_hub("") in non-isolated desktop runtime -> routes to OFFICIAL_OCR_HUB_URL with (3.5s, 6.0s)
+    # Test probe_ocr_hub("", use_official=False) in non-isolated runtime -> NEVER probes official!
+    # Test probe_ocr_hub("", use_official=True) in non-isolated runtime -> routes to OFFICIAL_OCR_HUB_URL with (3.5s, 6.0s)
     captured_probes: list[tuple[str, str, float, float]] = []
 
     class _FakeProbeClient:
@@ -2665,7 +2671,10 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
 
     orig_client_cls = hub_mod._OHPSessionClient
     monkeypatch.setattr(hub_mod, "_OHPSessionClient", _FakeProbeClient)
-    pr_live_sim = probe_ocr_hub("")
+    pr_custom_blank = probe_ocr_hub("", use_official=False)
+    assert not pr_custom_blank.ok and pr_custom_blank.message == "请填写地址"
+    assert captured_probes == []
+    pr_live_sim = probe_ocr_hub("", use_official=True)
     assert pr_live_sim.ok is True
     assert pr_live_sim.version == "0.4.0"
     assert captured_probes == [(OFFICIAL_OCR_HUB_URL, "", 3.5, 6.0)]
@@ -2742,6 +2751,77 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
         assert ready_calls == [(0.35, 0.45)]
     finally:
         r_loop_ok.close()
+
+
+def test_v132_custom_empty_url_probe_and_resolve_null_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify v1.3.2 custom mode empty URL never falls back to 127.0.0.1:18620 or official server."""
+    import socket as _socket
+    from types import SimpleNamespace
+
+    from inkflow_pdf.core.models import OCRProvider
+    from inkflow_pdf.engine.ocr import OCRHubBackend, probe_ocr_hub, resolve_ocr_backend
+
+    monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
+    monkeypatch.delenv("OCR_HUB_URL", raising=False)
+
+    orig_create_conn = _socket.create_connection
+    sock_attempts: list[tuple] = []
+
+    def _forbid_any_socket(address, *args, **kwargs):
+        sock_attempts.append(address)
+        raise AssertionError(f"Unexpected socket attempt for empty custom OCR URL: {address}")
+
+    monkeypatch.setattr(_socket, "create_connection", _forbid_any_socket)
+
+    # 1. probe_ocr_hub with use_official=False (default) and blank/whitespace URL -> "请填写地址"
+    for blank in ("", "   ", "\t\n"):
+        pr = probe_ocr_hub(blank, use_official=False)
+        assert pr.ok is False
+        assert pr.latency_ms == 0
+        assert pr.message == "请填写地址"
+    assert sock_attempts == []
+
+    # 2. resolve_ocr_backend with OCRProvider.OCR_HUB / "custom" and empty URL -> NullOCRBackend("未填写自定义 OCR 服务地址")
+    for prov in (OCRProvider.OCR_HUB, "ocr_hub", "custom"):
+        res_empty = resolve_ocr_backend(_make_ocr_opts(ocr_provider=prov, ocr_hub_url=""))
+        assert isinstance(res_empty, NullOCRBackend)
+        assert res_empty.unavailable_reason() == "未填写自定义 OCR 服务地址"
+
+    # Even if an un-sanitized namespace carries 43.155.231.14 in custom mode, it is stripped to ""
+    ns_official_leak = SimpleNamespace(
+        ocr_provider="ocr_hub",
+        ocr_hub_url="http://43.155.231.14:18620",
+        ocr_hub_key="",
+        ocr_hub_model="fast",
+    )
+    res_sanitized = resolve_ocr_backend(ns_official_leak)
+    assert isinstance(res_sanitized, NullOCRBackend)
+    assert res_sanitized.unavailable_reason() == "未填写自定义 OCR 服务地址"
+    assert sock_attempts == []
+
+    # 3. Restore sockets and verify env var EDITOOL_OCR_HUB_URL works for both probe(use_official=True) and custom empty URL
+    monkeypatch.setattr(_socket, "create_connection", orig_create_conn)
+    state = _MockOCRHubState(auth_mode="builtin")
+    srv = _start_mock_ocr_hub_server(state)
+    live_url = f"127.0.0.1:{srv.server_address[1]}"
+    try:
+        monkeypatch.setenv("EDITOOL_OCR_HUB_URL", live_url)
+        pr_off_env = probe_ocr_hub("", use_official=True, timeout=3.0)
+        assert pr_off_env.ok is True
+        assert pr_off_env.message.startswith("已连通 ")
+
+        # Custom mode with empty options.ocr_hub_url honours explicit EDITOOL_OCR_HUB_URL
+        resolved_env_hub = resolve_ocr_backend(_make_ocr_opts(ocr_provider="ocr_hub", ocr_hub_url=""))
+        try:
+            assert isinstance(resolved_env_hub, OCRHubBackend)
+            assert resolved_env_hub.is_available() is True
+        finally:
+            resolved_env_hub.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 

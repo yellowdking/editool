@@ -55,8 +55,10 @@ from .winrt_ocr import _to_pil_image, get_default_ocr_backend
 logger = logging.getLogger(__name__)
 
 DEFAULT_OCR_HUB_PORT = 18620
-DEFAULT_OCR_HUB_URL = f"127.0.0.1:{DEFAULT_OCR_HUB_PORT}"
+DEFAULT_OCR_HUB_URL = ""
+_LOCAL_OCR_HUB_URL = f"127.0.0.1:{DEFAULT_OCR_HUB_PORT}"
 OFFICIAL_OCR_HUB_URL = "43.155.231.14:18620"
+_OFFICIAL_OCR_HUB_HOST = "43.155.231.14"
 OHP_VERSION = "OHP-v1"
 OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
 CLIENT_NAME = "ocr-hub-sdk/1"
@@ -770,7 +772,7 @@ class OCRHubBackend(OCRBackend):
 
     def __init__(
         self,
-        url: str = DEFAULT_OCR_HUB_URL,
+        url: str = _LOCAL_OCR_HUB_URL,
         *,
         api_key: str = "",
         model: str = "fast",
@@ -1149,15 +1151,17 @@ def probe_ocr_hub(
     url: str = "",
     api_key: str = "",
     timeout: float = 6.0,
+    *,
+    use_official: bool = False,
 ) -> OCRHubProbeResult:
     """Test OCR Hub connectivity & authentication via fresh handshake + signed ``GET /v1/models``.
 
-    When ``url == ""`` (empty string), probes ``EDITOOL_OCR_HUB_URL`` or ``OFFICIAL_OCR_HUB_URL``.
-    Returns concise UI-ready status strings: ``f"已连通 {ms}ms"`` on success, or one of
-    ``"未连接" | "连接超时" | "认证失败" | "禁止访问" | "请求受限" | "地址无效" | "服务异常"``.
+    When ``use_official=True``, probes ``EDITOOL_OCR_HUB_URL`` or ``OFFICIAL_OCR_HUB_URL``.
+    When ``use_official=False`` (default, custom mode), an empty ``url`` immediately returns
+    ``OCRHubProbeResult(ok=False, latency_ms=0, message="请填写地址")`` without probing official.
     """
     env_url = _env_hub_url()
-    if url is None or url == "":
+    if use_official:
         if not env_url and _is_test_or_ci_isolated():
             return OCRHubProbeResult(ok=False, latency_ms=0, message="未连接", version="")
         target_url = env_url or OFFICIAL_OCR_HUB_URL
@@ -1168,7 +1172,10 @@ def probe_ocr_hub(
                 or ""
             ).strip()
     else:
-        target_url = url
+        cleaned_url = (url or "").strip()
+        if not cleaned_url:
+            return OCRHubProbeResult(ok=False, latency_ms=0, message="请填写地址", version="")
+        target_url = cleaned_url
 
     try:
         _, _, _, _, base_url = parse_ocr_hub_endpoint(target_url)
@@ -1280,10 +1287,9 @@ def _resolve_hub_settings(options: Any) -> tuple[str, str, str, str]:
         return provider, eff_url, eff_key, eff_model
 
     opt_url = str(getattr(options, "ocr_hub_url", "") or "").strip() if options is not None else ""
-    if not opt_url or (opt_url == DEFAULT_OCR_HUB_URL and env_url):
-        eff_url = env_url or opt_url or DEFAULT_OCR_HUB_URL
-    else:
-        eff_url = opt_url
+    if _OFFICIAL_OCR_HUB_HOST in opt_url:
+        opt_url = ""
+    eff_url = opt_url or env_url
 
     opt_key = str(getattr(options, "ocr_hub_key", "") or "").strip() if options is not None else ""
     eff_key = opt_key or env_key
@@ -1332,6 +1338,8 @@ def resolve_ocr_backend(
         return NullOCRBackend(reason=reason)
 
     if provider == "ocr_hub":
+        if not eff_url:
+            return NullOCRBackend(reason="未填写自定义 OCR 服务地址")
         hub = OCRHubBackend(
             eff_url,
             api_key=eff_key,

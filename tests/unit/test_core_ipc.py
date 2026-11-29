@@ -1174,7 +1174,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.3.1 brand/version constants, lean manifests, icon_gen, and version_info."""
+    """Verify v1.3.2 brand/version constants, lean manifests, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1191,12 +1191,12 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.3.1"
+    assert inkflow_pdf.__version__ == "1.3.2"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.3.1"
+    assert pyproj["project"]["version"] == "1.3.2"
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
@@ -1216,10 +1216,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.3.1"
-    assert version_info.parse_version_quad(ver_str) == (1, 3, 1, 0)
+    assert ver_str == "1.3.2"
+    assert version_info.parse_version_quad(ver_str) == (1, 3, 2, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.3.1.0" in ver_content
+    assert "1.3.2.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1697,7 +1697,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "1.3.1"
+    assert data1["version"] == "1.3.2"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -1744,10 +1744,10 @@ def test_v130_ocr_provider_and_convert_options_contracts(tmp_path: Path) -> None
     assert normalize_ocr_hub_model("invalid-tier") == "fast"
     assert normalize_ocr_hub_model(None) == "fast"
 
-    # Defaults
+    # Defaults (custom OCR Hub URL is strictly empty by default in v1.3.2)
     d = ConvertOptions()
     assert d.ocr_provider == OCRProvider.AUTO
-    assert d.ocr_hub_url == DEFAULT_OCR_HUB_URL == "127.0.0.1:18620"
+    assert d.ocr_hub_url == DEFAULT_OCR_HUB_URL == ""
     assert d.ocr_hub_key == ""
     assert d.ocr_hub_model == "fast"
 
@@ -1768,7 +1768,7 @@ def test_v130_ocr_provider_and_convert_options_contracts(tmp_path: Path) -> None
         {"ocr_provider": "winrt", "ocr_hub_model": "unknown"}
     )
     assert from_legacy_dict.ocr_provider == OCRProvider.LOCAL
-    assert from_legacy_dict.ocr_hub_url == "127.0.0.1:18620"
+    assert from_legacy_dict.ocr_hub_url == ""
     assert from_legacy_dict.ocr_hub_key == ""
     assert from_legacy_dict.ocr_hub_model == "fast"
 
@@ -1821,7 +1821,7 @@ def test_v130_app_config_ocr_hub_persistence_and_legacy_migration(tmp_path: Path
 
     cfg = mgr.load()
     assert cfg.ocr_provider == OCRProvider.AUTO
-    assert cfg.ocr_hub_url == "127.0.0.1:18620"
+    assert cfg.ocr_hub_url == ""
     assert cfg.ocr_hub_key == ""
     assert cfg.ocr_hub_model == "fast"
 
@@ -1871,9 +1871,74 @@ def test_v130_app_config_ocr_hub_persistence_and_legacy_migration(tmp_path: Path
     cfg_file.write_text(json.dumps(raw), encoding="utf-8")
     missing_cfg = ConfigManager(cfg_file).load()
     assert missing_cfg.ocr_provider == OCRProvider.AUTO
-    assert missing_cfg.ocr_hub_url == "127.0.0.1:18620"
+    assert missing_cfg.ocr_hub_url == ""
     assert missing_cfg.ocr_hub_key == ""
     assert missing_cfg.ocr_hub_model == "fast"
+
+
+def test_v132_custom_ocr_url_empty_default_official_sanitization_and_legacy_migration(
+    tmp_path: Path,
+) -> None:
+    """Verify v1.3.2 empty default custom URL, 43.155.231.14 sanitization, and legacy 127.0.0.1:18620 migration."""
+    assert ConvertOptions().ocr_hub_url == ""
+    assert AppConfig().ocr_hub_url == ""
+
+    # 1. Official server host (43.155.231.14) must NEVER enter ConvertOptions or AppConfig or disk
+    official_variants = (
+        "43.155.231.14",
+        "43.155.231.14:18620",
+        "http://43.155.231.14:18620",
+        "https://43.155.231.14:18620/v1/ocr",
+        "ocrhub://43.155.231.14:18620/",
+        "  http://43.155.231.14:18620  ",
+    )
+    for raw_off in official_variants:
+        opts = ConvertOptions(ocr_provider=OCRProvider.OCR_HUB, ocr_hub_url=raw_off)
+        assert opts.ocr_hub_url == ""
+        assert opts.to_dict()["ocr_hub_url"] == ""
+        assert ConvertOptions.from_dict({"ocr_provider": "ocr_hub", "ocr_hub_url": raw_off}).ocr_hub_url == ""
+
+        cfg = AppConfig(ocr_provider=OCRProvider.OCR_HUB, ocr_hub_url=raw_off)
+        assert cfg.ocr_hub_url == ""
+        assert cfg.to_dict()["ocr_hub_url"] == ""
+        assert AppConfig.from_dict({"ocr_provider": "ocr_hub", "ocr_hub_url": raw_off}).ocr_hub_url == ""
+
+        cfg_mut = AppConfig()
+        cfg_mut.ocr_hub_url = raw_off
+        assert cfg_mut.ocr_hub_url == ""
+
+    cfg_path = tmp_path / "sanitized_config.json"
+    mgr = ConfigManager(cfg_path)
+    mgr.update(ocr_provider="ocr_hub", ocr_hub_url="http://43.155.231.14:18620")
+    disk_text = cfg_path.read_text(encoding="utf-8")
+    assert "43.155.231.14" not in disk_text
+    assert ConfigManager(cfg_path).load().ocr_hub_url == ""
+
+    # 2. Legacy v1.3.0/v1.3.1 default ("127.0.0.1:18620" / "http://127.0.0.1:18620") migrated to ""
+    #    whenever ocr_provider != OCRProvider.OCR_HUB
+    for prov in ("auto", "official", "local", "winrt", None):
+        for legacy_url in ("127.0.0.1:18620", "http://127.0.0.1:18620", "http://127.0.0.1:18620/"):
+            payload: dict[str, object] = {"ocr_hub_url": legacy_url}
+            if prov is not None:
+                payload["ocr_provider"] = prov
+            migrated = AppConfig.from_dict(payload)
+            assert migrated.ocr_hub_url == "", f"Failed to clear {legacy_url!r} for provider={prov!r}"
+
+    # 3. If user was ALREADY actively using custom mode ("ocr_hub" / "custom"), preserve their local 127.0.0.1:18620
+    kept_hub = AppConfig.from_dict({"ocr_provider": "ocr_hub", "ocr_hub_url": "127.0.0.1:18620"})
+    assert kept_hub.ocr_provider == OCRProvider.OCR_HUB
+    assert kept_hub.ocr_hub_url == "127.0.0.1:18620"
+
+    kept_custom_alias = AppConfig.from_dict(
+        {"ocr_provider": "custom", "ocr_hub_url": "http://127.0.0.1:18620/"}
+    )
+    assert kept_custom_alias.ocr_provider == OCRProvider.OCR_HUB
+    assert kept_custom_alias.ocr_hub_url == "http://127.0.0.1:18620/"
+
+    # 4. Non-default custom LAN/HTTPS URL is preserved even when ocr_provider != OCR_HUB
+    kept_lan = AppConfig.from_dict({"ocr_provider": "auto", "ocr_hub_url": "192.168.1.50:18620"})
+    assert kept_lan.ocr_provider == OCRProvider.AUTO
+    assert kept_lan.ocr_hub_url == "192.168.1.50:18620"
 
 
 def test_v130_cli_ocr_engine_and_hub_flags(tmp_path: Path) -> None:
