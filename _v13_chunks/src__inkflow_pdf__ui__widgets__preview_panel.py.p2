@@ -1,0 +1,811 @@
+        rh_lay.setContentsMargins(12, 10, 12, 10)
+        rh_lay.setSpacing(8)
+
+        rh_top = QHBoxLayout()
+        rh_top.setContentsMargins(0, 0, 0, 0)
+        rh_top.setSpacing(8)
+        self._rep_title_lbl = QLabel("质量体检", self._rep_header_card)
+        self._rep_title_lbl.setProperty("role", "section")
+        self._rep_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        rh_top.addWidget(self._rep_title_lbl, 1)
+
+        self._rep_status_badge = StatusBadge("转换完成", tone="ok", parent=self._rep_header_card)
+        rh_top.addWidget(self._rep_status_badge, 0)
+        rh_lay.addLayout(rh_top)
+
+        self._rep_meta_lbl = QLabel("", self._rep_header_card)
+        self._rep_meta_lbl.setProperty("role", "muted")
+        self._rep_meta_lbl.setWordWrap(True)
+        rh_lay.addWidget(self._rep_meta_lbl)
+
+        # Quick open/reveal row
+        self._rep_actions_row = QWidget(self._rep_header_card)
+        ra_lay = QHBoxLayout(self._rep_actions_row)
+        ra_lay.setContentsMargins(0, 2, 0, 0)
+        ra_lay.setSpacing(8)
+        self._btn_rep_open = QPushButton("打开 Word", self._rep_actions_row)
+        self._btn_rep_open.setProperty("variant", "primary")
+        self._btn_rep_open.setProperty("compact", True)
+        self._btn_rep_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_rep_open.clicked.connect(self._on_open_output_clicked)
+        ra_lay.addWidget(self._btn_rep_open)
+
+        self._btn_rep_reveal = QPushButton("定位文件夹", self._rep_actions_row)
+        self._btn_rep_reveal.setProperty("variant", "outline")
+        self._btn_rep_reveal.setProperty("compact", True)
+        self._btn_rep_reveal.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_rep_reveal.clicked.connect(self._on_reveal_output_clicked)
+        ra_lay.addWidget(self._btn_rep_reveal)
+        ra_lay.addStretch(1)
+        rh_lay.addWidget(self._rep_actions_row)
+
+        # Diagnostic actions row: Copy report summary (all states) + Apply recommended preset (preflight)
+        self._rep_diag_row = QWidget(self._rep_header_card)
+        rd_lay = QHBoxLayout(self._rep_diag_row)
+        rd_lay.setContentsMargins(0, 2, 0, 0)
+        rd_lay.setSpacing(6)
+
+        self._btn_copy_report = QPushButton("复制摘要", self._rep_diag_row)
+        self._btn_copy_report.setObjectName("ReportCopySummaryBtn")
+        self._btn_copy_report.setProperty("variant", "outline")
+        self._btn_copy_report.setProperty("compact", True)
+        self._btn_copy_report.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_copy_report.setIconSize(QSize(13, 13))
+        self._btn_copy_report.clicked.connect(self.copy_report_summary)
+        rd_lay.addWidget(self._btn_copy_report)
+
+        self._btn_apply_preset = QPushButton("套用推荐预设", self._rep_diag_row)
+        self._btn_apply_preset.setObjectName("ReportApplyPresetBtn")
+        self._btn_apply_preset.setProperty("variant", "accent")
+        self._btn_apply_preset.setProperty("compact", True)
+        self._btn_apply_preset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_apply_preset.setIconSize(QSize(13, 13))
+        self._btn_apply_preset.clicked.connect(self._on_apply_preset_clicked)
+        self._btn_apply_preset.setVisible(False)
+        rd_lay.addWidget(self._btn_apply_preset)
+
+        rd_lay.addStretch(1)
+        rh_lay.addWidget(self._rep_diag_row)
+        body.addWidget(self._rep_header_card)
+
+        # Gentle book preflight recommendation banner (looks_like_book & not body_only)
+        self._book_recommend_card = QFrame(body_w)
+        self._book_recommend_card.setObjectName("BookRecommendBanner")
+        self._book_recommend_card.setProperty("banner", True)
+        self._book_recommend_card.setProperty("tone", "info")
+        br_lay = QHBoxLayout(self._book_recommend_card)
+        br_lay.setContentsMargins(11, 8, 10, 8)
+        br_lay.setSpacing(8)
+
+        self._book_rec_icon = QLabel(self._book_recommend_card)
+        self._book_rec_icon.setFixedSize(16, 16)
+        self._book_rec_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        br_lay.addWidget(self._book_rec_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._book_rec_lbl = QLabel("检测到书籍版式", self._book_recommend_card)
+        self._book_rec_lbl.setWordWrap(True)
+        br_lay.addWidget(self._book_rec_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_enable_body_only = QPushButton("开启专注正文", self._book_recommend_card)
+        self._btn_enable_body_only.setObjectName("ReportEnableBodyOnlyBtn")
+        self._btn_enable_body_only.setProperty("variant", "accent")
+        self._btn_enable_body_only.setProperty("compact", True)
+        self._btn_enable_body_only.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._btn_enable_body_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_enable_body_only.setIconSize(QSize(13, 13))
+        self._btn_enable_body_only.clicked.connect(self._on_enable_body_only_clicked)
+        br_lay.addWidget(self._btn_enable_body_only, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._book_recommend_card.setVisible(False)
+        body.addWidget(self._book_recommend_card)
+
+        # KPI Grid (2 columns x 3 rows + optional full-width skipped non-body tile)
+        kpi_grid = QGridLayout()
+        kpi_grid.setContentsMargins(0, 0, 0, 0)
+        kpi_grid.setHorizontalSpacing(8)
+        kpi_grid.setVerticalSpacing(8)
+
+        self._tile_elapsed = _MetricTile("转换耗时", "—", theme=self._tokens, parent=body_w)
+        self._tile_pages = _MetricTile("转换页数", "—", theme=self._tokens, parent=body_w)
+        self._tile_chars = _MetricTile("提取字数", "—", theme=self._tokens, parent=body_w)
+        self._tile_tables = _MetricTile("识别表格", "—", theme=self._tokens, parent=body_w)
+        self._tile_images = _MetricTile("提取图片", "—", theme=self._tokens, parent=body_w)
+        self._tile_ocr = _MetricTile("OCR 页数", "—", theme=self._tokens, parent=body_w)
+        self._tile_skipped_non_body = _MetricTile(
+            "已过滤非正文页", "—", theme=self._tokens, parent=body_w
+        )
+        self._tile_skipped_non_body.setObjectName("ReportSkippedNonBodyTile")
+        self._tile_skipped_non_body.apply_theme(self._tokens)
+        self._tile_skipped_non_body.setVisible(False)
+
+        self._metric_tiles: list[_MetricTile] = [
+            self._tile_elapsed,
+            self._tile_pages,
+            self._tile_chars,
+            self._tile_tables,
+            self._tile_images,
+            self._tile_ocr,
+        ]
+        for idx, tile in enumerate(self._metric_tiles):
+            kpi_grid.addWidget(tile, idx // 2, idx % 2)
+        kpi_grid.addWidget(self._tile_skipped_non_body, 3, 0, 1, 2)
+        self._metric_tiles.append(self._tile_skipped_non_body)
+        body.addLayout(kpi_grid)
+
+        # Per-page warnings card
+        self._warnings_card = QFrame(body_w)
+        self._warnings_card.setProperty("card", True)
+        wc_lay = QVBoxLayout(self._warnings_card)
+        wc_lay.setContentsMargins(12, 10, 12, 10)
+        wc_lay.setSpacing(6)
+
+        w_head = QHBoxLayout()
+        w_head.setContentsMargins(0, 0, 0, 0)
+        self._warnings_title_lbl = QLabel("逐页提示", self._warnings_card)
+        self._warnings_title_lbl.setProperty("role", "section")
+        w_head.addWidget(self._warnings_title_lbl)
+        w_head.addStretch(1)
+        self._warnings_hint_lbl = QLabel("点击跳页", self._warnings_card)
+        self._warnings_hint_lbl.setProperty("role", "muted")
+        w_head.addWidget(self._warnings_hint_lbl)
+        wc_lay.addLayout(w_head)
+
+        self._warnings_list_lay = QVBoxLayout()
+        self._warnings_list_lay.setContentsMargins(0, 2, 0, 0)
+        self._warnings_list_lay.setSpacing(6)
+        wc_lay.addLayout(self._warnings_list_lay)
+        self._warning_buttons: list[_WarningRowCard] = []
+        body.addWidget(self._warnings_card)
+
+        # Prominent Force-OCR Recovery CTA
+        self._btn_force_ocr = QPushButton("强制 OCR 重转", body_w)
+        self._btn_force_ocr.setObjectName("ReportForceOcrBtn")
+        self._btn_force_ocr.setProperty("variant", "outline")
+        self._btn_force_ocr.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_force_ocr.setMinimumHeight(38)
+        self._btn_force_ocr.setIconSize(QSize(15, 15))
+        self._btn_force_ocr.clicked.connect(self._on_force_ocr_clicked)
+        body.addWidget(self._btn_force_ocr)
+
+        body.addStretch(1)
+        scroll.setWidget(body_w)
+        self._report_state_stack.addWidget(scroll)  # 1
+        lay.addWidget(self._report_state_stack, 1)
+        return host
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    @property
+    def preview_service(self) -> PreviewService:
+        assert self._preview_service is not None
+        return self._preview_service
+
+    @property
+    def thumb_model(self) -> PageThumbListModel:
+        return self._thumb_model
+
+    @property
+    def thumb_list(self) -> PageThumbListView:
+        return self._thumb_list
+
+    @property
+    def active_page(self) -> int:
+        return self._active_page
+
+    @property
+    def current_subtab(self) -> str:
+        return self._subtab_seg.current_key()
+
+    @property
+    def zoom_factor(self) -> float:
+        return self._zoom_factor
+
+    @property
+    def is_fit_width(self) -> bool:
+        return self._fit_width
+
+    @property
+    def copy_report_button(self) -> QPushButton:
+        return self._btn_copy_report
+
+    @property
+    def apply_preset_button(self) -> QPushButton:
+        return self._btn_apply_preset
+
+    @property
+    def enable_body_only_button(self) -> QPushButton:
+        return self._btn_enable_body_only
+
+    @property
+    def book_recommend_banner(self) -> QFrame:
+        return self._book_recommend_card
+
+    @property
+    def skipped_non_body_tile(self) -> _MetricTile:
+        return self._tile_skipped_non_body
+
+    @property
+    def resize_debounce_timer(self) -> QTimer:
+        return self._resize_debounce_timer
+
+    def set_current_preset(self, preset_id: Optional[PresetId]) -> None:
+        """Keep track of the active global preset in ConfigPanel."""
+        self._current_preset = preset_id
+        if self._item is not None and self._item.report is None and self._item.preflight is not None:
+            self._sync_apply_preset_button()
+
+    def set_body_only_enabled(self, enabled: bool) -> None:
+        """Keep track of whether global ConfigPanel currently enables ``body_only``."""
+        self._body_only_enabled = bool(enabled)
+        self._sync_book_recommend_banner()
+
+    def set_subtab(self, key: str) -> None:
+        norm = "report" if key == "report" else "pages"
+        self._subtab_seg.set_current_key(norm, emit=False)
+        self._sub_stack.setCurrentIndex(1 if norm == "report" else 0)
+
+    def _on_subtab_changed(self, key: str) -> None:
+        self._sub_stack.setCurrentIndex(1 if key == "report" else 0)
+
+    def set_item(
+        self,
+        item: Optional[QueueItemState],
+        *,
+        subtab: Optional[str] = None,
+    ) -> None:
+        """Display ``item`` in the preview & inspection panel."""
+        same_file = (
+            self._item is not None
+            and item is not None
+            and self._item.item_id == item.item_id
+            and self._item.file_path == item.file_path
+            and self._item.password == item.password
+        )
+        self._item = item
+
+        if not same_file:
+            if self._preview_service is not None:
+                if self._active_canvas_req_id:
+                    self._preview_service.cancel_request(self._active_canvas_req_id)
+                if self._prefetch_canvas_req_id:
+                    self._preview_service.cancel_request(self._prefetch_canvas_req_id)
+            self._active_page = 1
+            self._raw_canvas_pixmap = None
+            self._requested_thumbs.clear()
+            self._pending_canvas_req = None
+            self._active_canvas_req_id = ""
+            self._prefetch_canvas_req_id = ""
+            self._prefetch_canvas_page = -1
+
+        self._refresh_pages_view(keep_pixmaps=same_file)
+        self._refresh_report_view()
+
+        if subtab is not None:
+            self.set_subtab(subtab)
+
+    def refresh_item(self, item: QueueItemState) -> None:
+        """Refresh view when ``item`` metadata, unlock status, or report updates."""
+        if self._item is None or self._item.item_id != item.item_id:
+            return
+        self.set_item(item)
+
+    def sync_item_selection(
+        self,
+        item_id: str,
+        page_range: str,
+        selected_pages: Sequence[int],
+    ) -> None:
+        """Synchronize thumbnail checkboxes when per-file ``page_range`` input changes."""
+        if self._item is None or self._item.item_id != item_id:
+            return
+        total = self._item.page_count
+        if total <= 0:
+            return
+        if not (page_range or "").strip() and not selected_pages:
+            if self._item.is_empty_page_selection:
+                pages: Sequence[int] = []
+            else:
+                pages = list(range(1, total + 1))
+        else:
+            pages = selected_pages
+        self._thumb_model.set_checked_pages(pages)
+        self._update_selection_badge()
+
+    def jump_to_page(self, page_num: int) -> None:
+        """Jump HD preview canvas and thumbnail strip to 1-based ``page_num``."""
+        if self._item is None or self._item.page_count <= 0:
+            return
+        clamped = max(1, min(int(page_num), self._item.page_count))
+        self._active_page = clamped
+        self._syncing_page_edit = True
+        try:
+            self._page_num_edit.setText(str(clamped))
+            self._page_total_lbl.setText(f"/ {self._item.page_count}")
+        finally:
+            self._syncing_page_edit = False
+
+        idx = self._thumb_model.index(clamped - 1, 0)
+        if idx.isValid():
+            self._thumb_list.setCurrentIndex(idx)
+            self._thumb_list.scrollTo(idx, QAbstractItemView.ScrollHint.EnsureVisible)
+
+        self._btn_prev_page.setEnabled(clamped > 1)
+        self._btn_next_page.setEnabled(clamped < self._item.page_count)
+        self._request_canvas_page(clamped - 1)
+
+    def inject_rendered_pages(
+        self,
+        *,
+        thumb_images: Optional[dict[int, QImage]] = None,
+        canvas_page_index: Optional[int] = None,
+        canvas_image: Optional[QImage] = None,
+    ) -> None:
+        """Synchronously populate rendered thumbnails/canvas (used by deterministic capture)."""
+        if thumb_images:
+            for p_idx, img in thumb_images.items():
+                self._thumb_model.set_page_pixmap(p_idx, img)
+        if canvas_image is not None and not canvas_image.isNull():
+            if canvas_page_index is None or canvas_page_index == (self._active_page - 1):
+                self._raw_canvas_pixmap = QPixmap.fromImage(canvas_image)
+                self._apply_canvas_pixmap()
+
+    # ------------------------------------------------------------------
+    # Pages Sub-view Logic
+    # ------------------------------------------------------------------
+
+    def _refresh_pages_view(self, *, keep_pixmaps: bool = False) -> None:
+        item = self._item
+        if item is None:
+            self._pages_state_stack.setCurrentIndex(0)
+            return
+        if item.is_locked:
+            self._pages_state_stack.setCurrentIndex(1)
+            return
+        if item.status_key == "INVALID" or item.page_count <= 0:
+            if item.status_key == "PREFLIGHTING":
+                self._invalid_preview.set_content(
+                    title="预检中",
+                    subtitle="",
+                    icon_name="scan",
+                    icon_tone="info",
+                )
+            else:
+                self._invalid_preview.set_content(
+                    title="无法预览",
+                    subtitle=item.error_message or "",
+                    icon_name="x-circle",
+                    icon_tone="err",
+                )
+            self._pages_state_stack.setCurrentIndex(2)
+            return
+
+        total = item.page_count
+        checked = self._resolve_checked_pages(item)
+        warn_pages: set[int] = set()
+        if item.preflight is not None:
+            for pa in item.preflight.page_analyses:
+                if pa.page_type in (PageType.SCANNED, PageType.GARBLED, PageType.HYBRID_OCR):
+                    warn_pages.add(pa.page_index + 1)
+
+        self._thumb_model.set_document(
+            total,
+            checked,
+            warn_pages=warn_pages,
+            clear_pixmaps=not keep_pixmaps,
+        )
+        self._pages_state_stack.setCurrentIndex(3)
+        self._update_selection_badge()
+        self.jump_to_page(min(self._active_page, total))
+
+    @staticmethod
+    def _resolve_checked_pages(item: QueueItemState) -> list[int]:
+        total = item.page_count
+        if total <= 0:
+            return []
+        if item.is_empty_page_selection:
+            return []
+        if item.page_range.strip():
+            try:
+                return parse_page_range(item.page_range, total)
+            except PageRangeError:
+                pass
+        if item.selected_pages:
+            valid = sorted({p for p in item.selected_pages if 1 <= p <= total})
+            if valid:
+                return valid
+        return list(range(1, total + 1))
+
+    def _update_selection_badge(self) -> None:
+        total = self._thumb_model.rowCount()
+        checked = len(self._thumb_model.checked_pages_sorted())
+        tone = "warn" if checked == 0 else ("neutral" if checked == total else "info")
+        self._sel_count_badge.set_badge(f"已选 {checked}/{total} 页", tone)
+
+    def _emit_selection_change(self, pages: list[int]) -> None:
+        self._update_selection_badge()
+        if self._item is None:
+            return
+        total = self._item.page_count
+        if not pages:
+            expr = ""
+        else:
+            expr = format_page_range(pages, total_pages=total, collapse_all=True)
+        self.page_selection_changed.emit(self._item.item_id, expr, list(pages))
+
+    def _on_page_toggled(self, page_num: int) -> None:
+        pages = self._thumb_model.toggle_page(page_num)
+        self._emit_selection_change(pages)
+
+    def _on_select_all(self) -> None:
+        pages = self._thumb_model.select_all()
+        self._emit_selection_change(pages)
+
+    def _on_invert_selection(self) -> None:
+        pages = self._thumb_model.invert_selection()
+        self._emit_selection_change(pages)
+
+    def _on_clear_selection(self) -> None:
+        pages = self._thumb_model.clear_selection()
+        self._emit_selection_change(pages)
+
+    def _on_page_input_commit(self) -> None:
+        if self._syncing_page_edit or self._item is None:
+            return
+        raw = self._page_num_edit.text().strip()
+        if raw.isdigit():
+            self.jump_to_page(int(raw))
+        else:
+            self._page_num_edit.setText(str(self._active_page))
+
+    def _step_zoom(self, delta: float) -> None:
+        self._fit_width = False
+        self._zoom_factor = max(0.5, min(2.5, round(self._zoom_factor + delta, 2)))
+        self._zoom_lbl.setText(f"{int(round(self._zoom_factor * 100))}%")
+        self._apply_canvas_pixmap()
+
+    def _set_fit_width(self) -> None:
+        self._fit_width = True
+        self._zoom_factor = 1.0
+        self._zoom_lbl.setText("适应")
+        self._apply_canvas_pixmap()
+
+    def _request_page_thumb(self, page_index: int) -> None:
+        item = self._item
+        if item is None or item.is_locked or not item.file_path or self._preview_service is None:
+            return
+        key = (item.file_path, page_index)
+        cached = self._preview_service.get_cached_image(
+            item.file_path,
+            page_index,
+            kind=PreviewKind.PAGE_THUMB,
+            password=item.password,
+        )
+        if cached is not None:
+            self._thumb_model.set_page_pixmap(page_index, cached)
+            return
+        if key in self._requested_thumbs:
+            return
+        if not Path(item.file_path).is_file():
+            return
+        self._requested_thumbs.add(key)
+        self._preview_service.request_page(
+            item.file_path,
+            page_index,
+            kind=PreviewKind.PAGE_THUMB,
+            password=item.password,
+        )
+
+    def _request_canvas_page(self, page_index: int) -> None:
+        item = self._item
+        if item is None or item.is_locked or self._preview_service is None:
+            return
+        target_req = (item.file_path, page_index)
+        if self._active_canvas_req_id and self._pending_canvas_req != target_req:
+            self._preview_service.cancel_request(self._active_canvas_req_id)
+            self._active_canvas_req_id = ""
+        if self._prefetch_canvas_req_id and self._prefetch_canvas_page != page_index:
+            self._preview_service.cancel_request(self._prefetch_canvas_req_id)
+            self._prefetch_canvas_req_id = ""
+            self._prefetch_canvas_page = -1
+
+        self._pending_canvas_req = target_req
+        cached = self._preview_service.get_cached_image(
+            item.file_path,
+            page_index,
+            kind=PreviewKind.CANVAS,
+            password=item.password,
+        )
+        if cached is not None:
+            self._active_canvas_req_id = ""
+            self._raw_canvas_pixmap = QPixmap.fromImage(cached)
+            self._apply_canvas_pixmap()
+            self._prefetch_adjacent_page(page_index + 1)
+            return
+        if not item.file_path or not Path(item.file_path).is_file():
+            self._active_canvas_req_id = ""
+            self._raw_canvas_pixmap = None
+            self._canvas_label.setPixmap(QPixmap())
+            self._canvas_label.setText(f"第 {page_index + 1} 页预览暂不可用")
+            return
+        self._canvas_label.setText(f"正在渲染第 {page_index + 1} 页...")
+        self._active_canvas_req_id = self._preview_service.request_page(
+            item.file_path,
+            page_index,
+            kind=PreviewKind.CANVAS,
+            password=item.password,
+            priority=0,
+        )
+
+    def _prefetch_adjacent_page(self, next_page_index: int) -> None:
+        """Low-priority prefetch of ``next_page_index`` (page + 1) after active page settles."""
+        item = self._item
+        if item is None or item.is_locked or self._preview_service is None:
+            return
+        if next_page_index < 0 or next_page_index >= item.page_count:
+            return
+        if not item.file_path or not Path(item.file_path).is_file():
+            return
+        if (
+            self._preview_service.get_cached_image(
+                item.file_path,
+                next_page_index,
+                kind=PreviewKind.CANVAS,
+                password=item.password,
+            )
+            is not None
+        ):
+            return
+        if self._prefetch_canvas_req_id and self._prefetch_canvas_page == next_page_index:
+            return
+        if self._prefetch_canvas_req_id:
+            self._preview_service.cancel_request(self._prefetch_canvas_req_id)
+        self._prefetch_canvas_page = next_page_index
+        self._prefetch_canvas_req_id = self._preview_service.request_page(
+            item.file_path,
+            next_page_index,
+            kind=PreviewKind.CANVAS,
+            password=item.password,
+            priority=25,
+        )
+
+    def _on_preview_ready(
+        self,
+        _req_id: str,
+        file_path: str,
+        page_index: int,
+        kind: object,
+        qimage: object,
+    ) -> None:
+        if self._item is None or self._item.file_path != file_path:
+            return
+        if not isinstance(qimage, QImage) or qimage.isNull():
+            return
+        if kind == PreviewKind.PAGE_THUMB:
+            self._thumb_model.set_page_pixmap(page_index, qimage)
+        elif kind == PreviewKind.CANVAS:
+            if page_index == self._prefetch_canvas_page:
+                self._prefetch_canvas_req_id = ""
+                self._prefetch_canvas_page = -1
+            if page_index == (self._active_page - 1):
+                self._active_canvas_req_id = ""
+                self._raw_canvas_pixmap = QPixmap.fromImage(qimage)
+                self._apply_canvas_pixmap()
+                self._prefetch_adjacent_page(page_index + 1)
+
+    def _on_preview_failed(
+        self,
+        _req_id: str,
+        file_path: str,
+        page_index: int,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        if self._item is None or self._item.file_path != file_path:
+            return
+        if error_code in ("ERR_PASSWORD_REQUIRED", "ERR_WRONG_PASSWORD"):
+            self._pages_state_stack.setCurrentIndex(1)
+            return
+        if page_index == (self._active_page - 1):
+            self._canvas_label.setPixmap(QPixmap())
+            self._canvas_label.setText(error_message or "页面渲染失败")
+
+    def _apply_canvas_pixmap(self) -> None:
+        pm = self._raw_canvas_pixmap
+        if pm is None or pm.isNull():
+            return
+        vp = self._canvas_scroll.viewport()
+        avail_w = max(180, (vp.width() if vp is not None else 320) - 24)
+        if self._fit_width:
+            target_w = avail_w
+        else:
+            target_w = max(120, int(round(avail_w * self._zoom_factor)))
+        scaled = pm.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
+        self._canvas_label.setText("")
+        self._canvas_label.setPixmap(scaled)
+        self._canvas_label.setFixedSize(scaled.size())
+
+    def _on_resize_debounced(self) -> None:
+        if self._raw_canvas_pixmap is not None and self._fit_width:
+            self._apply_canvas_pixmap()
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        if self._raw_canvas_pixmap is not None and self._fit_width:
+            self._resize_debounce_timer.start(50)
+
+    def _is_text_input_focused(self) -> bool:
+        fw = QApplication.focusWidget()
+        return isinstance(fw, QLineEdit) or self._page_num_edit.hasFocus()
+
+    def _handle_ctrl_wheel(self, event: QWheelEvent) -> bool:
+        if self.current_subtab != "pages":
+            return False
+        if self._item is None or self._item.is_locked or self._item.page_count <= 0:
+            return False
+        if self._pages_state_stack.currentIndex() != 3:
+            return False
+        angle_y = event.angleDelta().y()
+        if angle_y == 0:
+            angle_y = event.pixelDelta().y()
+        if angle_y == 0:
+            return False
+        self._step_zoom(0.1 if angle_y > 0 else -0.1)
+        event.accept()
+        return True
+
+    def _handle_preview_key_event(self, event: QKeyEvent) -> bool:
+        if self._is_text_input_focused():
+            return False
+        if self.current_subtab != "pages":
+            return False
+        if self._item is None or self._item.is_locked or self._item.page_count <= 0:
+            return False
+
+        mods = event.modifiers()
+        key = event.key()
+
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self._step_zoom(0.2)
+                event.accept()
+                return True
+            if key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+                self._step_zoom(-0.2)
+                event.accept()
+                return True
+            if key == Qt.Key.Key_0:
+                self._set_fit_width()
+                event.accept()
+                return True
+            return False
+
+        if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
+                self.jump_to_page(self._active_page - 1)
+                event.accept()
+                return True
+            if key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
+                self.jump_to_page(self._active_page + 1)
+                event.accept()
+                return True
+
+        return False
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+            if watched in (self._canvas_scroll, self._canvas_scroll.viewport()):
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    if self._handle_ctrl_wheel(event):
+                        return True
+        elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if watched in (self._canvas_scroll, self._canvas_scroll.viewport(), self._thumb_list):
+                if self._handle_preview_key_event(event):
+                    return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._handle_preview_key_event(event):
+            return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and self._handle_ctrl_wheel(event):
+            return
+        super().wheelEvent(event)
+
+    # ------------------------------------------------------------------
+    # Quality Inspection Sub-view Logic
+    # ------------------------------------------------------------------
+
+    def _clear_warning_rows(self) -> None:
+        self._warning_buttons.clear()
+        while self._warnings_list_lay.count() > 0:
+            child = self._warnings_list_lay.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _refresh_report_view(self) -> None:
+        item = self._item
+        if item is None or (item.report is None and item.preflight is None):
+            self._recommended_preset = None
+            self._current_warnings = []
+            self._book_recommend_card.setVisible(False)
+            self._tile_skipped_non_body.setVisible(False)
+            self._report_state_stack.setCurrentIndex(0)
+            return
+
+        self._report_state_stack.setCurrentIndex(1)
+        self._clear_warning_rows()
+        rep = item.report
+        pf = item.preflight
+
+        self._rep_title_lbl.setText(item.file_name)
+        self._rep_title_lbl.setToolTip(item.file_path)
+
+        # Compute extracted char count estimate from preflight page_analyses
+        total_chars = 0
+        if pf is not None and pf.page_analyses:
+            total_chars = sum(max(pa.visible_chars, pa.char_count) for pa in pf.page_analyses)
+
+        if rep is not None:
+            self._recommended_preset = None
+            self._btn_apply_preset.setVisible(False)
+            self._book_recommend_card.setVisible(False)
+            status_map = {
+                "DONE": ("转换完成", "ok"),
+                "PARTIAL": ("部分完成", "warn"),
+                "FAILED": ("转换失败", "err"),
+                "CANCELLED": ("已取消", "neutral"),
+            }
+            st_lbl, st_tone = status_map.get(item.status_key, ("已完成", "ok"))
+            self._rep_status_badge.set_badge(st_lbl, st_tone)
+
+            mode_zh = "流式文档" if rep.mode == ConvertMode.FLOWING else "精准版面"
+            preset_zh = PRESETS[rep.preset].name_zh if rep.preset in PRESETS else rep.preset.value
+            size_str = format_file_size(rep.output_size_bytes) if rep.output_size_bytes > 0 else "—"
+            skipped_non_body = int(getattr(rep, "skipped_non_body_pages", 0) or 0)
+            meta_parts = [f"模式：{mode_zh}", f"预设：{preset_zh}", f"输出：{size_str}"]
+            if rep.watermarks_removed > 0:
+                meta_parts.append(f"去水印 {rep.watermarks_removed} 处")
+            if skipped_non_body > 0:
+                meta_parts.append(f"已过滤非正文页：{skipped_non_body} 页")
+            self._rep_meta_lbl.setText(" · ".join(meta_parts))
+
+            has_output = bool(rep.output_path or item.output_path) and item.status_key in ("DONE", "PARTIAL")
+            self._rep_actions_row.setVisible(has_output)
+            self._rep_diag_row.setVisible(True)
+
+            self._tile_elapsed.set_value(format_elapsed(rep.elapsed_sec))
+            t_pages = rep.total_pages or item.page_count
+            c_pages = rep.converted_pages or (t_pages if item.status_key in ("DONE", "PARTIAL") else 0)
+            self._tile_pages.set_value(f"{c_pages} / {t_pages} 页" if t_pages else f"{c_pages} 页")
+
+            rep_chars = int(getattr(rep, "extracted_chars", 0) or 0) or total_chars
+            self._tile_chars.set_value(f"{rep_chars:,} 字" if rep_chars > 0 else "—")
+
+            tbl_str = f"{rep.tables_detected} 个"
+            if rep.tables_merged > 0:
+                tbl_str += f" (合{rep.tables_merged})"
+            self._tile_tables.set_value(tbl_str)
+            self._tile_images.set_value(f"{rep.images_extracted} 张")
+            self._tile_ocr.set_value(f"{rep.ocr_pages} 页")
+
+            if skipped_non_body > 0:
+                self._tile_skipped_non_body.set_value(f"{skipped_non_body} 页")
+                self._tile_skipped_non_body.setVisible(True)
+            else:
+                self._tile_skipped_non_body.setVisible(False)
+
+            warnings = list(rep.warnings)
+            for fp in rep.failed_pages:
+                warnings.append(f"第 {fp} 页转换失败，已降级或跳过")
+            if item.status_key == "FAILED" and (item.error_message or rep.error_message):
+                err_txt = item.error_message or rep.error_message
+                if err_txt not in warnings:
+                    warnings.insert(0, err_txt)
