@@ -446,7 +446,7 @@ def test_ocr_hub_api_key_mode_box_rect_mapping_toc_and_logo_compat() -> None:
             assert len(res.lines) == 5
             # Check rect [200, 280, 560, 42] mapped to (200.0, 280.0, 760.0, 322.0)
             assert res.lines[1].bbox == pytest.approx((200.0, 280.0, 760.0, 322.0))
-            assert res.lines[2].bbox == pytest.approx((1260.0, 284, 1342.0, 320.0))
+            assert res.lines[2].bbox == pytest.approx((1260.0, 284.0, 1342.0, 320.0))
 
             # Verify seamless downstream TOC tab-stop reconstruction in rebuild_ocr_page
             geom = PageGeometry(
