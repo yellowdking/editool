@@ -55,7 +55,7 @@ VSVersionInfo(
       StringTable(
         '080404B0',
         [StringStruct('CompanyName', 'EdiTool Open Source (yellowdking)'),
-        StringStruct('FileDescription', 'EdiTool — 本地离线高保真 PDF 转 Word 工作台'),
+        StringStruct('FileDescription', 'EdiTool — PDF 转 Word'),
         StringStruct('FileVersion', '{quad_str}'),
         StringStruct('InternalName', 'EdiTool'),
         StringStruct('LegalCopyright', 'Copyright (c) yellowdking. MIT License.'),
@@ -65,7 +65,7 @@ VSVersionInfo(
       StringTable(
         '040904B0',
         [StringStruct('CompanyName', 'EdiTool Open Source (yellowdking)'),
-        StringStruct('FileDescription', 'EdiTool — 本地离线高保真 PDF 转 Word 工作台'),
+        StringStruct('FileDescription', 'EdiTool — PDF 转 Word'),
         StringStruct('FileVersion', '{quad_str}'),
         StringStruct('InternalName', 'EdiTool'),
         StringStruct('LegalCopyright', 'Copyright (c) yellowdking. MIT License.'),
