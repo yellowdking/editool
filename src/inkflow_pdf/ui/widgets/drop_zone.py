@@ -1,12 +1,11 @@
-"""State 0 centered drag-and-drop canvas for EdiTool (本地离线 PDF 转 Word 工作台).
+"""State 0 centered drag-and-drop canvas for EdiTool.
 
 Features:
 - Clean dashed rounded card painted at @2x antialiasing (zero emoji)
 - Pure vector upload icon inside a subtle circular/squircle well
 - Drag-and-drop support for individual PDF files and recursive folder scanning
   with automatic case-insensitive deduplication
-- Live drag hover visual feedback and full Paper Monochrome / Obsidian Graphite
-  theme switching via ``apply_theme``
+- Live drag hover visual feedback and Light / Dark theme switching via ``apply_theme``
 """
 
 from __future__ import annotations
@@ -125,55 +124,6 @@ def has_acceptable_drop_urls(urls: Sequence[object]) -> bool:
     return False
 
 
-class _FeaturePill(QFrame):
-    """Restrained micro-capsule displaying a vector icon and crisp Chinese selling point."""
-
-    def __init__(
-        self,
-        icon_name: str,
-        label: str,
-        *,
-        theme: ThemeTokens,
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self._icon_name = icon_name
-        self._tokens = theme
-        self.setObjectName("DropFeaturePill")
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-
-        row = QHBoxLayout(self)
-        row.setContentsMargins(10, 5, 11, 5)
-        row.setSpacing(6)
-
-        self._icon_lbl = QLabel(self)
-        self._icon_lbl.setFixedSize(14, 14)
-        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._text_lbl = QLabel(label, self)
-        self._text_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        row.addWidget(self._text_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self.apply_theme(theme)
-
-    def apply_theme(self, tokens: ThemeTokens) -> None:
-        self._tokens = tokens
-        self.setStyleSheet(
-            f"QFrame#DropFeaturePill {{"
-            f" background-color: {tokens.bg_elevated};"
-            f" border: 1px solid {tokens.border};"
-            f" border-radius: 13px;"
-            f"}}"
-        )
-        self._text_lbl.setStyleSheet(
-            f"color: {tokens.text_secondary}; font-size: 12px; font-weight: 500;"
-        )
-        self._icon_lbl.setPixmap(
-            render_icon_pixmap(self._icon_name, 13, tokens.accent, stroke_width=1.65)
-        )
-
-
 class _DashedDropCard(QFrame):
     """Custom-painted antialiased dashed rounded card for crisp high-DPI visuals."""
 
@@ -219,7 +169,7 @@ class DropZoneWidget(QWidget):
 
     Signals:
         files_dropped(list[str]): Deduplicated ``.pdf`` paths extracted from a drop.
-        select_files_clicked(): Emitted when the primary "选择 PDF 文件" button is clicked.
+        select_files_clicked(): Emitted when the primary "选择文件" button is clicked.
         select_folder_clicked(): Emitted when the secondary "选择文件夹" button is clicked.
     """
 
@@ -250,11 +200,11 @@ class DropZoneWidget(QWidget):
 
         self._card = _DashedDropCard(self._tokens, self)
         self._card.setMinimumWidth(410)
-        self._card.setMaximumWidth(580)
+        self._card.setMaximumWidth(560)
         self._card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         card_lay = QVBoxLayout(self._card)
-        card_lay.setContentsMargins(36, 42, 36, 36)
+        card_lay.setContentsMargins(36, 44, 36, 42)
         card_lay.setSpacing(0)
         card_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -272,21 +222,11 @@ class DropZoneWidget(QWidget):
         card_lay.addSpacing(18)
 
         # Primary headline
-        self._title_label = QLabel("拖入 PDF 文件或文件夹开始转换", self._card)
+        self._title_label = QLabel("拖入 PDF 或文件夹", self._card)
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title_label.setWordWrap(True)
         card_lay.addWidget(self._title_label)
-        card_lay.addSpacing(8)
-
-        # Privacy & offline subheadline
-        self._subtitle_label = QLabel(
-            "EdiTool · 本地离线 PDF 转 Word 工作台（文档不离本机）",
-            self._card,
-        )
-        self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._subtitle_label.setWordWrap(True)
-        card_lay.addWidget(self._subtitle_label)
-        card_lay.addSpacing(24)
+        card_lay.addSpacing(22)
 
         # Primary & secondary CTA buttons
         btn_row = QHBoxLayout()
@@ -294,12 +234,12 @@ class DropZoneWidget(QWidget):
         btn_row.setSpacing(12)
         btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._btn_select_files = QPushButton("选择 PDF 文件", self._card)
+        self._btn_select_files = QPushButton("选择文件", self._card)
         self._btn_select_files.setObjectName("DropSelectFilesBtn")
         self._btn_select_files.setProperty("variant", "primary")
         self._btn_select_files.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_select_files.setMinimumHeight(38)
-        self._btn_select_files.setMinimumWidth(148)
+        self._btn_select_files.setMinimumWidth(124)
         self._btn_select_files.setIconSize(QSize(16, 16))
         self._btn_select_files.clicked.connect(self.select_files_clicked.emit)
         btn_row.addWidget(self._btn_select_files)
@@ -315,29 +255,6 @@ class DropZoneWidget(QWidget):
         btn_row.addWidget(self._btn_select_folder)
 
         card_lay.addLayout(btn_row)
-        card_lay.addSpacing(26)
-
-        # Subtle horizontal divider line inside card
-        self._sep = QFrame(self._card)
-        self._sep.setFixedHeight(1)
-        self._sep.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        card_lay.addWidget(self._sep)
-        card_lay.addSpacing(18)
-
-        # 3 restrained micro-feature pills
-        pills_row = QHBoxLayout()
-        pills_row.setContentsMargins(0, 0, 0, 0)
-        pills_row.setSpacing(10)
-        pills_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self._pills: list[_FeaturePill] = [
-            _FeaturePill("sparkles", "精准排版", theme=self._tokens, parent=self._card),
-            _FeaturePill("layers", "批量队列", theme=self._tokens, parent=self._card),
-            _FeaturePill("scan", "智能预检", theme=self._tokens, parent=self._card),
-        ]
-        for pill in self._pills:
-            pills_row.addWidget(pill)
-        card_lay.addLayout(pills_row)
 
         center_row.addWidget(self._card, 1)
         center_row.addStretch(1)
@@ -388,15 +305,9 @@ class DropZoneWidget(QWidget):
         self._title_label.setStyleSheet(
             f"color: {t.text_primary}; font-size: 18px; font-weight: 700;"
         )
-        self._subtitle_label.setStyleSheet(
-            f"color: {t.text_secondary}; font-size: 13px; font-weight: 400;"
-        )
-        self._sep.setStyleSheet(f"background-color: {t.border_subtle}; border: none;")
 
         self._btn_select_files.setIcon(get_icon("plus", 15, t.cta_fg, theme=t))
         self._btn_select_folder.setIcon(get_icon("folder-open", 15, t.text_primary, theme=t))
-        for pill in self._pills:
-            pill.apply_theme(t)
 
     def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
         self._tokens = _current_tokens(theme)
