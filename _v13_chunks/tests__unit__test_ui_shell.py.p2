@@ -1,0 +1,641 @@
+    # 1. Bidirectional compatibility with legacy open_output_after_convert
+    legacy_migrated = AppConfig.from_dict({"open_output_after_convert": True})
+    assert legacy_migrated.after_convert_action == "open_dir"
+    assert legacy_migrated.open_output_after_convert is True
+
+    word_single = AppConfig(after_convert_action="open_word_single")
+    assert word_single.open_output_after_convert is True
+    reloaded = AppConfig.from_dict(word_single.to_dict())
+    assert reloaded.after_convert_action == "open_word_single"
+
+    word_single.open_output_after_convert = False
+    assert word_single.after_convert_action == "none"
+    word_single.open_output_after_convert = True
+    assert word_single.after_convert_action == "open_dir"
+
+    # 2. MainWindow batch completion action dispatch
+    opened_files: list[str] = []
+    revealed_dirs: list[str] = []
+    monkeypatch.setattr(mw_mod, "open_file_in_os", lambda p: (opened_files.append(str(p)) or True))
+    monkeypatch.setattr(
+        mw_mod, "reveal_in_explorer", lambda p: (revealed_dirs.append(str(p)) or True)
+    )
+
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    stub_wb = _StubWorkbench()
+    fake_wm = _FakeWorkerManager()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=HistoryStore(tmp_path / "history.db"),
+        worker_manager=fake_wm,  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=stub_wb,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+
+    # Sync between Workbench signal -> ConfigManager -> SettingsPage
+    stub_wb.after_convert_action_changed.emit("open_word_single")
+    assert cfg_mgr.config.after_convert_action == "open_word_single"
+    assert win.settings_page._after_action_combo.currentData() == "open_word_single"
+
+    # Single-file success with open_word_single -> opens Word directly
+    win._on_batch_done(1, 0, 0, "C:/Out/single.docx")
+    assert opened_files == ["C:/Out/single.docx"]
+    assert revealed_dirs == []
+
+    # Multi-file batch with open_word_single -> degrades to reveal_in_explorer (no 20 Word popups!)
+    opened_files.clear()
+    win._on_batch_done(3, 0, 0, "C:/Out/batch_first.docx")
+    assert opened_files == []
+    assert revealed_dirs == ["C:/Out/batch_first.docx"]
+
+    # open_dir -> always reveals directory even for single file
+    revealed_dirs.clear()
+    win.settings_page._after_action_combo.setCurrentIndex(
+        win.settings_page._after_action_combo.findData("open_dir")
+    )
+    assert stub_wb.after_convert_action == "open_dir"
+    win._on_batch_done(1, 0, 0, "C:/Out/single.docx")
+    assert opened_files == []
+    assert revealed_dirs == ["C:/Out/single.docx"]
+
+    win.close()
+
+
+def test_global_shortcuts_password_scrub_and_preflight_analyses_passthrough(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    stub_wb = _StubWorkbench()
+    fake_wm = _FakeWorkerManager()
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        worker_manager=fake_wm,  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=stub_wb,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.show()
+    QCoreApplication.processEvents()
+
+    # Global shortcuts: Ctrl+O, Ctrl+Shift+O, Ctrl+Return (cross-tab), Esc, History Ctrl+F
+    win._shortcuts["add_files"].activated.emit()
+    win._shortcuts["add_folder"].activated.emit()
+    win.set_current_page("settings")
+    win._shortcuts["start_return"].activated.emit()
+    assert stub_wb.prompt_files_count == 1
+    assert stub_wb.prompt_folder_count == 1
+    assert stub_wb.start_shortcut_count == 1
+    assert win.current_page_key() == "workbench"
+
+    # Esc only triggers stop while converting
+    win._shortcuts["stop_escape"].activated.emit()
+    assert stub_wb.stop_shortcut_count == 0
+    win._is_converting = True
+    win._shortcuts["stop_escape"].activated.emit()
+    assert stub_wb.stop_shortcut_count == 1
+    assert None in fake_wm.cancelled_ids
+    win._is_converting = False
+
+    # History Ctrl+F focuses search box
+    win.set_current_page("history")
+    win.history_page._search_input.setText("合同")
+    win._shortcuts["history_search"].activated.emit()
+    assert win.history_page._search_input.selectedText() == "合同"
+
+    # Wrong password clears stale credentials; removing item scrubs all memory caches
+    pdf_ok = tmp_path / "normal.pdf"
+    pdf_locked = tmp_path / "locked_doc.pdf"
+    pdf_ok.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    pdf_locked.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    ids = win.add_files([str(pdf_ok), str(pdf_locked)])
+    assert _process_until(lambda: len(stub_wb.preflights) == 2)
+
+    # Trigger wrong password -> clears cached password on both MainWindow & Workbench
+    win._batch_passwords.append("wrong_pw")
+    win._on_preflight_requested(ids[1], str(pdf_locked), "wrong_pw")
+    assert _process_until(
+        lambda: stub_wb.preflights[ids[1]].error_code == ErrorCode.ERR_WRONG_PASSWORD
+    )
+    assert ids[1] not in win._item_passwords
+    assert "wrong_pw" not in win._batch_passwords
+    assert stub_wb.item_passwords.get(ids[1]) == ""
+
+    # Unlock with valid password, then remove locked item -> memory passwords scrubbed to empty
+    win._batch_passwords.append("secret123")
+    win._on_preflight_requested(ids[1], str(pdf_locked), "secret123")
+    assert _process_until(lambda: stub_wb.preflights[ids[1]].password_accepted is True)
+    assert win._item_passwords[ids[1]] == "secret123"
+
+    stub_wb.items_removed.emit([ids[1]])
+    assert ids[1] not in win._item_passwords
+    assert ids[1] not in win._locked_items
+    assert ids[1] not in win._preflight_cache
+    assert win._batch_passwords == []
+
+    # Verify non-full-scan preflight page_analyses are forwarded to WorkerManager.convert()
+    spec_ok = QueueTaskSpec(
+        item_id=ids[0],
+        file_path=str(pdf_ok),
+        output_dir=str(tmp_path / "out"),
+    )
+    stub_wb.start_requested.emit([spec_ok])
+    assert _process_until(lambda: ids[0] in stub_wb.done_reports)
+    assert fake_wm.convert_calls[-1]["page_analyses"] is not None
+    assert len(fake_wm.convert_calls[-1]["page_analyses"]) == 2
+
+    win.close()
+
+    # Verify HistoryStore deterministically closes SQLite handles (immediate unlink without gc)
+    import shutil
+
+    isolated_db_dir = tmp_path / "strict_sqlite_close"
+    isolated_db_dir.mkdir()
+    temp_store = HistoryStore(isolated_db_dir / "history.db")
+    temp_store.add(HistoryRecord(task_id="z1", source_path="a.pdf", output_path="a.docx"))
+    assert temp_store.count() == 1
+    shutil.rmtree(isolated_db_dir)
+    assert not isolated_db_dir.exists()
+
+
+def test_min_window_960x640_dual_theme_zero_clipping(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "min_appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    hist_store.add(
+        HistoryRecord(
+            task_id="m1",
+            source_path="C:/Docs/超长文件名公文排版与跨页表格压力测试样本_2026.pdf",
+            output_path="C:/Docs/超长文件名公文排版与跨页表格压力测试样本_2026.docx",
+            status=QueueItemStatus.DONE,
+            total_pages=24,
+            converted_pages=24,
+            elapsed_sec=2.1,
+            output_size_bytes=256_000,
+        )
+    )
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        worker_manager=_FakeWorkerManager(),  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.resize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+    win.show()
+    QCoreApplication.processEvents()
+
+    try:
+        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(mode, force_emit=True)
+            QCoreApplication.processEvents()
+            for page_key in ("workbench", "history", "settings"):
+                win.set_current_page(page_key)
+                if page_key == "settings":
+                    win.settings_page._portable_banner.set_banner(
+                        "便携模式提示横幅零裁切校验", tone="info"
+                    )
+                    win.settings_page._portable_banner.setVisible(True)
+                QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+                issues = audit_layout_clipping(
+                    win, scene_label=f"min960x640_{mode.value}_{page_key}"
+                )
+                assert not issues, f"960x640 clipping detected: {issues}"
+    finally:
+        win.close()
+
+
+def test_settings_page_cards_parenting_zero_overlap_solid_scroll_and_no_native_children(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for v1.1.1 OCR card bottom ghost bug on Windows native Qt6.
+
+    Verifies:
+    1. All 5 SettingsPage CardFrame instances are parented directly under
+       ``_cards_container`` inside the QScrollArea (never ``SettingsPage`` itself).
+    2. Pairwise card ``geometry()`` strictly has zero overlap and monotonic Y order
+       across 1200x760 and 960x640, Light and Dark themes, and OCR ready/missing states.
+    3. Scrolling to top, mid, and bottom keeps all cards strictly within container bounds.
+    4. QScrollArea viewport and host use opaque solid ``bg_canvas`` (never transparent)
+       to prevent Windows native scroll-blit ghosting.
+    5. Zero child widgets inside MainWindow/SettingsPage acquire ``WA_NativeWindow``
+       (preventing stranded Win32 child HWNDs).
+    """
+    from inkflow_pdf.ui.theme import DARK_TOKENS, LIGHT_TOKENS, build_stylesheet
+    from inkflow_pdf.ui.widgets.common import CardFrame
+
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "settings_ghost_appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    # Verify QSS uses solid bg_canvas for QScrollArea, viewport & scroll contents in both themes
+    for tok in (LIGHT_TOKENS, DARK_TOKENS):
+        qss = build_stylesheet(tok)
+        assert f"QScrollArea {{\n    background-color: {tok.bg_canvas};" in qss
+        assert (
+            f"QScrollArea > QWidget#qt_scrollarea_viewport,\n"
+            f"QScrollArea > QWidget > QWidget {{\n    background-color: {tok.bg_canvas};"
+        ) in qss
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        worker_manager=_FakeWorkerManager(),  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.set_current_page("settings")
+    win.show()
+    QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+
+    try:
+        sp = win.settings_page
+        sc = sp._scroll
+        host = sp._scroll_host
+        container = sp._cards_container
+
+        # Solid styled background enabled on viewport and host (zero transparent blit ghosting)
+        assert sc.viewport().testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
+        assert host.testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
+        assert host.autoFillBackground() is True
+        assert sc.widget() is host
+        assert container.parentWidget() is host
+
+        # All 5 CardFrames must be direct children of container (never SettingsPage)
+        found_cards = sp.findChildren(CardFrame)
+        assert len(found_cards) == 5
+        assert len(sp._cards) == 5
+        for card in found_cards:
+            assert card.parentWidget() is container
+            assert card.parentWidget() is not sp
+            assert card.parentWidget() is not sc
+
+        # Zero child widgets may acquire WA_NativeWindow
+        native_children = [
+            f"{type(w).__name__}({w.objectName()})"
+            for w in win.findChildren(QWidget)
+            if w.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        ]
+        assert native_children == [], f"Unexpected WA_NativeWindow child widgets: {native_children}"
+
+        # Check Light & Dark x 1200x760 & 960x640 x OCR providers & states x scroll top/mid/bot
+        sb = sc.verticalScrollBar()
+        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(mode, force_emit=True)
+            for prov in ("auto", "ocr_hub", "local"):
+                sp._ocr_provider_segment.set_current_key(prov, emit=True)
+                for ocr_info in (
+                    OcrStatusInfo(available=True, has_chinese=True, languages=["zh-Hans-CN"]),
+                    OcrStatusInfo(available=False, has_chinese=False, languages=[]),
+                ):
+                    sp.refresh_ocr_status(ocr_info)
+                    for width, height in (
+                        (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+                        (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+                    ):
+                        win.resize(width, height)
+                        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
+                        vmax = sb.maximum()
+                        assert vmax > 0, (
+                            f"SettingsPage should be scrollable at {width}x{height} ({prov})"
+                        )
+                        for sval in (0, vmax // 2, vmax):
+                            sb.setValue(sval)
+                            QCoreApplication.processEvents(
+                                QEventLoop.ProcessEventsFlag.AllEvents, 20
+                            )
+                            c_rect = container.rect()
+                            geoms = [c.geometry() for c in sp._cards]
+                            for idx, g in enumerate(geoms):
+                                assert g.width() > 0 and g.height() > 0
+                                assert g.left() >= c_rect.left() and g.right() <= c_rect.right()
+                                assert g.top() >= c_rect.top() and g.bottom() <= c_rect.bottom()
+                                if idx > 0:
+                                    assert geoms[idx - 1].bottom() < g.top(), (
+                                        f"Card {idx - 1} overlaps Card {idx}: {geoms[idx - 1]} vs {g}"
+                                    )
+                            for i in range(len(geoms)):
+                                for j in range(i + 1, len(geoms)):
+                                    assert not geoms[i].intersects(geoms[j]), (
+                                        f"Cards {i} and {j} intersect: {geoms[i]} vs {geoms[j]}"
+                                    )
+    finally:
+        win.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. V1.3 OCR Hub Card, Async Connectivity Probe, Minimalist Copy & Native HWND Gate
+# ---------------------------------------------------------------------------
+
+
+def test_settings_ocr_card_provider_toggle_persistence_and_async_probe(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import dataclass
+    import json
+    import threading
+
+    from inkflow_pdf import __version__
+    from inkflow_pdf.engine import ocr as ocr_mod
+
+    cfg_path = tmp_path / "config.json"
+    cfg_mgr = ConfigManager(cfg_path)
+    page = SettingsPage(config_manager=cfg_mgr, probe_ocr_on_init=False)
+    page.resize(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    page.show()
+    QCoreApplication.processEvents()
+
+    try:
+        # 1. Verify 5 minimalist card titles, empty subtitles, and clean About footer
+        titles = [c.title_label.text() if c.title_label else "" for c in page._cards]
+        assert titles == ["外观", "默认策略", "并发", "OCR", "数据与关于"]
+        for card in page._cards:
+            assert card._subtitle_label is None
+        assert page._about_title_lbl.text() == f"EdiTool v{__version__}"
+
+        # 2. Verify dynamic row visibility across auto / ocr_hub / local
+        page.refresh_ocr_status(OcrStatusInfo(available=False, has_chinese=False, languages=[]))
+        assert page._ocr_provider_segment.current_key() == "auto"
+        assert page._ocr_hub_url_edit.isVisibleTo(page) is True
+        assert page._ocr_hub_key_edit.isVisibleTo(page) is True
+        assert page._ocr_hub_model_segment.isVisibleTo(page) is True
+        assert page._ocr_lang_combo.isVisibleTo(page) is True
+        assert page._ocr_badge.isVisibleTo(page) is True
+        assert page._ocr_banner.isVisibleTo(page) is True
+
+        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
+        QCoreApplication.processEvents()
+        assert page._ocr_hub_url_edit.isVisibleTo(page) is True
+        assert page._ocr_hub_test_btn.isVisibleTo(page) is True
+        assert page._ocr_hub_key_edit.isVisibleTo(page) is True
+        assert page._ocr_hub_model_segment.isVisibleTo(page) is True
+        assert page._ocr_lang_combo.isVisibleTo(page) is False
+        assert page._ocr_badge.isVisibleTo(page) is False
+        assert page._ocr_banner.isVisibleTo(page) is False
+
+        page._ocr_provider_segment.set_current_key("local", emit=True)
+        QCoreApplication.processEvents()
+        assert page._ocr_hub_url_edit.isVisibleTo(page) is False
+        assert page._ocr_hub_test_btn.isVisibleTo(page) is False
+        assert page._ocr_hub_key_edit.isVisibleTo(page) is False
+        assert page._ocr_hub_model_segment.isVisibleTo(page) is False
+        assert page._ocr_lang_combo.isVisibleTo(page) is True
+        assert page._ocr_badge.isVisibleTo(page) is True
+        assert page._ocr_banner.isVisibleTo(page) is True
+
+        # 3. Verify persistence of ocr_provider, ocr_hub_url, ocr_hub_key, ocr_hub_model
+        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
+        page._ocr_hub_url_edit.setText("10.0.0.8:18620")
+        page._ocr_hub_key_edit.setText("sk-hub-secret")
+        page._ocr_hub_model_segment.set_current_key("fast", emit=True)
+        page._set_combo_by_data(page._ocr_lang_combo, "zh-Hant")
+        page._save_from_controls()
+
+        raw_saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw_saved["ocr_provider"] == "ocr_hub"
+        assert raw_saved["ocr_hub_url"] == "10.0.0.8:18620"
+        assert raw_saved["ocr_hub_key"] == "sk-hub-secret"
+        assert raw_saved["ocr_hub_model"] == "fast"
+        assert raw_saved["ocr_lang"] == "zh-Hant"
+
+        page2 = SettingsPage(config_manager=ConfigManager(cfg_path), probe_ocr_on_init=False)
+        assert page2._ocr_provider_segment.current_key() == "ocr_hub"
+        assert page2._ocr_hub_url_edit.text() == "10.0.0.8:18620"
+        assert page2._ocr_hub_key_edit.text() == "sk-hub-secret"
+        assert page2._ocr_hub_model_segment.current_key() == "fast"
+        assert page2._ocr_lang_combo.currentData() == "zh-Hant"
+        page2.close()
+
+        # Legacy "winrt" provider value normalizes cleanly to "local"
+        raw_saved["ocr_provider"] = "winrt"
+        cfg_path.write_text(json.dumps(raw_saved, ensure_ascii=False), encoding="utf-8")
+        page3 = SettingsPage(config_manager=ConfigManager(cfg_path), probe_ocr_on_init=False)
+        assert page3._ocr_provider_segment.current_key() == "local"
+        page3.close()
+
+        # 4. Async connectivity probe off the GUI thread -> Signal -> minimalist badge
+        @dataclass
+        class _ProbeRes:
+            ok: bool
+            latency_ms: int = 0
+            message: str = ""
+            version: str = ""
+
+        seen_calls: list[tuple[str, str, bool]] = []
+        next_result = _ProbeRes(ok=True, latency_ms=24, message="已连通 24ms")
+
+        def _fake_probe(url: str, api_key: str = "", timeout: float = 5.0) -> _ProbeRes:
+            is_bg = threading.current_thread() is not threading.main_thread()
+            seen_calls.append((url, api_key, is_bg))
+            return next_result
+
+        monkeypatch.setattr(ocr_mod, "probe_ocr_hub", _fake_probe, raising=False)
+
+        probed_events: list[tuple[bool, str]] = []
+        page.ocr_hub_probed.connect(lambda ok, txt: probed_events.append((ok, txt)))
+
+        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
+        page._ocr_hub_url_edit.setText("127.0.0.1:18620")
+        page._ocr_hub_key_edit.setText("sk-hub-secret")
+        page._ocr_hub_test_btn.click()
+
+        assert _process_until(lambda: len(probed_events) == 1)
+        assert seen_calls[-1] == ("127.0.0.1:18620", "sk-hub-secret", True)
+        assert probed_events[-1] == (True, "已连通 24ms")
+        assert page._ocr_hub_status_badge.isVisibleTo(page) is True
+        assert page._ocr_hub_status_badge.text() == "已连通 24ms"
+        assert page._ocr_hub_status_badge.tone == "ok"
+        assert page._ocr_hub_test_btn.isEnabled() is True
+
+        for width, height in (
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        ):
+            page.resize(width, height)
+            QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
+            assert not audit_layout_clipping(page, scene_label=f"ocr_probe_ok_{width}x{height}")
+
+        for err_msg in ("未连接", "认证失败", "连接超时", "地址无效"):
+            probed_events.clear()
+            next_result = _ProbeRes(ok=False, latency_ms=0, message=err_msg)
+            page._ocr_hub_test_btn.click()
+            assert _process_until(lambda: len(probed_events) == 1)
+            assert page._ocr_hub_status_badge.text() == err_msg
+            assert page._ocr_hub_status_badge.tone == "err"
+    finally:
+        page.close()
+
+
+def test_minimalist_copy_compliance_and_real_windows_zero_child_hwnd(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLineEdit
+
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "compliance_appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    hist_store.add(
+        HistoryRecord(
+            task_id="c1",
+            source_path="C:/Docs/合同样本.pdf",
+            output_path="C:/Docs/合同样本.docx",
+            status=QueueItemStatus.DONE,
+            total_pages=5,
+            converted_pages=5,
+        )
+    )
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        worker_manager=_FakeWorkerManager(),  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=_StubWorkbench(),
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.show()
+    dlg = PasswordUnlockDialog("加密样本.pdf", error_hint="密码错误")
+
+    forbidden_tokens = (
+        "WinRT",
+        "OHP-v1",
+        "PP-OCRv6",
+        "Paper Monochrome",
+        "Obsidian Graphite",
+        "portable.flag",
+        "(zh-Hans",
+        "(zh-Hant",
+        "(en-US",
+        "100% 本地离线",
+        "绝不上传",
+        "文档不离本机",
+        "本地离线 PDF 转 Word 工作台",
+        "驻留内存",
+        "绝不写入磁盘",
+        "绝不落盘",
+        "绝不保存密码",
+        "独立无头子进程",
+        "开源技术栈",
+        "PySide6",
+        "PyMuPDF",
+        "pypdfium2",
+        "pdfplumber",
+        "python-docx",
+        "（推荐",
+    )
+
+    def _collect_strings(root: QWidget) -> list[str]:
+        texts = [root.windowTitle(), root.toolTip()]
+        for w in root.findChildren(QWidget):
+            if w.toolTip():
+                texts.append(w.toolTip())
+            if isinstance(w, (QLabel, QAbstractButton)):
+                texts.append(w.text())
+            elif isinstance(w, QLineEdit):
+                texts.append(w.text())
+                texts.append(w.placeholderText())
+            elif isinstance(w, QComboBox):
+                for idx in range(w.count()):
+                    texts.append(w.itemText(idx))
+        return [t for t in texts if t]
+
+    try:
+        for prov in ("auto", "ocr_hub", "local"):
+            win.settings_page._ocr_provider_segment.set_current_key(prov, emit=True)
+            for ready in (True, False):
+                win.settings_page.refresh_ocr_status(
+                    OcrStatusInfo(
+                        available=ready,
+                        has_chinese=ready,
+                        languages=["zh-Hans-CN", "en-US"] if ready else [],
+                    )
+                )
+                for text in _collect_strings(win.settings_page):
+                    for bad in forbidden_tokens:
+                        assert bad not in text, f"Forbidden copy {bad!r} in SettingsPage: {text!r}"
+
+        for text in _collect_strings(win.history_page) + _collect_strings(dlg):
+            for bad in forbidden_tokens:
+                assert bad not in text, f"Forbidden copy {bad!r} in UI: {text!r}"
+        assert win.windowTitle() == "EdiTool"
+    finally:
+        dlg.close()
+        win.close()
+
+    # Subprocess native Windows QPA check: EnumChildWindows == 0 & dual-theme zero clipping
+    if sys.platform == "win32":
+        env = dict(os.environ)
+        env.pop("QT_QPA_PLATFORM", None)
+        env["EDITOOL_DATA_DIR"] = str(tmp_path / "win_native_appdata")
+        native_probe = (
+            "import ctypes, tempfile\n"
+            "from ctypes import wintypes\n"
+            "from pathlib import Path\n"
+            "from PySide6.QtCore import QCoreApplication, QEventLoop, Qt\n"
+            "from PySide6.QtWidgets import QApplication, QWidget\n"
+            "from inkflow_pdf.core.config import ConfigManager\n"
+            "from inkflow_pdf.core.history import HistoryStore\n"
+            "from inkflow_pdf.ui.contracts import ThemeMode\n"
+            "from inkflow_pdf.ui.theme import ThemeManager\n"
+            "from inkflow_pdf.ui.main_window import MainWindow\n"
+            "from inkflow_pdf.ui.pages.settings_page import OcrStatusInfo\n"
+            "from inkflow_pdf.ui.capture_harness import audit_layout_clipping\n"
+            "app = QApplication(['EdiTool'])\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    tm = ThemeManager(mode=ThemeMode.LIGHT, app=app)\n"
+            "    tm.apply_to_app(app)\n"
+            "    win = MainWindow(\n"
+            "        config_manager=ConfigManager(Path(td)/'c.json'),\n"
+            "        history_store=HistoryStore(Path(td)/'h.db'),\n"
+            "        theme_manager=tm,\n"
+            "        probe_ocr_on_init=False,\n"
+            "        persist_geometry=False,\n"
+            "    )\n"
+            "    win.set_current_page('settings')\n"
+            "    win.show()\n"
+            "    for prov in ('auto', 'ocr_hub', 'local'):\n"
+            "        win.settings_page._ocr_provider_segment.set_current_key(prov, emit=True)\n"
+            "        win.settings_page.refresh_ocr_status(OcrStatusInfo(available=False, has_chinese=False))\n"
+            "        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):\n"
+            "            tm.set_theme(mode, force_emit=True)\n"
+            "            for w, h in ((1200, 760), (960, 640)):\n"
+            "                win.resize(w, h)\n"
+            "                QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 25)\n"
+            "                assert not audit_layout_clipping(win, scene_label=f'{prov}_{mode.value}_{w}x{h}')\n"
+            "    hwnd = int(win.winId())\n"
+            "    kids = []\n"
+            "    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)\n"
+            "    ctypes.windll.user32.EnumChildWindows(wintypes.HWND(hwnd), PROC(lambda ch, _: kids.append(int(ch)) or True), 0)\n"
+            "    native_w = [type(x).__name__ for x in win.findChildren(QWidget) if x.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)]\n"
+            "    win.close()\n"
+            "    assert kids == [], f'Child HWNDs leaked: {kids}'\n"
+            "    assert native_w == [], f'WA_NativeWindow leaked: {native_w}'\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", native_probe],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
