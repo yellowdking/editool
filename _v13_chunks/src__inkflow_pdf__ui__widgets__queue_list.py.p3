@@ -1,0 +1,97 @@
+            f" min-height: 20px;"
+            f" max-width: 20px;"
+            f" max-height: 20px;"
+            f"}}"
+            f"QToolButton#ClearRangeBtn:hover {{"
+            f" background-color: {t.bg_hover};"
+            f"}}"
+        )
+
+    def _on_range_text_changed(self, text: str) -> None:
+        self._sync_clear_action()
+        if self._syncing or self._current_item is None:
+            return
+        item = self._current_item
+        total = item.page_count
+        cleaned = text.strip()
+        if total <= 0:
+            return
+        if not cleaned:
+            all_pages = list(range(1, total + 1))
+            self._update_range_badge("", total, all_pages)
+            self.page_range_changed.emit(item.item_id, "", all_pages)
+            return
+        try:
+            pages = parse_page_range(cleaned, total)
+            self._update_range_badge(cleaned, total, pages)
+            canonical = format_page_range(pages, total_pages=total, collapse_all=True)
+            self.page_range_changed.emit(item.item_id, canonical, pages)
+        except PageRangeError:
+            self._update_range_badge(cleaned, total, None)
+
+    def _on_range_editing_finished(self) -> None:
+        if self._syncing or self._current_item is None or not self._range_valid:
+            return
+        total = self._current_item.page_count
+        cleaned = self._range_edit.text().strip()
+        if total > 0 and cleaned:
+            try:
+                pages = parse_page_range(cleaned, total)
+                canonical = format_page_range(pages, total_pages=total, collapse_all=True)
+                if canonical != cleaned:
+                    self._syncing = True
+                    try:
+                        self._range_edit.setText(canonical)
+                        self._update_range_badge(canonical, total, pages)
+                    finally:
+                        self._syncing = False
+            except PageRangeError:
+                pass
+
+    def _on_unlock_clicked(self) -> None:
+        if self._current_item is None:
+            return
+        pw = self._pw_edit.text()
+        self.unlock_submitted.emit(self._current_item.item_id, pw)
+
+    def _on_preview_clicked(self) -> None:
+        if self._current_item is not None:
+            self.preview_requested.emit(self._current_item.item_id)
+
+    def _refresh_icon(self) -> None:
+        t = self._tokens
+        if self._current_item is not None and self._current_item.is_locked:
+            ic_name = "lock"
+            col = t.badge_warn_fg
+        else:
+            ic_name = "file-pdf"
+            col = t.accent
+        from inkflow_pdf.ui.icons import render_icon_pixmap
+
+        self._file_icon.setPixmap(render_icon_pixmap(ic_name, 15, col, stroke_width=1.6))
+
+    def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
+        self._tokens = _current_tokens(theme)
+        self._refresh_icon()
+        self._range_badge.apply_theme(self._tokens)
+        self._btn_preview.setIcon(get_icon("eye", 13, self._tokens.text_primary, theme=self._tokens))
+        self._btn_clear_range.apply_theme(self._tokens)
+        self._apply_range_border(self._range_valid)
+        _repolish(self)
+        self._update_responsive_layout()
+
+
+__all__ = [
+    "QUEUE_ROW_HEIGHT",
+    "QueueItemDelegate",
+    "QueueListModel",
+    "QueueListView",
+    "ROLE_ITEM_ID",
+    "ROLE_ITEM_STATE",
+    "ROLE_THUMBNAIL",
+    "SelectedItemQuickBar",
+    "format_done_summary",
+    "format_elapsed",
+    "format_file_size",
+    "preflight_badge_info",
+]
