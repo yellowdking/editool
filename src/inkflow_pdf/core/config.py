@@ -82,7 +82,7 @@ class AppConfig:
     ocr_provider: OCRProvider = OCRProvider.AUTO
     ocr_hub_url: str = DEFAULT_OCR_HUB_URL
     ocr_hub_key: str = ""
-    ocr_hub_model: str = "accurate"
+    ocr_hub_model: str = "fast"
     last_hf_mode: HeaderFooterMode = HeaderFooterMode.NATIVE
     keep_images: bool = True
     remove_watermarks: bool = True
@@ -335,7 +335,7 @@ class AppConfig:
             ),
             ocr_hub_url=hub_url,
             ocr_hub_key=hub_key,
-            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "accurate")),
+            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "fast")),
             last_hf_mode=_enum_parse(
                 HeaderFooterMode,
                 data.get("last_hf_mode"),
