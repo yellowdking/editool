@@ -531,7 +531,7 @@ class CollapsibleSection(QFrame):
         if emit and changed:
             self.toggled.emit(flag)
 
-    def _on_header_clicked(self) -> None:
+    def _on_header_clicked(self, *_args: object) -> None:
         self.set_expanded(not self._expanded, emit=True)
 
     def _refresh_chevron(self) -> None:
@@ -663,14 +663,14 @@ class EmptyStateWidget(QWidget):
             btn = text_or_button
             eff_variant = str(btn.property("variant") or "")
         else:
-            btn = QPushButton(text_or_button)
+            btn = QPushButton(text_or_button, self._button_container)
             eff_variant = variant
             if variant:
                 btn.setProperty("variant", variant)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
         if callback is not None:
-            btn.clicked.connect(callback)
+            btn.clicked.connect(lambda _checked=False, cb=callback: cb())
         if icon_name:
             btn.setIcon(
                 get_icon(icon_name, 15, _button_icon_color(eff_variant, self._tokens), theme=self._tokens)
@@ -760,7 +760,7 @@ class BannerWidget(QFrame):
 
         self._refresh_visuals()
 
-    def _on_dismiss(self) -> None:
+    def _on_dismiss(self, *_args: object) -> None:
         self.hide()
         self.dismissed.emit()
 
