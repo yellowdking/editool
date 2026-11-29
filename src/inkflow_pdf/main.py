@@ -1,4 +1,4 @@
-"""Single unified entry point for EdiTool (本地离线 PDF 转 Word 工作台).
+"""Single unified entry point for EdiTool.
 
 Cold-start iron rule:
     ``sys.argv`` is dispatched BEFORE importing any ``PySide6`` module:
@@ -28,7 +28,7 @@ from typing import Any, Optional, Sequence
 from inkflow_pdf import __version__
 
 APP_NAME = "EdiTool"
-APP_SUBTITLE = "本地离线 PDF 转 Word 工作台"
+APP_SUBTITLE = "PDF 转 Word"
 APP_USER_MODEL_ID = "EdiTool.Desktop.1.1"
 _ATTACH_PARENT_PROCESS = 0xFFFFFFFF
 
@@ -265,10 +265,8 @@ def _install_crash_handler() -> None:
             ):
                 QMessageBox.critical(
                     None,
-                    f"{APP_NAME} — 程序遇到异常",
-                    f"抱歉，程序遇到了未预期的错误。\n\n"
-                    f"错误摘要：{exc_value}\n"
-                    f"详细日志已保存至：\n{log_path}",
+                    f"{APP_NAME} — 异常",
+                    f"程序异常：{exc_value}\n日志路径：{log_path}",
                 )
         except Exception:
             pass
