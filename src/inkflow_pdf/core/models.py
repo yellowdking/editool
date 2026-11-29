@@ -45,11 +45,37 @@ class ConvertMode(str, Enum):
 
 
 class OCRMode(str, Enum):
-    """Offline WinRT OCR activation policy."""
+    """OCR activation policy."""
 
     AUTO = "auto"
     FORCE = "force"
     OFF = "off"
+
+
+class OCRProvider(str, Enum):
+    """OCR engine routing provider."""
+
+    AUTO = "auto"
+    OCR_HUB = "ocr_hub"
+    LOCAL = "local"
+
+    @classmethod
+    def _missing_(cls, value: object) -> OCRProvider | None:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm == "winrt":
+                return cls.LOCAL
+        return None
+
+
+VALID_OCR_HUB_MODELS: tuple[str, ...] = ("accurate", "fast")
+DEFAULT_OCR_HUB_URL = "127.0.0.1:18620"
+
+
+def normalize_ocr_hub_model(value: Any) -> str:
+    """Normalize OCR Hub recognition model tier to 'accurate' or 'fast'."""
+    s = str(value or "").strip().lower()
+    return s if s in VALID_OCR_HUB_MODELS else "accurate"
 
 
 class HeaderFooterMode(str, Enum):
@@ -145,7 +171,7 @@ _ERROR_MESSAGES_ZH: dict[ErrorCode, str] = {
     ErrorCode.ERR_CANCELLED: "转换已取消",
     ErrorCode.ERR_WORKER_CRASH: "转换工作进程异常退出，已自动恢复",
     ErrorCode.ERR_CONVERSION_FAILED: "PDF 转换失败",
-    ErrorCode.ERR_OCR_UNAVAILABLE: "Windows 离线 OCR 语言包不可用，已降级保留页面图像",
+    ErrorCode.ERR_OCR_UNAVAILABLE: "OCR 不可用，已降级保留页面图像",
 }
 
 
@@ -168,6 +194,10 @@ class ConvertOptions:
     preset: PresetId = PresetId.GENERAL
     ocr_mode: OCRMode = OCRMode.AUTO
     ocr_lang: str = "zh-Hans"
+    ocr_provider: OCRProvider = OCRProvider.AUTO
+    ocr_hub_url: str = DEFAULT_OCR_HUB_URL
+    ocr_hub_key: str = ""
+    ocr_hub_model: str = "accurate"
     hf_mode: HeaderFooterMode = HeaderFooterMode.NATIVE
     keep_images: bool = True
     remove_watermarks: bool = True
@@ -188,6 +218,18 @@ class ConvertOptions:
     body_only: bool = False
     body_only_keep_toc: bool = False
 
+    def __post_init__(self) -> None:
+        self.ocr_provider = _enum_from(
+            OCRProvider, self.ocr_provider, OCRProvider.AUTO
+        )
+        self.ocr_hub_url = (
+            DEFAULT_OCR_HUB_URL
+            if self.ocr_hub_url is None
+            else str(self.ocr_hub_url).strip()
+        )
+        self.ocr_hub_key = "" if self.ocr_hub_key is None else str(self.ocr_hub_key)
+        self.ocr_hub_model = normalize_ocr_hub_model(self.ocr_hub_model)
+
     def copy(self, **overrides: Any) -> ConvertOptions:
         """Return a shallow copy with optional field overrides."""
         data = self.to_dict()
@@ -200,6 +242,16 @@ class ConvertOptions:
             "preset": self.preset.value,
             "ocr_mode": self.ocr_mode.value,
             "ocr_lang": self.ocr_lang,
+            "ocr_provider": _enum_from(
+                OCRProvider, self.ocr_provider, OCRProvider.AUTO
+            ).value,
+            "ocr_hub_url": (
+                DEFAULT_OCR_HUB_URL
+                if self.ocr_hub_url is None
+                else str(self.ocr_hub_url).strip()
+            ),
+            "ocr_hub_key": "" if self.ocr_hub_key is None else str(self.ocr_hub_key),
+            "ocr_hub_model": normalize_ocr_hub_model(self.ocr_hub_model),
             "hf_mode": self.hf_mode.value,
             "keep_images": bool(self.keep_images),
             "remove_watermarks": bool(self.remove_watermarks),
@@ -223,6 +275,12 @@ class ConvertOptions:
             "body_only_keep_toc": bool(self.body_only_keep_toc),
         }
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize options without sensitive credentials (omits ``ocr_hub_key``)."""
+        payload = self.to_dict()
+        payload.pop("ocr_hub_key", None)
+        return payload
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> ConvertOptions:
         if not data:
@@ -231,11 +289,23 @@ class ConvertOptions:
         selected_pages = (
             [int(p) for p in raw_pages] if isinstance(raw_pages, (list, tuple)) else None
         )
+        raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
+        hub_url = (
+            DEFAULT_OCR_HUB_URL if raw_hub_url is None else str(raw_hub_url).strip()
+        )
+        raw_hub_key = data.get("ocr_hub_key", "")
+        hub_key = "" if raw_hub_key is None else str(raw_hub_key)
         return cls(
             mode=_enum_from(ConvertMode, data.get("mode"), ConvertMode.FLOWING),
             preset=_enum_from(PresetId, data.get("preset"), PresetId.GENERAL),
             ocr_mode=_enum_from(OCRMode, data.get("ocr_mode"), OCRMode.AUTO),
             ocr_lang=str(data.get("ocr_lang", "zh-Hans")),
+            ocr_provider=_enum_from(
+                OCRProvider, data.get("ocr_provider"), OCRProvider.AUTO
+            ),
+            ocr_hub_url=hub_url,
+            ocr_hub_key=hub_key,
+            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "accurate")),
             hf_mode=_enum_from(
                 HeaderFooterMode, data.get("hf_mode"), HeaderFooterMode.NATIVE
             ),
@@ -708,16 +778,20 @@ __all__ = [
     "ConvertOptions",
     "ConvertProgress",
     "ConvertReport",
+    "DEFAULT_OCR_HUB_URL",
     "DocKind",
     "ErrorCode",
     "FilePreflight",
     "HeaderFooterMode",
     "HistoryRecord",
     "OCRMode",
+    "OCRProvider",
     "PageAnalysis",
     "PageType",
     "PresetId",
     "QueueItemStatus",
+    "VALID_OCR_HUB_MODELS",
     "error_message_zh",
+    "normalize_ocr_hub_model",
     "utc_now_iso",
 ]

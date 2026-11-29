@@ -1,4 +1,4 @@
-"""Offline OCR subsystem for InkFlow PDF (Windows WinRT OCR single-track)."""
+"""OCR subsystem for InkFlow PDF (OCR Hub PP-OCRv6 + Windows WinRT offline fallback)."""
 
 from __future__ import annotations
 
@@ -7,20 +7,28 @@ from typing import Any
 from .base import (
     NullOCRBackend,
     OCRBackend,
+    OCRHubProbeResult,
     OCRLine,
     OCRPageResult,
     OCRWord,
 )
 
 __all__ = [
+    "AutoFallbackOCRBackend",
     "NullOCRBackend",
     "OCRBackend",
+    "OCRHubBackend",
+    "OCRHubProbeResult",
     "OCRLine",
     "OCRPageResult",
     "OCRWord",
     "WinRTOCRBackend",
+    "clear_ocr_hub_probe_cache",
     "get_default_ocr_backend",
+    "parse_ocr_hub_endpoint",
+    "probe_ocr_hub",
     "rebuild_ocr_page",
+    "resolve_ocr_backend",
 ]
 
 
@@ -29,6 +37,17 @@ def __getattr__(name: str) -> Any:
         from . import winrt_ocr
 
         return getattr(winrt_ocr, name)
+    if name in (
+        "AutoFallbackOCRBackend",
+        "OCRHubBackend",
+        "clear_ocr_hub_probe_cache",
+        "parse_ocr_hub_endpoint",
+        "probe_ocr_hub",
+        "resolve_ocr_backend",
+    ):
+        from . import ocr_hub
+
+        return getattr(ocr_hub, name)
     if name == "rebuild_ocr_page":
         from . import layout_rebuilder
 
