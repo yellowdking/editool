@@ -1,0 +1,746 @@
+            backend._max_dim = orig_max
+
+        geom = PageGeometry(page_index=0, width_pt=595.0, height_pt=400.0)
+        page_ir = rebuild_ocr_page(res_en, geom, img_rgb=np.asarray(en_img))
+        para_blocks = [b for b in page_ir.blocks if isinstance(b, ParagraphBlock)]
+        assert len(para_blocks) >= 2
+        assert any(b.alignment == "center" or b.heading_level >= 1 for b in para_blocks)
+        assert not any(isinstance(b, TableBlock) for b in page_ir.blocks)
+
+
+def test_winrt_ocr_graceful_degradation_when_zh_hans_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify OCR language fallback and NullOCRBackend degradation when zh-Hans pack is absent."""
+    from inkflow_pdf.engine.ocr import winrt_ocr
+
+    # 1. Simulate zero installed WinRT language packs -> get_default_ocr_backend returns NullOCRBackend
+    orig_init = WinRTOCRBackend._initialize
+
+    def _init_no_langs(self: WinRTOCRBackend) -> None:
+        self._available_langs = []
+        self._available = False
+        self._unavailable_reason = "未检测到任何 Windows WinRT OCR 语言包（模拟英文 Server 环境）"
+
+    winrt_ocr.reset_default_ocr_backend()
+    try:
+        monkeypatch.setattr(WinRTOCRBackend, "_initialize", _init_no_langs)
+        fallback_backend = winrt_ocr.get_default_ocr_backend()
+        assert isinstance(fallback_backend, NullOCRBackend)
+        assert not fallback_backend.is_available()
+        assert fallback_backend.available_languages() == []
+        sample = Image.new("RGB", (640, 360), (255, 255, 255))
+        res = fallback_backend.recognize(sample, lang_hint="zh-Hans")
+        assert res.is_empty
+        assert res.image_width == 640 and res.image_height == 360
+        assert res.warnings
+    finally:
+        monkeypatch.setattr(WinRTOCRBackend, "_initialize", orig_init)
+        winrt_ocr.reset_default_ocr_backend()
+
+    # 2. Verify language detection helpers classify en-US-only vs zh-Hans cleanly
+    assert not _has_zh_hans_ocr(["en-US"])
+    assert _has_english_ocr(["en-US"])
+    assert _has_zh_hans_ocr(["zh-Hans-CN", "en-US"])
+    assert _has_zh_hans_ocr(["zh-Hans"])
+
+
+def test_layout_rebuilder_deskew_and_closed_grid_table() -> None:
+    # 1. Test deskew_image on a 3-degree clockwise tilted text image (pure Pillow synthesis)
+    straight = Image.new("RGB", (1000, 500), (255, 255, 255))
+    draw = ImageDraw.Draw(straight)
+    fnt = _load_pil_cjk_font(30)
+    for row in range(6):
+        draw.text((80, 60 + row * 65), f"第{row + 1}行：扫描文档微倾斜纠偏测试正文内容示例。", fill=(0, 0, 0), font=fnt)
+
+    tilted_im = straight.rotate(
+        -3.0,
+        resample=Image.Resampling.BICUBIC,
+        expand=False,
+        fillcolor=(255, 255, 255),
+    )
+    tilted = np.asarray(tilted_im, dtype=np.uint8)
+
+    est_angle = estimate_skew_angle(tilted, min_angle_deg=0.5, max_angle_deg=15.0)
+    assert 1.5 <= abs(est_angle) <= 4.5, f"Expected ~3 deg skew detection, got {est_angle}"
+    deskewed, applied = deskew_image(tilted)
+    assert abs(applied) >= 1.5
+    residual = estimate_skew_angle(deskewed, min_angle_deg=0.5, max_angle_deg=15.0)
+    assert abs(residual) < 1.2, f"Expected near-zero residual skew after deskew, got {residual}"
+
+    # 2. Test closed-grid table detection in rebuild_ocr_page (3x3 crisp bordered table)
+    tbl_pil = Image.new("RGB", (900, 600), (255, 255, 255))
+    tbl_draw = ImageDraw.Draw(tbl_pil)
+    xs = [100, 350, 600, 820]
+    ys = [120, 200, 280, 360]
+    for y in ys:
+        tbl_draw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=3)
+    for x in xs:
+        tbl_draw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=3)
+    tbl_img = np.asarray(tbl_pil, dtype=np.uint8)
+
+    # Synthetic OCR words cleanly placed inside each cell + one title line above table
+    ocr_lines = [
+        OCRLine(
+            text="季度汇总表",
+            bbox=(380, 40, 520, 80),
+            words=[OCRWord("季度汇总表", (380, 40, 520, 80))],
+        )
+    ]
+    cell_labels = [
+        ["项目", "一季度", "二季度"],
+        ["营收", "120万", "150万"],
+        ["利润", "35万", "48万"],
+    ]
+    for r in range(3):
+        row_words = []
+        for c in range(3):
+            cx0 = xs[c] + 30
+            cy0 = ys[r] + 25
+            cx1 = xs[c] + 140
+            cy1 = ys[r] + 58
+            row_words.append(OCRWord(cell_labels[r][c], (cx0, cy0, cx1, cy1)))
+        ocr_lines.append(
+            OCRLine(
+                text=" ".join(w.text for w in row_words),
+                bbox=(row_words[0].bbox[0], row_words[0].bbox[1], row_words[-1].bbox[2], row_words[-1].bbox[3]),
+                words=row_words,
+            )
+        )
+
+    ocr_res = OCRPageResult(lines=ocr_lines, image_width=900, image_height=600, language="zh-Hans-CN")
+    geom = PageGeometry(page_index=0, width_pt=595.0, height_pt=400.0)
+    page_ir = rebuild_ocr_page(ocr_res, geom, img_rgb=tbl_img)
+
+    tables = [b for b in page_ir.blocks if isinstance(b, TableBlock)]
+    paras = [b for b in page_ir.blocks if isinstance(b, ParagraphBlock)]
+    assert len(tables) == 1
+    tb = tables[0]
+    assert tb.rows == 3 and tb.cols == 3
+    assert tb.grid[0] == ["项目", "一季度", "二季度"]
+    assert tb.grid[1] == ["营收", "120万", "150万"]
+    assert tb.grid[2] == ["利润", "35万", "48万"]
+    # Title paragraph kept, table cell words NOT duplicated into paragraphs!
+    assert len(paras) == 1
+    assert paras[0].text == "季度汇总表"
+
+
+def test_layout_rebuilder_without_cv2_and_font_smoothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify deskew, 3x3 closed-grid detection, and ±15% font snapping work with cv2 blocked."""
+    import inkflow_pdf.engine.ocr.layout_rebuilder as lr_mod
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    reloaded = importlib.reload(lr_mod)
+    try:
+        with pytest.raises(ImportError):
+            import cv2  # noqa: F401
+
+        # 1. Deskew check under sys.modules["cv2"] = None
+        straight = Image.new("RGB", (960, 480), (255, 255, 255))
+        draw = ImageDraw.Draw(straight)
+        fnt = _load_pil_cjk_font(28)
+        for row in range(6):
+            draw.text((70, 55 + row * 62), f"纯Pillow与NumPy无OpenCV倾斜纠偏验证第{row + 1}行。", fill=(0, 0, 0), font=fnt)
+        tilted = straight.rotate(-3.5, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+
+        angle = reloaded.estimate_skew_angle(tilted, min_angle_deg=0.5, max_angle_deg=15.0)
+        assert 2.0 <= abs(angle) <= 5.0
+        deskewed, applied = reloaded.deskew_image(tilted)
+        assert abs(applied) >= 2.0
+        assert abs(reloaded.estimate_skew_angle(deskewed)) < 1.2
+
+        # 2. 3x3 table reconstruction + ±15% body font smoothing check under sys.modules["cv2"] = None
+        tbl_pil = Image.new("RGB", (900, 720), (255, 255, 255))
+        tdraw = ImageDraw.Draw(tbl_pil)
+        xs = [90, 340, 590, 820]
+        ys = [110, 190, 270, 350]
+        for y in ys:
+            tdraw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=3)
+        for x in xs:
+            tdraw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=3)
+
+        ocr_lines: list[OCRLine] = []
+        for r in range(3):
+            rwords = [
+                OCRWord(f"单元格{r + 1}_{c + 1}", (xs[c] + 24, ys[r] + 24, xs[c] + 150, ys[r] + 54))
+                for c in range(3)
+            ]
+            ocr_lines.append(
+                OCRLine(
+                    text=" ".join(w.text for w in rwords),
+                    bbox=(rwords[0].bbox[0], rwords[0].bbox[1], rwords[-1].bbox[2], rwords[-1].bbox[3]),
+                    words=rwords,
+                )
+            )
+
+        # Add 3 separate body paragraphs below the table with slight ±10% height jitter (24px, 26px, 28px)
+        body_heights = [24, 26, 28]
+        for idx_p, bh in enumerate(body_heights):
+            by0 = 410 + idx_p * 75
+            txt = f"第{idx_p + 1}段独立正文内容（验证近似字号平滑吸附一致性）。"
+            ocr_lines.append(
+                OCRLine(
+                    text=txt,
+                    bbox=(90, by0, 520, by0 + bh),
+                    words=[OCRWord(txt, (90, by0, 520, by0 + bh))],
+                )
+            )
+
+        ocr_res = OCRPageResult(lines=ocr_lines, image_width=900, image_height=720, language="zh-Hans")
+        geom = PageGeometry(page_index=0, width_pt=595.0, height_pt=476.0)
+        page_ir = reloaded.rebuild_ocr_page(ocr_res, geom, img_rgb=tbl_pil)
+
+        tables = [b for b in page_ir.blocks if isinstance(b, TableBlock)]
+        paras = [b for b in page_ir.blocks if isinstance(b, ParagraphBlock)]
+        assert len(tables) == 1
+        assert tables[0].rows == 3 and tables[0].cols == 3
+        assert len(paras) == 3
+        # All 3 body paragraphs within ±15% height jitter must snap to one identical body font size!
+        snapped_sizes = {p.font_size_pt for p in paras}
+        assert len(snapped_sizes) == 1, f"Expected uniform snapped body font size, got {snapped_sizes}"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(lr_mod)
+
+
+def test_preflight_t11f_48mp_huge_image_under_80ms_and_header_only(tmp_path: Path) -> None:
+    """Verify FAST_TEXT_DICT_FLAGS makes 48MP (8000x6000) preflight < 80ms and header_only works."""
+    bench_t11f = Path(__file__).resolve().parents[1] / "benchmark" / "fixtures" / "T11f_huge_image.pdf"
+    if bench_t11f.is_file():
+        target_pdf = bench_t11f
+    else:
+        # Synthesize an 8000x6000 (48MP) PNG page on the fly
+        huge_im = Image.new("RGB", (8000, 6000), (235, 242, 250))
+        hdraw = ImageDraw.Draw(huge_im)
+        hdraw.rectangle([200, 200, 7800, 5800], outline=(30, 80, 160), width=12)
+        buf = io.BytesIO()
+        huge_im.save(buf, format="PNG", compress_level=1)
+        doc = pymupdf.open()
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text((56, 72), "Huge 48MP image preflight speed test line.", fontsize=12)
+        pg.insert_image(pymupdf.Rect(56, 110, 536, 470), stream=buf.getvalue())
+        target_pdf = tmp_path / "synthetic_t11f_48mp.pdf"
+        target_pdf.write_bytes(doc.tobytes())
+        doc.close()
+
+    # Warm file OS page cache once, then measure full analyze_pdf timing
+    _ = target_pdf.read_bytes()
+    t0 = time.perf_counter()
+    pf = analyze_pdf(target_pdf, full_scan=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert pf.is_ok
+    assert pf.page_count == 1
+    assert pf.page_analyses[0].page_type == PageType.NATIVE
+    assert elapsed_ms < 80.0, f"T11f 48MP preflight took {elapsed_ms:.2f}ms (must be < 80ms!)"
+
+    # Verify header_only=True fast validation
+    pf_hdr = analyze_pdf(target_pdf, header_only=True)
+    assert pf_hdr.is_ok
+    assert pf_hdr.page_count == 1
+    assert pf_hdr.page_analyses == []
+    assert not pf_hdr.is_full_scan
+
+
+def test_pipeline_incremental_page_analyses_zero_rescan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify run_conversion incrementally reuses page_analyses and never rescans covered pages."""
+    from inkflow_pdf.engine import pipeline as pipeline_mod
+    from inkflow_pdf.engine import preflight as preflight_mod
+    from inkflow_pdf.engine import preprocessor as preproc_mod
+
+    pdf_25p = tmp_path / "doc_25p.pdf"
+    doc = pymupdf.open()
+    for i in range(25):
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text((72, 100), f"Page {i + 1} content for incremental zero-rescan verification.", fontsize=11)
+    pdf_25p.write_bytes(doc.tobytes())
+    doc.close()
+
+    # Run default preflight (scans first 20 pages: 0..19)
+    pf_20 = pipeline_mod.run_preflight(pdf_25p, full_scan=False)
+    assert pf_20.is_ok and pf_20.page_count == 25
+    assert len(pf_20.page_analyses) == 20
+
+    pf_full = pipeline_mod.run_preflight(pdf_25p, full_scan=True)
+    assert len(pf_full.page_analyses) == 25
+
+    orig_analyze = preflight_mod.analyze_page
+    scanned_indices: list[int] = []
+
+    def _counting_analyze(d: pymupdf.Document, p_idx: int):
+        scanned_indices.append(p_idx)
+        return orig_analyze(d, p_idx)
+
+    monkeypatch.setattr(preflight_mod, "analyze_page", _counting_analyze)
+    monkeypatch.setattr(preproc_mod, "analyze_page", _counting_analyze)
+
+    # Case 1: Full page_analyses supplied -> 0 calls to analyze_page during run_conversion!
+    scanned_indices.clear()
+    rep1 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_full_reuse.docx",
+        ConvertOptions(),
+        page_analyses=pf_full.page_analyses,
+    )
+    assert rep1.is_success and rep1.converted_pages == 25
+    assert scanned_indices == [], f"Expected 0 rescans when full analyses supplied, got {scanned_indices}"
+
+    # Case 2: Partial 20-page sample supplied -> ONLY pages 20..24 (5 pages) scanned once!
+    scanned_indices.clear()
+    rep2 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_partial_reuse.docx",
+        ConvertOptions(),
+        page_analyses=pf_20.page_analyses,
+    )
+    assert rep2.is_success and rep2.converted_pages == 25
+    assert scanned_indices == [20, 21, 22, 23, 24]
+
+    # Case 3: Partial 20-page sample + page_range="19-22" (0-based 18..21) -> ONLY 20, 21 scanned!
+    scanned_indices.clear()
+    rep3 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_sub_reuse.docx",
+        ConvertOptions(page_range="19-22"),
+        page_analyses=pf_20.page_analyses,
+    )
+    assert rep3.is_success and rep3.converted_pages == 4
+    assert scanned_indices == [20, 21]
+
+    # Case 4: No preflight analyses + page_range="2-3" -> ONLY pages 1, 2 scanned (never all 25)!
+    scanned_indices.clear()
+    rep4 = pipeline_mod.run_conversion(
+        pdf_25p,
+        tmp_path / "out_subset_only.docx",
+        ConvertOptions(page_range="2-3"),
+        page_analyses=None,
+    )
+    assert rep4.is_success and rep4.converted_pages == 2
+    assert scanned_indices == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# 5. V1.2 OCR Image Enhancement, Logo Filtering, Quote Balancing, TOC & Guardrails
+# ---------------------------------------------------------------------------
+
+
+def test_image_enhance_blank_detection_and_cross4_gating() -> None:
+    """Verify blank scan interception (zero false positives on sparse pages) and cross4 auto-gating."""
+    from inkflow_pdf.engine.ocr.image_enhance import (
+        enhance_scan_for_ocr,
+        is_effectively_blank_image,
+    )
+
+    # 1. Pure white 1-bit/RGB blank scan -> True
+    white_pil = Image.new("RGB", (1200, 1800), (255, 255, 255))
+    assert is_effectively_blank_image(white_pil) is True
+    assert is_effectively_blank_image(np.asarray(white_pil)) is True
+
+    # 2. Off-white scan with tiny isolated dust specks -> True
+    dusty = np.full((900, 600, 3), 248, dtype=np.uint8)
+    for dy, dx in ((100, 120), (350, 410), (700, 220), (500, 500)):
+        dusty[dy, dx] = 40
+    assert is_effectively_blank_image(dusty) is True
+
+    # 3. Sparse short text page (just 2 Chinese characters on a full page) -> False
+    sparse_pil = Image.new("RGB", (1200, 1600), (255, 255, 255))
+    sdraw = ImageDraw.Draw(sparse_pil)
+    sdraw.text((480, 320), "附 录", fill=(0, 0, 0), font=_load_pil_cjk_font(48))
+    assert is_effectively_blank_image(sparse_pil) is False
+
+    # 4. Light-background thin-stroke scan -> PIL->PIL and ndarray->ndarray + cross4 reinforcement
+    scan_arr = np.full((240, 240, 3), 255, dtype=np.uint8)
+    # Draw thin 1px strokes with ink_ratio ~ 0.03
+    for y in range(20, 220, 20):
+        scan_arr[y, 20:220] = 0
+    for x in range(20, 220, 40):
+        scan_arr[20:220, x] = 0
+    enh_arr = enhance_scan_for_ocr(scan_arr, alpha=0.40)
+    assert isinstance(enh_arr, np.ndarray)
+    assert enh_arr.shape == scan_arr.shape
+    # Neighboring pixel directly above a 1px horizontal line (y=19, x=50) should be darkened by ~40% (255 * 0.60 = 153)
+    assert 140 <= int(enh_arr[19, 50, 0]) <= 165
+    # PIL in -> PIL out
+    enh_pil = enhance_scan_for_ocr(Image.fromarray(scan_arr, mode="RGB"), alpha=0.40)
+    assert isinstance(enh_pil, Image.Image)
+
+    # 5. Gray-background divider page (p90=210) -> gently whitened before cross4
+    gray_div = np.full((240, 240, 3), 210, dtype=np.uint8)
+    for y in range(40, 200, 20):
+        gray_div[y, 30:210] = 20
+    enh_div = enhance_scan_for_ocr(gray_div)
+    assert int(np.percentile(enh_div[:, :, 0], 90)) >= 250
+
+    # 6. Auto-gating skips colorful cover images and dark/inverted pages untouched
+    color_cover = np.zeros((200, 200, 3), dtype=np.uint8)
+    color_cover[:, :, 0] = 220
+    color_cover[:, :, 1] = 60
+    color_cover[:, :, 2] = 40
+    assert np.array_equal(enhance_scan_for_ocr(color_cover), color_cover)
+
+    dark_page = np.full((200, 200, 3), 40, dtype=np.uint8)
+    dark_page[80:100, 40:160] = 240
+    assert np.array_equal(enhance_scan_for_ocr(dark_page), dark_page)
+
+
+def test_graphic_logo_word_filter_and_cjk_quote_balancing() -> None:
+    """Verify graphic logo false-OCR stripping without harming normal CJK text, plus quote balancing."""
+    from inkflow_pdf.engine.ocr.image_enhance import (
+        is_graphic_logo_word,
+        normalize_cjk_quotes,
+        normalize_ocr_cjk_punctuation,
+    )
+
+    assert normalize_ocr_cjk_punctuation is normalize_cjk_quotes
+
+    # 1. Synthetic publisher line: oversized closed circular emblem on left + thin Chinese text on right
+    canvas = Image.new("RGB", (600, 140), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    # Circular dense emblem at (60, 30, 114, 84) -> 54x54 px
+    draw.ellipse([62, 32, 112, 82], fill=(20, 20, 20))
+    draw.ellipse([74, 44, 100, 70], fill=(255, 255, 255))
+    draw.rectangle([82, 40, 92, 74], fill=(20, 20, 20))
+
+    pub_font = _load_pil_cjk_font(34)
+    chars = list("示例出版社")
+    words = [OCRWord("仞", (60.0, 30.0, 114.0, 84.0))]
+    for idx, ch in enumerate(chars):
+        cx0 = 130 + idx * 40
+        draw.text((cx0, 40), ch, fill=(20, 20, 20), font=pub_font)
+        words.append(OCRWord(ch, (float(cx0), 40.0, float(cx0 + 36), 76.0)))
+
+    gray_arr = np.asarray(canvas.convert("L"), dtype=np.uint8)
+    assert is_graphic_logo_word(words[0], words, gray_arr) is True
+    for normal_w in words[1:]:
+        assert is_graphic_logo_word(normal_w, words, gray_arr) is False
+
+    # End-to-end via rebuild_ocr_page
+    ocr_res = OCRPageResult(
+        lines=[OCRLine(text="仞示例出版社", bbox=(60.0, 30.0, 330.0, 84.0), words=words)],
+        image_width=600,
+        image_height=140,
+    )
+    geom = PageGeometry(page_index=0, width_pt=400.0, height_pt=120.0)
+    page_ir = rebuild_ocr_page(ocr_res, geom, img_rgb=canvas)
+    paras = [b for b in page_ir.blocks if isinstance(b, ParagraphBlock)]
+    assert len(paras) == 1
+    assert paras[0].text == "示例出版社"
+
+    # 2. Normal uniform-size CJK heading must NOT drop dense leading/trailing chars ("第", "献")
+    norm_canvas = Image.new("RGB", (500, 100), (255, 255, 255))
+    ndraw = ImageDraw.Draw(norm_canvas)
+    nfnt = _load_pil_cjk_font(36)
+    norm_chars = list("第一章导论文献")
+    norm_words = []
+    for idx, ch in enumerate(norm_chars):
+        nx0 = 40 + idx * 42
+        ndraw.text((nx0, 28), ch, fill=(0, 0, 0), font=nfnt)
+        norm_words.append(OCRWord(ch, (float(nx0), 28.0, float(nx0 + 38), 66.0)))
+    norm_gray = np.asarray(norm_canvas.convert("L"), dtype=np.uint8)
+    assert is_graphic_logo_word(norm_words[0], norm_words, norm_gray) is False
+    assert is_graphic_logo_word(norm_words[-1], norm_words, norm_gray) is False
+
+    # 3. CJK quote balancing vs English / code preservation
+    assert normalize_cjk_quotes('论对“政治感"的渴望') == "论对“政治感”的渴望"
+    assert normalize_cjk_quotes('所谓"政治感”并非如此') == "所谓“政治感”并非如此"
+    assert normalize_cjk_quotes('他提出"残酷的乐观主义"这一概念。') == "他提出“残酷的乐观主义”这一概念。"
+    assert normalize_cjk_quotes('“情感"与“结构"相互交织') == "“情感”与“结构”相互交织"
+    # Pure English, apostrophes, and code/formula literals must remain untouched
+    assert normalize_cjk_quotes('Berlant\'s "Cruel Optimism" (2011)') == 'Berlant\'s "Cruel Optimism" (2011)'
+    assert normalize_cjk_quotes('x = "hello"; print("world")') == 'x = "hello"; print("world")'
+    assert normalize_cjk_quotes('运行 print("ok") 测试，参数 key="val"。') == '运行 print("ok") 测试，参数 key="val"。'
+
+
+def test_cjk_fonts_chapter_prefix_and_toc_tab_exemptions() -> None:
+    """Verify clean_cjk_fake_spaces & apply_cjk_typography preserve chapter spaces and TOC tabs."""
+    from docx import Document as DocxDocument
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    from inkflow_pdf.engine.cjk_fonts import apply_cjk_typography, clean_cjk_fake_spaces
+
+    # TOC tab lines & explicit preserve_toc_spaces=True preserve chapter/ordinal single spaces
+    assert clean_cjk_fake_spaces("第一章 残酷的乐观主义\t031") == "第一章 残酷的乐观主义\t031"
+    assert clean_cjk_fake_spaces("第六章 美好生活之后的僵局\t253") == "第六章 美好生活之后的僵局\t253"
+    assert clean_cjk_fake_spaces("第1节 导论\t012") == "第1节 导论\t012"
+    assert clean_cjk_fake_spaces("附 录\t390") == "附 录\t390"
+    assert clean_cjk_fake_spaces("一、 概论\t005") == "一、 概论\t005"
+    assert clean_cjk_fake_spaces("Chapter 1 Title") == "Chapter 1 Title"
+    assert clean_cjk_fake_spaces("第一章 残酷的乐观主义", preserve_toc_spaces=True) == "第一章 残酷的乐观主义"
+    assert clean_cjk_fake_spaces("第1节 导论", preserve_toc_spaces=True) == "第1节 导论"
+    assert clean_cjk_fake_spaces("附 录", preserve_toc_spaces=True) == "附 录"
+    assert clean_cjk_fake_spaces("一、 概论", preserve_toc_spaces=True) == "一、 概论"
+
+    # Regular non-TOC body/heading lines still clean CJK fake spaces (protects T09 fake_space_rate < 0.01)
+    assert clean_cjk_fake_spaces("第一章 项目申报总览") == "第一章项目申报总览"
+    assert clean_cjk_fake_spaces("中 文 报 告") == "中文报告"
+    assert clean_cjk_fake_spaces("中 文 ， 测 试 。 （ 附 录 ）") == "中文，测试。（附录）"
+    assert clean_cjk_fake_spaces("\u3000\u3000第 一 条 ： 规 范") == "\u3000\u3000第一条：规范"
+
+    # OOXML paragraph with <w:tabs> or <w:tab/> must be untouched by apply_cjk_typography
+    doc = DocxDocument()
+    p_toc = doc.add_paragraph()
+    ppr = p_toc._p.get_or_add_pPr()
+    tabs = OxmlElement("w:tabs")
+    tab = OxmlElement("w:tab")
+    tab.set(qn("w:val"), "right")
+    tab.set(qn("w:leader"), "dot")
+    tab.set(qn("w:pos"), "5840")
+    tabs.append(tab)
+    ppr.append(tabs)
+    p_toc.add_run("第一章 残酷的乐观主义\t031")
+
+    p_tab_only = doc.add_paragraph("第六章 美好生活之后的僵局\t253")
+    p_fake = doc.add_paragraph("正 文 假 空 格")
+
+    apply_cjk_typography(doc)
+    assert p_toc.text == "第一章 残酷的乐观主义\t031"
+    assert p_tab_only.text == "第六章 美好生活之后的僵局\t253"
+    assert p_fake.text == "正文假空格"
+
+
+def test_layout_rebuilder_bidirectional_toc_y_center_margin_nums_and_photo_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Y-center clustering, left/right TOC tab-stops & subtitles, margin-num stripping, photo guard, and zero cv2."""
+    import inkflow_pdf.engine.ocr.image_enhance as ie_mod
+    import inkflow_pdf.engine.ocr.layout_rebuilder as lr_mod
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    ie_reloaded = importlib.reload(ie_mod)
+    lr_reloaded = importlib.reload(lr_mod)
+    try:
+        with pytest.raises(ImportError):
+            import cv2  # noqa: F401
+
+        geom = PageGeometry(
+            page_index=7,
+            width_pt=400.0,
+            height_pt=600.0,
+            margin_left_pt=54.0,
+            margin_right_pt=54.0,
+        )
+
+        # 1. Left-page-number TOC with slightly lower/shorter page numbers (reproducing real p.8 Y-offset bug)
+        left_toc_lines = [
+            OCRLine("目录", (180, 120, 260, 165)),
+            # Note: page numbers intentionally have y0 + 5px higher than chapter text to test Y-center clustering!
+            OCRLine("致谢", (540, 260, 620, 300)),
+            OCRLine("I", (390, 265, 420, 296)),
+            OCRLine("第一章", (540, 340, 660, 380)),
+            OCRLine("残酷的乐观主义", (700, 340, 990, 380)),
+            OCRLine("031", (380, 345, 434, 376)),
+            OCRLine("第二章", (540, 420, 660, 460)),
+            OCRLine("直觉主义者", (700, 420, 900, 460)),
+            OCRLine("069", (380, 425, 434, 456)),
+            # Indented subtitle line below chapter 2 (no page number)
+            OCRLine("历史与情感性事件", (700, 480, 1020, 518)),
+            OCRLine("第六章", (540, 560, 660, 600)),
+            OCRLine('论对“政治感"的渴望', (700, 560, 1060, 600)),
+            OCRLine("253", (380, 565, 434, 596)),
+        ]
+        left_toc_res = OCRPageResult(lines=left_toc_lines, image_width=1600, image_height=2400)
+        left_toc_ir = lr_reloaded.rebuild_ocr_page(left_toc_res, geom)
+        assert getattr(left_toc_ir, "page_role", "") == "toc"
+        paras = [b for b in left_toc_ir.blocks if isinstance(b, ParagraphBlock)]
+        assert paras[0].text == "目录" and paras[0].heading_level == 1
+
+        toc_entries = [p for p in paras if getattr(p, "is_toc_entry", False)]
+        toc_subs = [p for p in paras if getattr(p, "is_toc_subtitle", False)]
+        assert [p.text for p in toc_entries] == [
+            "致谢\tI",
+            "第一章 残酷的乐观主义\t031",
+            "第二章 直觉主义者\t069",
+            "第六章 论对“政治感”的渴望\t253",
+        ]
+        for entry in toc_entries:
+            assert entry.heading_level == 0
+            assert entry.tab_stop_right_pt == pytest.approx(292.0, abs=0.5)
+            assert entry.tab_leader == "dot"
+            assert entry.tab_stops == [(entry.tab_stop_right_pt, "right", "dot")]
+        assert len(toc_subs) == 1
+        assert toc_subs[0].text == "历史与情感性事件"
+        assert toc_subs[0].left_indent_pt > 10.0
+
+        # 2. Right-page-number TOC (dot leaders + English/Chinese mix)
+        right_toc_lines = [
+            OCRLine("Contents", (600, 120, 960, 170)),
+            OCRLine("Chapter 1 Introduction ........ 001", (220, 280, 1340, 320)),
+            OCRLine("第一章 概论", (220, 360, 540, 400)),
+            OCRLine("015", (1260, 364, 1340, 396)),
+            OCRLine("第二章 方法论", (220, 440, 580, 480)),
+            OCRLine("048", (1260, 444, 1340, 476)),
+        ]
+        right_toc_res = OCRPageResult(lines=right_toc_lines, image_width=1600, image_height=2400)
+        right_toc_ir = lr_reloaded.rebuild_ocr_page(right_toc_res, geom)
+        r_entries = [
+            b for b in right_toc_ir.blocks if isinstance(b, ParagraphBlock) and getattr(b, "is_toc_entry", False)
+        ]
+        assert [p.text for p in r_entries] == [
+            "Chapter 1 Introduction\t001",
+            "第一章 概论\t015",
+            "第二章 方法论\t048",
+        ]
+
+        # 3. Outer margin page numbers (边码) stripped from normal body page
+        body_lines = [
+            OCRLine("当你渴望实现的事物成为阻碍时，乐观主", (180, 300, 1320, 342)),
+            OCRLine("1", (1390, 306, 1412, 334)),
+            OCRLine("义便出现了。它可能涉及食物或某种爱。", (180, 360, 1320, 402)),
+            OCRLine("这些事物可以在相遇中得到激发。", (180, 420, 1320, 462)),
+            OCRLine("2", (1390, 426, 1412, 454)),
+            OCRLine("但乐观主义感觉起来可能并不轻松。", (180, 480, 1320, 522)),
+            OCRLine("另一段正常的结尾文本内容用于确认版心宽度。", (180, 540, 1320, 582)),
+        ]
+        body_res = OCRPageResult(lines=body_lines, image_width=1600, image_height=2400)
+        body_ir = lr_reloaded.rebuild_ocr_page(body_res, geom)
+        full_body = "\n".join(b.text for b in body_ir.blocks if isinstance(b, ParagraphBlock))
+        assert "乐观主义便出现了" in full_body
+        assert "1" not in full_body
+        assert "2" not in full_body
+
+        # 4. Anti-photo false-table guard: textured grayscale movie-still frame with sparse text -> 0 tables!
+        rng = np.random.default_rng(42)
+        photo_img = np.full((600, 900, 3), 255, dtype=np.uint8)
+        # Fill framed photo ROI [100:360, 120:780] with rich mid-gray photographic texture + crisp frame borders
+        tex = rng.integers(65, 195, size=(260, 660), dtype=np.uint8)
+        photo_img[100:360, 120:780] = np.stack([tex, tex, tex], axis=-1)
+        # Draw crisp black grid lines across the photo (simulating framed movie still / cardboard sign)
+        for y in (100, 230, 358):
+            photo_img[y : y + 3, 120:780] = 0
+        for x in (120, 450, 777):
+            photo_img[100:360, x : x + 3] = 0
+
+        photo_words = [
+            OCRWord("CAMERA", (160, 140, 320, 180)),
+            OCRWord("PLAYERS", (490, 140, 680, 180)),
+        ]
+        photo_ocr = OCRPageResult(
+            lines=[OCRLine("CAMERA PLAYERS", (160, 140, 680, 180), words=photo_words)],
+            image_width=900,
+            image_height=600,
+        )
+        photo_ir = lr_reloaded.rebuild_ocr_page(
+            photo_ocr,
+            PageGeometry(page_index=0, width_pt=595.0, height_pt=400.0),
+            img_rgb=photo_img,
+        )
+        assert not any(isinstance(b, TableBlock) for b in photo_ir.blocks)
+        assert ie_reloaded.is_effectively_blank_image(photo_img) is False
+    finally:
+        monkeypatch.undo()
+        importlib.reload(ie_mod)
+        importlib.reload(lr_mod)
+
+
+# ---------------------------------------------------------------------------
+# 6. V1.3 OCR Hub (`OHP-v1`), Keep-Alive, Backoff, Routing & Lightweight Pipeline Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_ocr_opts(**kwargs):
+    """Build ConvertOptions safely supporting V1.3 OCR Hub fields before/after models merge."""
+    dc_fields = getattr(ConvertOptions, "__dataclass_fields__", {})
+    init_kw = {k: v for k, v in kwargs.items() if k in dc_fields}
+    extra_kw = {k: v for k, v in kwargs.items() if k not in dc_fields}
+    opts = ConvertOptions(**init_kw)
+    for k, v in extra_kw.items():
+        setattr(opts, k, v)
+    return opts
+
+
+class _MockOCRHubState:
+    """Mutable state for the real loopback HTTP/1.1 mock `ocr-hub v0.4.0` server."""
+
+    def __init__(self, *, auth_mode: str = "builtin", api_key: str = "") -> None:
+        import secrets as _secrets
+
+        self.auth_mode = auth_mode  # "builtin" | "key" | "none"
+        self.api_key = api_key
+        self.require_signature = True
+        self.server_secret: bytes = _secrets.token_bytes(32)
+        self.clock_skew_s: float = 0.0
+        self.ticket_ttl_s: int = 600
+        self.sig_ttl_s: int = 300
+        self.force_403: bool = False
+        self.ban_429: bool = False
+        self.rate_limit_remaining_429: int = 0
+        self.close_next_keepalive: bool = False
+
+        self.lock = threading.Lock()
+        self.accept_count: int = 0
+        self.handshake_count: int = 0
+        self.models_count: int = 0
+        self.ocr_count: int = 0
+        self.seen_nonces: set[str] = set()
+        self.last_ocr_query: str = ""
+        self.last_ocr_content_type: str = ""
+        self.last_ocr_body_len: int = 0
+        self.last_ocr_img_size: tuple[int, int] = (0, 0)
+        self.ocr_lines_payload: list[dict] | None = None
+
+    def rotate_secret(self) -> None:
+        import secrets as _secrets
+
+        with self.lock:
+            self.server_secret = _secrets.token_bytes(32)
+
+
+def _start_mock_ocr_hub_server(state: _MockOCRHubState):
+    """Launch a real HTTP/1.1 ThreadingHTTPServer bound to 127.0.0.1:0 implementing OHP-v1."""
+    import hmac as _hmac
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json as _json
+    import secrets as _secrets
+
+    from inkflow_pdf.engine.ocr.ocr_hub import (
+        OHP_PROTOCOL_KEY,
+        OHP_VERSION,
+        compute_handshake_proof,
+        derive_session_key,
+    )
+
+    class _CountingHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def get_request(self):
+            sock, addr = super().get_request()
+            with state.lock:
+                state.accept_count += 1
+            return sock, addr
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return None
+
+        def _send_json(self, status: int, obj: dict, *, force_close: bool = False) -> None:
+            raw = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            if force_close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            else:
+                self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> bytes:
+            cl = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(cl) if cl > 0 else b""
+
+        def _srv_now(self) -> int:
+            return int(time.time() + state.clock_skew_s)
+
+        def _check_security_gates(self) -> bool:
+            if state.force_403:
+                self._send_json(403, {"detail": "禁止访问"})
+                return False
+            if state.ban_429:
+                self._send_json(429, {"detail": "请求受限"})
+                return False
+            return True
+
