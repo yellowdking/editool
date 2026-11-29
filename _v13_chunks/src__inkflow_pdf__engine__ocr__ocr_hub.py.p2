@@ -1,0 +1,491 @@
+                    "Accept": "application/json",
+                },
+                retry_429=True,
+            )
+
+            data = _parse_json_dict(resp_bytes)
+            if data is None or not isinstance(data.get("lines", []), list):
+                raise _OCRHubTransportError("服务异常", status_code=200)
+
+            self._probed = True
+            self._available = True
+            self._unavailable_reason = ""
+
+            ocr_lines: list[OCRLine] = []
+            for item in data.get("lines") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_txt = str(item.get("text") or "").strip()
+                if not raw_txt:
+                    continue
+                clean_txt = clean_cjk_fake_spaces(raw_txt, preserve_toc_spaces=True).strip()
+                if not clean_txt:
+                    continue
+
+                raw_score = item.get("score")
+                try:
+                    score = float(1.0 if raw_score is None else raw_score)
+                except (TypeError, ValueError):
+                    score = 1.0
+
+                px_bbox = _extract_line_pixel_bbox(item, inv_sx, inv_sy, orig_w, orig_h)
+                if px_bbox is None:
+                    px_bbox = (0.0, 0.0, float(orig_w), float(orig_h))
+
+                word = OCRWord(text=clean_txt, bbox=px_bbox, confidence=score)
+                ocr_lines.append(
+                    OCRLine(
+                        text=clean_txt,
+                        bbox=px_bbox,
+                        words=[word],
+                        confidence=score,
+                    )
+                )
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return OCRPageResult(
+                lines=ocr_lines,
+                image_width=orig_w,
+                image_height=orig_h,
+                language=lang_hint or "zh-Hans",
+                angle_deg=0.0,
+                backend_name=self.name,
+                elapsed_ms=round(elapsed_ms, 2),
+                warnings=warnings,
+            )
+
+    def recognize(self, image: Any, lang_hint: str = "zh-Hans") -> OCRPageResult:
+        pil_img = _to_pil_image(image)
+        orig_w, orig_h = pil_img.size
+        try:
+            return self.recognize_or_raise(pil_img, lang_hint=lang_hint)
+        except _OCRHubTransportError as exc:
+            with self._lock:
+                self._available = False
+                self._unavailable_reason = f"OCR Hub 不可用（{exc.short_message}）"
+            return OCRPageResult(
+                lines=[],
+                image_width=orig_w,
+                image_height=orig_h,
+                backend_name=self.name,
+                warnings=[self._unavailable_reason],
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._client is not None:
+                self._client.close()
+
+
+class AutoFallbackOCRBackend(OCRBackend):
+    """Wraps an active ``OCRHubBackend`` and transparently falls back to local ``WinRTOCRBackend`` on mid-run disconnect."""
+
+    def __init__(
+        self,
+        hub_backend: OCRHubBackend,
+        *,
+        fallback_factory: Callable[[], OCRBackend] = get_default_ocr_backend,
+        cache_key: tuple[str, str] | None = None,
+    ) -> None:
+        self._hub = hub_backend
+        self._fallback_factory = fallback_factory
+        self._cache_key = cache_key
+        self._lock = threading.RLock()
+        self._hub_failed = False
+        self._local: OCRBackend | None = None
+
+    def _active_local(self) -> OCRBackend:
+        with self._lock:
+            if self._local is None:
+                self._local = self._fallback_factory()
+            return self._local
+
+    @property
+    def name(self) -> str:
+        with self._lock:
+            if self._hub_failed:
+                return self._active_local().name
+            return self._hub.name
+
+    @property
+    def needs_stroke_enhancement(self) -> bool:  # type: ignore[override]
+        with self._lock:
+            if self._hub_failed:
+                return bool(getattr(self._active_local(), "needs_stroke_enhancement", False))
+            return bool(self._hub.needs_stroke_enhancement)
+
+    @property
+    def preferred_dpi(self) -> int:  # type: ignore[override]
+        with self._lock:
+            if self._hub_failed:
+                return int(getattr(self._active_local(), "preferred_dpi", 300))
+            return int(self._hub.preferred_dpi)
+
+    @property
+    def max_image_dimension(self) -> int:  # type: ignore[override]
+        with self._lock:
+            if self._hub_failed:
+                return int(getattr(self._active_local(), "max_image_dimension", 3600))
+            return int(self._hub.max_image_dimension)
+
+    def is_available(self) -> bool:
+        with self._lock:
+            if not self._hub_failed and self._hub.is_available():
+                return True
+            self._hub_failed = True
+            return self._active_local().is_available()
+
+    def available_languages(self) -> list[str]:
+        with self._lock:
+            if not self._hub_failed and self._hub.is_available():
+                return self._hub.available_languages()
+            return self._active_local().available_languages()
+
+    def unavailable_reason(self) -> str:
+        with self._lock:
+            if not self._hub_failed and self._hub.is_available():
+                return ""
+            local_reason = self._active_local().unavailable_reason()
+            return local_reason or self._hub.unavailable_reason() or DEFAULT_OCR_UNAVAILABLE_GUIDE
+
+    def recognize(self, image: Any, lang_hint: str = "zh-Hans") -> OCRPageResult:
+        with self._lock:
+            use_hub = not self._hub_failed
+
+        if use_hub:
+            try:
+                return self._hub.recognize_or_raise(image, lang_hint=lang_hint)
+            except _OCRHubTransportError as exc:
+                if exc.kind == "cancelled":
+                    pil_img = _to_pil_image(image)
+                    return OCRPageResult(
+                        lines=[],
+                        image_width=pil_img.size[0],
+                        image_height=pil_img.size[1],
+                        backend_name=self._hub.name,
+                    )
+                logger.warning(
+                    "OCR Hub disconnected mid-run (%s); smoothly falling back to local OCR.",
+                    exc.short_message,
+                )
+                with self._lock:
+                    self._hub_failed = True
+                    if self._cache_key is not None:
+                        _mark_negative_cache(self._cache_key)
+                self._hub.close()
+
+        local = self._active_local()
+        work_image = image
+        # On the mid-run transition page, enhance_scan_for_ocr was skipped for OCR Hub;
+        # apply it before handing off to WinRTOCRBackend so thin Songti strokes stay crisp.
+        if use_hub and getattr(local, "needs_stroke_enhancement", False):
+            with contextlib.suppress(Exception):
+                from .image_enhance import enhance_scan_for_ocr
+
+                work_image = enhance_scan_for_ocr(image)
+        return local.recognize(work_image, lang_hint=lang_hint)
+
+    def close(self) -> None:
+        # Close owned OCRHubBackend socket, never the process-wide singleton WinRT backend!
+        self._hub.close()
+
+
+def _env_hub_url() -> str:
+    return (
+        os.environ.get("EDITOOL_OCR_HUB_URL")
+        or os.environ.get("OCR_HUB_URL")
+        or ""
+    ).strip()
+
+
+def _is_test_or_ci_isolated() -> bool:
+    """Return True inside pytest or GitHub Actions unless explicitly opted into official OCR."""
+    allow = os.environ.get("EDITOOL_ALLOW_OFFICIAL_OCR_IN_TESTS", "").strip().lower()
+    if allow in ("1", "true", "yes"):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return True
+    return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True if ``host`` resolves to a local loopback address."""
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(h).is_loopback
+    return False
+
+
+def probe_ocr_hub(
+    url: str = "",
+    api_key: str = "",
+    timeout: float = 6.0,
+) -> OCRHubProbeResult:
+    """Test OCR Hub connectivity & authentication via fresh handshake + signed ``GET /v1/models``.
+
+    When ``url == ""`` (empty string), probes ``EDITOOL_OCR_HUB_URL`` or ``OFFICIAL_OCR_HUB_URL``.
+    Returns concise UI-ready status strings: ``f"已连通 {ms}ms"`` on success, or one of
+    ``"未连接" | "连接超时" | "认证失败" | "禁止访问" | "请求受限" | "地址无效" | "服务异常"``.
+    """
+    env_url = _env_hub_url()
+    if url is None or url == "":
+        if not env_url and _is_test_or_ci_isolated():
+            return OCRHubProbeResult(ok=False, latency_ms=0, message="未连接", version="")
+        target_url = env_url or OFFICIAL_OCR_HUB_URL
+        if env_url and not api_key:
+            api_key = (
+                os.environ.get("EDITOOL_OCR_HUB_KEY")
+                or os.environ.get("OCR_HUB_API_KEY")
+                or ""
+            ).strip()
+    else:
+        target_url = url
+
+    try:
+        _, _, _, _, base_url = parse_ocr_hub_endpoint(target_url)
+    except ValueError:
+        return OCRHubProbeResult(ok=False, latency_ms=0, message="地址无效", version="")
+
+    _, _, _, _, official_base_url = parse_ocr_hub_endpoint(OFFICIAL_OCR_HUB_URL)
+    if base_url == official_base_url and _is_test_or_ci_isolated():
+        env_base = ""
+        if env_url:
+            with contextlib.suppress(ValueError):
+                env_base = parse_ocr_hub_endpoint(env_url)[4]
+        if env_base != official_base_url:
+            return OCRHubProbeResult(ok=False, latency_ms=0, message="未连接", version="")
+
+    eff_timeout = max(0.2, float(timeout or 6.0))
+    cto = min(3.5, eff_timeout)
+    t0 = time.perf_counter()
+    client: _OHPSessionClient | None = None
+    try:
+        client = _OHPSessionClient(
+            target_url,
+            api_key=api_key,
+            connect_timeout=cto,
+            read_timeout=eff_timeout,
+        )
+        _, _, resp_bytes = client.request_signed(
+            "GET",
+            "/v1/models",
+            headers={"Accept": "application/json"},
+            connect_timeout=cto,
+            read_timeout=eff_timeout,
+            force_handshake=True,
+            retry_429=False,
+        )
+        obj = _parse_json_dict(resp_bytes)
+        if obj is None or ("data" not in obj and "models" not in obj and "object" not in obj):
+            return OCRHubProbeResult(ok=False, latency_ms=0, message="服务异常", version="")
+
+        ms = max(1, int(round((time.perf_counter() - t0) * 1000.0)))
+        version = str(obj.get("version") or "").strip()
+        _clear_negative_cache_key((client.base_url, client.api_key))
+        return OCRHubProbeResult(
+            ok=True,
+            latency_ms=ms,
+            message=f"已连通 {ms}ms",
+            version=version,
+        )
+    except _OCRHubTransportError as exc:
+        return OCRHubProbeResult(
+            ok=False,
+            latency_ms=0,
+            message=exc.short_message,
+            version="",
+        )
+    except Exception:
+        return OCRHubProbeResult(ok=False, latency_ms=0, message="服务异常", version="")
+    finally:
+        if client is not None:
+            client.close()
+
+
+def _resolve_hub_settings(options: Any) -> tuple[str, str, str, str]:
+    """Extract ``(provider, url, api_key, model)`` from ``options`` + environment fallbacks."""
+    raw_provider = getattr(options, "ocr_provider", "auto") if options is not None else "auto"
+    if hasattr(raw_provider, "value"):
+        raw_provider = raw_provider.value
+    p_str = str(raw_provider or "auto").strip().lower()
+    if p_str in ("local", "winrt", "offline"):
+        provider = "local"
+    elif p_str == "official":
+        provider = "official"
+    elif p_str in ("ocr_hub", "ocrhub", "hub", "remote", "custom"):
+        provider = "ocr_hub"
+    else:
+        provider = "auto"
+
+    env_url = _env_hub_url()
+    env_key = (
+        os.environ.get("EDITOOL_OCR_HUB_KEY")
+        or os.environ.get("OCR_HUB_API_KEY")
+        or ""
+    ).strip()
+    env_model = (
+        os.environ.get("EDITOOL_OCR_HUB_MODEL")
+        or os.environ.get("OCR_HUB_MODEL")
+        or ""
+    ).strip().lower()
+
+    if provider in ("auto", "official"):
+        eff_url = env_url or OFFICIAL_OCR_HUB_URL
+        eff_key = env_key if env_url else ""
+        if not env_url:
+            explicit_official_model = (
+                os.environ.get("EDITOOL_OCR_HUB_MODEL") or ""
+            ).strip().lower()
+            eff_model = "accurate" if explicit_official_model == "accurate" else "fast"
+        elif env_model in ("accurate", "fast"):
+            eff_model = env_model
+        else:
+            raw_model = (
+                getattr(options, "ocr_hub_model", "fast") if options is not None else "fast"
+            )
+            if hasattr(raw_model, "value"):
+                raw_model = raw_model.value
+            eff_model = (
+                "accurate" if str(raw_model or "").strip().lower() == "accurate" else "fast"
+            )
+        return provider, eff_url, eff_key, eff_model
+
+    opt_url = str(getattr(options, "ocr_hub_url", "") or "").strip() if options is not None else ""
+    if not opt_url or (opt_url == DEFAULT_OCR_HUB_URL and env_url):
+        eff_url = env_url or opt_url or DEFAULT_OCR_HUB_URL
+    else:
+        eff_url = opt_url
+
+    opt_key = str(getattr(options, "ocr_hub_key", "") or "").strip() if options is not None else ""
+    eff_key = opt_key or env_key
+
+    if env_model in ("accurate", "fast"):
+        eff_model = env_model
+    else:
+        raw_model = (
+            getattr(options, "ocr_hub_model", "fast") if options is not None else "fast"
+        )
+        if hasattr(raw_model, "value"):
+            raw_model = raw_model.value
+        eff_model = (
+            "accurate" if str(raw_model or "").strip().lower() == "accurate" else "fast"
+        )
+
+    return provider, eff_url, eff_key, eff_model
+
+
+def resolve_ocr_backend(
+    options: Any = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    fallback_factory: Callable[[], OCRBackend] = get_default_ocr_backend,
+) -> OCRBackend:
+    """Resolve the active OCR backend for ``options`` (``auto`` / ``official`` / ``ocr_hub`` / ``local``)."""
+    provider, eff_url, eff_key, eff_model = _resolve_hub_settings(options)
+
+    if provider == "local":
+        return fallback_factory()
+
+    env_url = _env_hub_url()
+    if provider == "official":
+        if not env_url and _is_test_or_ci_isolated():
+            return NullOCRBackend(reason="OCR Hub 不可用（未连接）")
+        hub_off = OCRHubBackend(
+            eff_url,
+            api_key=eff_key,
+            model=eff_model,
+            cancel_event=cancel_event,
+        )
+        if hub_off.is_available():
+            return hub_off
+        reason = hub_off.unavailable_reason() or "OCR Hub 不可用（未连接）"
+        hub_off.close()
+        return NullOCRBackend(reason=reason)
+
+    if provider == "ocr_hub":
+        hub = OCRHubBackend(
+            eff_url,
+            api_key=eff_key,
+            model=eff_model,
+            cancel_event=cancel_event,
+        )
+        if hub.is_available():
+            return hub
+        reason = hub.unavailable_reason() or "OCR Hub 不可用（未连接）"
+        hub.close()
+        return NullOCRBackend(reason=reason)
+
+    # provider == "auto": 0ms test/CI isolation without explicit env_url;
+    # <0.5s loopback sniff or 1-step WAN handshake+models probe with 15s negative TTL cache
+    if not env_url and _is_test_or_ci_isolated():
+        return fallback_factory()
+
+    try:
+        _, host, _, _, base_url = parse_ocr_hub_endpoint(eff_url)
+    except ValueError:
+        return fallback_factory()
+
+    cache_key = (base_url, eff_key)
+    if _is_negatively_cached(cache_key):
+        return fallback_factory()
+
+    hub_auto = OCRHubBackend(
+        eff_url,
+        api_key=eff_key,
+        model=eff_model,
+        cancel_event=cancel_event,
+    )
+    try:
+        assert hub_auto._client is not None
+        if _is_loopback_host(host):
+            alive = hub_auto._client.check_liveness(
+                connect_timeout=0.35,
+                read_timeout=0.45,
+            )
+            ready = alive and hub_auto._probe_ready(
+                connect_timeout=0.35,
+                read_timeout=0.45,
+            )
+        else:
+            ready = hub_auto._probe_ready(
+                connect_timeout=1.8,
+                read_timeout=2.5,
+            )
+        if ready:
+            return AutoFallbackOCRBackend(
+                hub_auto,
+                fallback_factory=fallback_factory,
+                cache_key=cache_key,
+            )
+    except Exception:
+        pass
+
+    hub_auto.close()
+    _mark_negative_cache(cache_key)
+    return fallback_factory()
+
+
+__all__ = [
+    "AutoFallbackOCRBackend",
+    "CLIENT_NAME",
+    "DEFAULT_OCR_HUB_PORT",
+    "DEFAULT_OCR_HUB_URL",
+    "OCRHubBackend",
+    "OFFICIAL_OCR_HUB_URL",
+    "OHP_PROTOCOL_KEY",
+    "OHP_VERSION",
+    "clear_ocr_hub_probe_cache",
+    "compute_handshake_proof",
+    "derive_session_key",
+    "parse_ocr_hub_endpoint",
+    "probe_ocr_hub",
+    "resolve_ocr_backend",
+    "sign_request_headers",
+]
