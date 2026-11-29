@@ -41,7 +41,7 @@ from inkflow_pdf.ui.widgets.common import (
 )
 
 _MODE_LABELS: dict[ConvertMode, str] = {
-    ConvertMode.FLOWING: "可编辑流式",
+    ConvertMode.FLOWING: "流式文档",
     ConvertMode.EXACT: "精准版面",
 }
 
@@ -49,7 +49,7 @@ _PRESET_LABELS: dict[PresetId, str] = {
     PresetId.GENERAL: "通用文档",
     PresetId.ACADEMIC: "学术论文",
     PresetId.TABLE: "财务表格",
-    PresetId.SCAN: "扫描件 OCR",
+    PresetId.SCAN: "扫描件",
 }
 
 _STATUS_META: dict[QueueItemStatus, tuple[str, str]] = {
@@ -216,39 +216,39 @@ class _HistoryRowCard(QFrame):
             QueueItemStatus.DONE,
             QueueItemStatus.PARTIAL,
         )
-        self._open_btn = QPushButton("打开 Word", self)
+        self._open_btn = QPushButton("打开", self)
         self._open_btn.setProperty("size", "sm")
         self._open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._open_btn.setEnabled(can_open_word)
         self._open_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._open_btn.setToolTip("使用默认程序打开生成的 Word 文档")
+        self._open_btn.setToolTip("打开文档")
         self._open_btn.clicked.connect(lambda: self.open_word_clicked.emit(record.output_path))
         actions.addWidget(self._open_btn)
 
         locate_target = record.output_path or record.source_path
-        self._locate_btn = QPushButton("定位文件夹", self)
+        self._locate_btn = QPushButton("定位", self)
         self._locate_btn.setProperty("size", "sm")
         self._locate_btn.setProperty("variant", "ghost")
         self._locate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._locate_btn.setEnabled(bool(locate_target))
         self._locate_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._locate_btn.setToolTip("在资源管理器中定位文件所在文件夹")
+        self._locate_btn.setToolTip("定位文件")
         self._locate_btn.clicked.connect(lambda: self.locate_clicked.emit(locate_target))
         actions.addWidget(self._locate_btn)
 
-        self._reimport_btn = QPushButton("再次导入", self)
+        self._reimport_btn = QPushButton("重导", self)
         self._reimport_btn.setProperty("size", "sm")
         self._reimport_btn.setProperty("variant", "ghost")
         self._reimport_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._reimport_btn.setEnabled(bool(record.source_path))
         self._reimport_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._reimport_btn.setToolTip("将源 PDF 再次导入工作台队列")
+        self._reimport_btn.setToolTip("重新导入")
         self._reimport_btn.clicked.connect(lambda: self.reimport_clicked.emit(record.source_path))
         actions.addWidget(self._reimport_btn)
 
         self._delete_btn = IconButton(
             "trash",
-            tooltip="删除该条历史记录",
+            tooltip="删除",
             icon_size=14,
             button_size=26,
             variant="ghost",
@@ -374,14 +374,14 @@ class HistoryPage(QWidget):
 
         # Page Header
         self._header = PageHeaderBar(
-            "转换历史",
-            subtitle=f"本地自动保留最近 {MAX_HISTORY_RECORDS} 条记录（绝不保存密码或正文）",
+            "历史记录",
+            subtitle="",
             parent=self,
         )
         self._count_badge = StatusBadge("0 条", tone="neutral", parent=self._header)
         self._header.add_meta_widget(self._count_badge)
 
-        self._clear_btn = QPushButton("清空历史", self._header)
+        self._clear_btn = QPushButton("清空", self._header)
         self._clear_btn.setProperty("variant", "danger-outline")
         self._clear_btn.setProperty("size", "sm")
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -398,8 +398,8 @@ class HistoryPage(QWidget):
         toolbar_lay.setSpacing(10)
 
         self._search_input = QLineEdit(toolbar)
-        self._search_input.setPlaceholderText("搜索文件名、源路径、输出路径或错误信息... (Ctrl+F)")
-        self._search_input.setToolTip("按文件名、路径或错误信息筛选转换历史 (Ctrl+F)")
+        self._search_input.setPlaceholderText("搜索文件名或路径 (Ctrl+F)")
+        self._search_input.setToolTip("搜索 (Ctrl+F)")
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumWidth(240)
         self._search_input.textChanged.connect(self._on_search_changed)
@@ -422,7 +422,7 @@ class HistoryPage(QWidget):
 
         self._refresh_btn = IconButton(
             "refresh",
-            tooltip="刷新历史列表",
+            tooltip="刷新",
             icon_size=15,
             button_size=32,
             variant="ghost",
@@ -439,13 +439,16 @@ class HistoryPage(QWidget):
 
         self._empty_state = EmptyStateWidget(
             icon_name="history",
-            title="暂无转换历史",
-            subtitle="完成 PDF 转换后，文件摘要、耗时与输出路径会自动记录在这里，支持一键打开或重新导入。",
+            title="暂无记录",
+            subtitle="",
             theme=self._tokens,
             parent=self._stack,
         )
+        cta_btn = QPushButton("前往工作台", self._empty_state)
+        cta_btn.setProperty("variant", "primary")
+        cta_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._empty_cta = self._empty_state.add_action(
-            "前往工作台转换",
+            cta_btn,
             self._on_empty_cta,
             variant="primary",
             icon_name="workbench",
@@ -515,8 +518,8 @@ class HistoryPage(QWidget):
         if confirm:
             ans = QMessageBox.question(
                 self,
-                "清空转换历史",
-                "确定要清空全部本地转换历史记录吗？已生成的 Word 文档不会被删除。",
+                "清空历史",
+                "确定清空历史记录？已生成的文档不会被删除。",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -594,18 +597,18 @@ class HistoryPage(QWidget):
         if not records:
             if total_all > 0 and (self._current_search.strip() or self._current_status):
                 self._empty_state.set_content(
-                    title="未找到匹配的转换记录",
-                    subtitle="当前搜索词或状态筛选下暂无结果，可重置筛选查看全部记录。",
+                    title="无匹配记录",
+                    subtitle="",
                     icon_name="search",
                 )
-                self._empty_cta.setText("重置筛选条件")
+                self._empty_cta.setText("重置筛选")
             else:
                 self._empty_state.set_content(
-                    title="暂无转换历史",
-                    subtitle="完成 PDF 转换后，文件摘要、耗时与输出路径会自动记录在这里，支持一键打开或重新导入。",
+                    title="暂无记录",
+                    subtitle="",
                     icon_name="history",
                 )
-                self._empty_cta.setText("前往工作台转换")
+                self._empty_cta.setText("前往工作台")
             self._list_layout.addStretch(1)
             self._stack.setCurrentWidget(self._empty_state)
             return
