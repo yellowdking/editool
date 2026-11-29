@@ -1,0 +1,946 @@
+            sp_before = 5.0
+        elif prev_grp_y1 is not None:
+            inter_gap = max(0.0, by0 - prev_grp_y1)
+            extra_gap = inter_gap - max(3.0, avg_fs * 0.42)
+            sp_before = round(min(18.0, extra_gap * 0.75), 1) if extra_gap >= 3.0 else 0.0
+        else:
+            sp_before = 0.0
+
+        sp_after = 6.0 if heading_level else (2.5 if is_list_para else 4.0)
+        prev_grp_y1 = by1
+
+        paragraphs.append(
+            ParagraphBlock(
+                text=full_text,
+                bbox=(bx0, by0, bx1, by1),
+                spans=merged_spans,
+                font_size_pt=avg_fs,
+                bold=is_bold,
+                italic=is_italic,
+                alignment=align,
+                heading_level=heading_level,
+                space_before_pt=sp_before,
+                space_after_pt=sp_after,
+                line_spacing=line_sp,
+                first_line_indent_pt=first_indent,
+                left_indent_pt=left_indent,
+                hanging_indent_pt=hanging_indent,
+            )
+        )
+
+    return paragraphs
+
+
+def _extract_native_images(
+    fitz_doc: pymupdf.Document,
+    fitz_page: pymupdf.Page,
+    page_index: int,
+    pre: PreprocessedDoc,
+    options: ConvertOptions,
+    analysis: PageAnalysis,
+    table_bboxes: Sequence[BBox],
+) -> list[ImageBlock]:
+    """Extract all visible non-duplicate images safely as sRGB PNG/JPEG with exact visual dimensions."""
+    if not options.keep_images:
+        return []
+
+    rect = fitz_page.rect
+    page_area = max(float(rect.width * rect.height), 1.0)
+    skip_full_bg = analysis.page_type == PageType.HYBRID_OCR
+    blocks: list[ImageBlock] = []
+    seen_bboxes: list[BBox] = []
+
+    try:
+        img_infos = fitz_page.get_image_info(xrefs=True) or []
+    except Exception:
+        img_infos = []
+
+    xref_to_smask: dict[int, int] = {}
+    try:
+        for img_tuple in fitz_page.get_images(full=True) or ():
+            if len(img_tuple) >= 2 and int(img_tuple[0]) > 0 and int(img_tuple[1]) > 0:
+                xref_to_smask[int(img_tuple[0])] = int(img_tuple[1])
+    except Exception:
+        pass
+
+    for info in img_infos:
+        raw_bb = info.get("bbox")
+        if not raw_bb or len(raw_bb) != 4:
+            continue
+        ir = pymupdf.Rect(raw_bb) & rect
+        if ir.is_empty or ir.width < 6.0 or ir.height < 6.0:
+            continue
+        ibbox: BBox = (round(float(ir.x0), 2), round(float(ir.y0), 2), round(float(ir.x1), 2), round(float(ir.y1), 2))
+
+        # On HYBRID_OCR pages with clean Tr=3 text, skip full-page scan wallpaper
+        if skip_full_bg and (_bbox_area(ibbox) / page_area) >= 0.65:
+            continue
+
+        # Skip duplicate image overlays at identical bbox
+        if any(_bbox_iou(ibbox, sb) >= 0.85 for sb in seen_bboxes):
+            continue
+
+        # Skip images wholly enclosed inside a detected table (e.g. cell background fills)
+        icx = (ibbox[0] + ibbox[2]) * 0.5
+        icy = (ibbox[1] + ibbox[3]) * 0.5
+        if _point_in_any_bbox(icx, icy, table_bboxes, pad=1.0) and _bbox_area(ibbox) < page_area * 0.25:
+            continue
+
+        extracted = _extract_safe_image_bytes(
+            fitz_doc, fitz_page, info, ir, options.dpi_raster, xref_to_smask=xref_to_smask
+        )
+        if extracted is None:
+            continue
+        img_bytes, mime, w_px, h_px = extracted
+        seen_bboxes.append(ibbox)
+        blocks.append(
+            ImageBlock(
+                bbox=ibbox,
+                image_bytes=img_bytes,
+                mime_type=mime,
+                width_pt=round(float(ir.width), 2),
+                height_pt=round(float(ir.height), 2),
+                width_px=w_px,
+                height_px=h_px,
+            )
+        )
+
+    # Ensure any preprocessor-rasterized dense vector regions that weren't in get_image_info are included
+    for rr in pre.meta.rasterized_regions.get(page_index, []):
+        if any(_bbox_iou(rr.bbox, sb) >= 0.60 for sb in seen_bboxes):
+            continue
+        w_pt = max(10.0, rr.bbox[2] - rr.bbox[0])
+        h_pt = max(10.0, rr.bbox[3] - rr.bbox[1])
+        seen_bboxes.append(rr.bbox)
+        blocks.append(
+            ImageBlock(
+                bbox=rr.bbox,
+                image_bytes=rr.png_bytes,
+                mime_type="image/png",
+                width_pt=round(w_pt, 2),
+                height_pt=round(h_pt, 2),
+                width_px=rr.width_px,
+                height_px=rr.height_px,
+            )
+        )
+
+    return blocks
+
+
+def _enhanced_to_table_block(et: EnhancedTable) -> TableBlock:
+    """Wrap an EnhancedTable into a TableBlock (preserving EnhancedCell spans & metadata)."""
+    tb = TableBlock(
+        bbox=et.bbox,
+        rows=et.rows,
+        cols=et.cols,
+        cells=et.cells,
+        col_widths_pt=list(et.col_widths_pt),
+        has_borders=et.has_borders,
+        is_three_line=et.is_three_line,
+        has_header_row=et.has_header_row,
+        header_rows=et.header_rows,
+        has_inside_h=et.has_inside_h,
+    )
+    return tb
+
+
+def _parse_native_page_to_ir(
+    fitz_doc: pymupdf.Document,
+    fitz_page: pymupdf.Page,
+    page_index: int,
+    geom: PageGeometry,
+    analysis: PageAnalysis,
+    pre: PreprocessedDoc,
+    options: ConvertOptions,
+    page_tables: list[EnhancedTable],
+    body_fs: float,
+) -> PageIR:
+    """Parse a native PDF page completely in memory into an ordered PageIR."""
+    page_w = max(float(fitz_page.rect.width), 1.0)
+
+    # Build text suppression bboxes: ALL tables (active + continued_from_prev) + stripped H/F
+    suppression_bboxes: list[BBox] = [t.bbox for t in page_tables]
+    if options.hf_mode != HeaderFooterMode.KEEP_BODY:
+        suppression_bboxes.extend(pre.meta.header_footer.header_bboxes_by_page.get(page_index, []))
+        suppression_bboxes.extend(pre.meta.header_footer.footer_bboxes_by_page.get(page_index, []))
+
+    horiz_strokes, highlight_fills, strike_boxes, under_boxes = _extract_page_style_cues(
+        fitz_page, [t.bbox for t in page_tables]
+    )
+    text_lines = _extract_native_text_lines(
+        fitz_page,
+        suppression_bboxes,
+        options,
+        pre.meta.removed_watermark_texts,
+        horiz_strokes,
+        highlight_fills=highlight_fills,
+        strikeout_boxes=strike_boxes,
+        underline_boxes=under_boxes,
+    )
+    img_blocks = _extract_native_images(
+        fitz_doc,
+        fitz_page,
+        page_index,
+        pre,
+        options,
+        analysis,
+        [t.bbox for t in page_tables],
+    )
+
+    # Active tables to emit on this page (skip continued_from_prev — already merged into prior page!)
+    active_tables = [t for t in page_tables if not t.continued_from_prev]
+
+    # Build page-level TOC title -> level lookup
+    toc_map: dict[str, int] = {}
+    for toc in pre.meta.toc:
+        if toc.page_index == page_index and 1 <= toc.level <= 3:
+            key = _normalize_title_key(toc.title)
+            if key:
+                toc_map[key] = toc.level
+
+    # Combine all page elements for XY-Cut reading-order partitioning
+    layout_items: list[dict[str, Any]] = []
+    for ln in text_lines:
+        layout_items.append({"kind": "line", "bbox": ln["bbox"], "payload": ln})
+    for tb in active_tables:
+        layout_items.append({"kind": "table", "bbox": tb.bbox, "payload": tb})
+    for ib in img_blocks:
+        layout_items.append({"kind": "image", "bbox": ib.bbox, "payload": ib})
+
+    # Compute page-wide body left/right bounds so full-width header/title partitions recognize centering accurately
+    default_left = min(72.0, max(24.0, float(geom.margin_left_pt)))
+    default_right = max(default_left + 120.0, page_w - min(72.0, max(24.0, float(geom.margin_right_pt))))
+    all_x0_vals = [l["bbox"][0] for l in text_lines] + [t.bbox[0] for t in active_tables]
+    all_x1_vals = [l["bbox"][2] for l in text_lines] + [t.bbox[2] for t in active_tables]
+    if all_x0_vals and all_x1_vals and (max(all_x1_vals) - min(all_x0_vals)) >= page_w * 0.55:
+        page_body_left = min(all_x0_vals)
+        page_body_right = max(all_x1_vals)
+    elif all_x0_vals and all_x1_vals:
+        page_body_left = min(min(all_x0_vals), default_left)
+        page_body_right = max(max(all_x1_vals), default_right)
+    else:
+        page_body_left, page_body_right = default_left, default_right
+
+    partitions = _xy_cut_partition(
+        layout_items,
+        page_w,
+        strict_multi_col=options.multi_column_strict,
+    )
+
+    ordered_blocks: list[PageBlock] = []
+    for part, is_narrow_col in partitions:
+        part.sort(key=lambda it: (it["bbox"][1], it["bbox"][0]))
+        part_lines = [it["payload"] for it in part if it["kind"] == "line"]
+        if is_narrow_col and part_lines:
+            p_left = min(l["bbox"][0] for l in part_lines)
+            p_right = max(l["bbox"][2] for l in part_lines)
+        elif part_lines:
+            p_left = min(page_body_left, min(l["bbox"][0] for l in part_lines))
+            p_right = max(page_body_right, max(l["bbox"][2] for l in part_lines))
+        else:
+            p_left, p_right = page_body_left, page_body_right
+
+        # Flush contiguous runs of text lines between tables/images to preserve exact vertical interleaving
+        pending_lines: list[dict[str, Any]] = []
+        for it in part:
+            if it["kind"] == "line":
+                pending_lines.append(it["payload"])
+            else:
+                if pending_lines:
+                    ordered_blocks.extend(
+                        _lines_to_paragraphs(pending_lines, p_left, p_right, page_w, body_fs, toc_map)
+                    )
+                    pending_lines = []
+                if it["kind"] == "table":
+                    ordered_blocks.append(_enhanced_to_table_block(it["payload"]))
+                elif it["kind"] == "image":
+                    ordered_blocks.append(it["payload"])
+
+        if pending_lines:
+            ordered_blocks.extend(
+                _lines_to_paragraphs(pending_lines, p_left, p_right, page_w, body_fs, toc_map)
+            )
+
+    return PageIR(
+        page_index=page_index,
+        geometry=geom,
+        blocks=ordered_blocks,
+        source_kind="native",
+    )
+
+
+def _parse_plain_fallback_to_ir(
+    fitz_page: pymupdf.Page,
+    page_index: int,
+    geom: PageGeometry,
+) -> PageIR:
+    """Minimal exception-safe PyMuPDF plain paragraph extraction fallback."""
+    blocks: list[PageBlock] = []
+    raw_text = _sanitize_xml_text(fitz_page.get_text("text", clip=fitz_page.rect) or "")
+    y = geom.margin_top_pt
+    for para_str in re.split(r"\n{2,}", raw_text):
+        cleaned = _clean_cjk_spaces(re.sub(r"[ \t]*\n[ \t]*", "", para_str).strip())
+        if not cleaned:
+            continue
+        blocks.append(
+            ParagraphBlock(
+                text=cleaned,
+                bbox=(geom.margin_left_pt, y, max(geom.margin_left_pt + 100.0, geom.width_pt - geom.margin_right_pt), y + 14.0),
+                spans=[TextSpan(text=cleaned, font_size_pt=10.5)],
+                font_size_pt=10.5,
+            )
+        )
+        y += 18.0
+    return PageIR(page_index=page_index, geometry=geom, blocks=blocks, source_kind="native")
+
+
+def _make_image_fallback_ir(
+    fitz_page: pymupdf.Page,
+    page_index: int,
+    geom: PageGeometry,
+    dpi: int,
+    pdf_bytes: bytes,
+    warning_msg: str,
+) -> PageIR:
+    """Render entire page as a compact high-res sRGB JPEG ImageBlock (never outputs an empty page)."""
+    pil_img = _render_page_rgb(fitz_page, dpi=dpi, pdf_bytes=pdf_bytes, page_index=page_index)
+    try:
+        img_bytes, mime, w_px, h_px = _pil_to_safe_rgb_bytes(
+            pil_img,
+            force_jpeg=True,
+            display_w_pt=geom.width_pt,
+            display_h_pt=geom.height_pt,
+        )
+    finally:
+        pil_img.close()
+
+    ib = ImageBlock(
+        bbox=(0.0, 0.0, geom.width_pt, geom.height_pt),
+        image_bytes=img_bytes,
+        mime_type=mime,
+        width_pt=geom.width_pt,
+        height_pt=geom.height_pt,
+        width_px=w_px,
+        height_px=h_px,
+        alt_text=f"Page {page_index + 1}",
+    )
+    return PageIR(
+        page_index=page_index,
+        geometry=geom,
+        blocks=[ib],
+        source_kind="image_fallback",
+        warnings=[warning_msg] if warning_msg else [],
+    )
+
+
+# ---------------------------------------------------------------------------
+# OCR Page Pipeline
+# ---------------------------------------------------------------------------
+
+
+def _invoke_ocr(ocr: OCRBackend, image: Any, lang_hint: str) -> OCRPageResult:
+    """Invoke OCRBackend.recognize (supporting recognize_page alias on custom mocks)."""
+    if hasattr(ocr, "recognize") and callable(ocr.recognize):
+        return ocr.recognize(image, lang_hint=lang_hint)
+    if hasattr(ocr, "recognize_page") and callable(ocr.recognize_page):
+        return ocr.recognize_page(image, lang_hint=lang_hint)  # type: ignore[attr-defined]
+    raise AttributeError(f"OCR backend {type(ocr).__name__} lacks recognize()")
+
+
+def _is_blank_scan_image(img_rgb: Any) -> bool:
+    """Safe wrapper calling image_enhance.is_effectively_blank_image with defensive fallback."""
+    if img_rgb is None:
+        return False
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import is_effectively_blank_image
+
+        return bool(is_effectively_blank_image(img_rgb))
+    except Exception:
+        from inkflow_pdf.engine.book_filter import _is_effectively_blank_fallback
+
+        return bool(_is_effectively_blank_fallback(img_rgb))
+
+
+def _enhance_scan_image(img_rgb: Any) -> Any:
+    """Safe wrapper calling image_enhance.enhance_scan_for_ocr with defensive fallback."""
+    if img_rgb is None:
+        return img_rgb
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import enhance_scan_for_ocr
+
+        return enhance_scan_for_ocr(img_rgb)
+    except Exception:
+        return img_rgb
+
+
+def _ocr_long_edge_guardrail(ocr: OCRBackend | None) -> int:
+    """Return dynamic long-edge pixel cap from ocr.max_image_dimension (default 3600, up to 4096)."""
+    raw_dim = 0
+    if ocr is not None:
+        raw_dim = int(
+            getattr(ocr, "max_image_dimension", 0)
+            or getattr(ocr, "_max_dim", 0)
+            or 0
+        )
+    if raw_dim <= 0:
+        return 3600
+    return max(1200, min(raw_dim, 4096))
+
+
+def _make_image_fallback_from_pil(
+    pil_img: Image.Image,
+    page_index: int,
+    geom: PageGeometry,
+    warning_msg: str,
+    *,
+    skew_angle: float = 0.0,
+    extra_warnings: Sequence[str] = (),
+) -> PageIR:
+    """Encode an already-rendered PIL RGB page image into a compact fallback PageIR."""
+    img_bytes, mime, w_px, h_px = _pil_to_safe_rgb_bytes(
+        pil_img,
+        force_jpeg=True,
+        display_w_pt=geom.width_pt,
+        display_h_pt=geom.height_pt,
+    )
+    ib = ImageBlock(
+        bbox=(0.0, 0.0, geom.width_pt, geom.height_pt),
+        image_bytes=img_bytes,
+        mime_type=mime,
+        width_pt=geom.width_pt,
+        height_pt=geom.height_pt,
+        width_px=w_px,
+        height_px=h_px,
+        alt_text=f"Page {page_index + 1}",
+    )
+    warns = list(extra_warnings)
+    if warning_msg:
+        warns.append(warning_msg)
+    return PageIR(
+        page_index=page_index,
+        geometry=geom,
+        blocks=[ib],
+        source_kind="image_fallback",
+        skew_angle_deg=skew_angle,
+        warnings=warns,
+    )
+
+
+def _process_ocr_page_to_ir(
+    fitz_page: pymupdf.Page,
+    page_index: int,
+    geom: PageGeometry,
+    analysis: PageAnalysis,
+    options: ConvertOptions,
+    ocr: OCRBackend | None,
+    pdf_bytes: bytes,
+    *,
+    total_pages: int = 1,
+    median_w: float = 0.0,
+    median_h: float = 0.0,
+    toc_titles: Sequence[str] = (),
+    role_page_index: int | None = None,
+) -> tuple[PageIR, bool]:
+    """Run Pass-A blank/cover gate + deskew + enhance + offline OCR -> rebuild_ocr_page.
+
+    Returns ``(PageIR, used_ocr)``. Blank scanned pages always return
+    ``source_kind="blank_scan"`` with zero embedded blank JPEG (regardless of ``body_only``).
+    """
+    raw_opt_dpi = int(getattr(options, "dpi_ocr", 300) or 300)
+    if raw_opt_dpi == 300 and ocr is not None:
+        eff_ocr_dpi = int(getattr(ocr, "preferred_dpi", 300) or 300)
+    else:
+        eff_ocr_dpi = raw_opt_dpi
+    dpi = max(150, min(320, eff_ocr_dpi))
+    max_px = _ocr_long_edge_guardrail(ocr)
+    eff_role_idx = page_index if role_page_index is None else int(role_page_index)
+
+    # Zero-cost geometry & bookmark Pass A pre-check (skips giant dust jackets without rendering!)
+    if getattr(options, "body_only", False):
+        skip_fast, role_fast = should_skip_page_before_ocr(
+            page_index=eff_role_idx,
+            total_pages=total_pages,
+            geom=geom,
+            median_w=median_w,
+            median_h=median_h,
+            img_rgb=None,
+            toc_titles=toc_titles,
+            options=options,
+        )
+        if skip_fast:
+            return (
+                PageIR(
+                    page_index=page_index,
+                    geometry=geom,
+                    blocks=[],
+                    source_kind="skipped_pre_ocr",
+                    page_role=role_fast.value,
+                    book_role=role_fast.value,
+                ),
+                False,
+            )
+
+    ocr_available = ocr is not None and ocr.is_available()
+    render_dpi = dpi if ocr_available else max(140, min(260, int(options.dpi_raster or 200)))
+    pil_img = _render_page_rgb(
+        fitz_page,
+        dpi=render_dpi,
+        pdf_bytes=pdf_bytes,
+        page_index=page_index,
+        max_px=max_px,
+    )
+    try:
+        # Global blank scan interception (regardless of body_only: never embed blank white JPEG!)
+        if _is_blank_scan_image(pil_img):
+            return (
+                PageIR(
+                    page_index=page_index,
+                    geometry=geom,
+                    blocks=[],
+                    source_kind="blank_scan",
+                    page_role=BookPageRole.BLANK.value,
+                    book_role=BookPageRole.BLANK.value,
+                ),
+                False,
+            )
+
+        # Pass A visual cover / back-cover interception under body_only=True
+        if getattr(options, "body_only", False):
+            skip_vis, role_vis = should_skip_page_before_ocr(
+                page_index=eff_role_idx,
+                total_pages=total_pages,
+                geom=geom,
+                median_w=median_w,
+                median_h=median_h,
+                img_rgb=pil_img,
+                toc_titles=toc_titles,
+                options=options,
+            )
+            if skip_vis:
+                return (
+                    PageIR(
+                        page_index=page_index,
+                        geometry=geom,
+                        blocks=[],
+                        source_kind="skipped_pre_ocr",
+                        page_role=role_vis.value,
+                        book_role=role_vis.value,
+                    ),
+                    False,
+                )
+
+        if not ocr_available:
+            reason = (
+                ocr.unavailable_reason()
+                if ocr is not None and ocr.unavailable_reason()
+                else DEFAULT_OCR_UNAVAILABLE_GUIDE
+            )
+            warn = f"第 {page_index + 1} 页跳过 OCR（{reason}），已嵌入高清页面图像。"
+            return _make_image_fallback_from_pil(pil_img, page_index, geom, warn), False
+
+        deskewed_rgb, skew_angle = deskew_image(pil_img, min_angle_deg=0.5, max_angle_deg=15.0)
+        if getattr(ocr, "needs_stroke_enhancement", False):
+            ocr_input_rgb = _enhance_scan_image(deskewed_rgb)
+        else:
+            ocr_input_rgb = deskewed_rgb
+        ocr_result = _invoke_ocr(ocr, ocr_input_rgb, options.ocr_lang)
+
+        if ocr_result.is_empty:
+            warn = f"第 {page_index + 1} 页离线 OCR 未识别到有效文字，已嵌入高清页面图像保留内容。"
+            return (
+                _make_image_fallback_from_pil(
+                    pil_img,
+                    page_index,
+                    geom,
+                    warn,
+                    skew_angle=skew_angle,
+                    extra_warnings=ocr_result.warnings,
+                ),
+                False,
+            )
+
+        page_ir = rebuild_ocr_page(
+            ocr_result,
+            geom,
+            img_rgb=deskewed_rgb,
+            known_skew_angle=skew_angle,
+        )
+        if abs(skew_angle) >= 0.5:
+            page_ir.skew_angle_deg = skew_angle
+        if analysis.page_type == PageType.GARBLED:
+            page_ir.warnings.append(
+                f"第 {page_index + 1} 页检测到编码异常/缺 /ToUnicode，已自动使用离线 OCR（{ocr.name}）重建文本。"
+            )
+        return page_ir, True
+    finally:
+        try:
+            pil_img.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Single-Document OOXML Writers (Sections, Paragraphs, Tables, Images)
+# ---------------------------------------------------------------------------
+
+
+def _apply_section_geometry(section: Any, geom: PageGeometry) -> None:
+    """Configure Word section orientation, clamped page size, and safe margins."""
+    w_tw = max(WORD_MIN_PAGE_TWIPS, min(WORD_MAX_PAGE_TWIPS, geom.width_twips))
+    h_tw = max(WORD_MIN_PAGE_TWIPS, min(WORD_MAX_PAGE_TWIPS, geom.height_twips))
+
+    section.orientation = WD_ORIENT.LANDSCAPE if w_tw > h_tw else WD_ORIENT.PORTRAIT
+    section.page_width = Twips(w_tw)
+    section.page_height = Twips(h_tw)
+
+    # Ensure explicit w:orient attribute on w:pgSz for strict OOXML compliance
+    pg_sz = section._sectPr.find(qn("w:pgSz"))
+    if pg_sz is not None:
+        pg_sz.set(qn("w:w"), str(w_tw))
+        pg_sz.set(qn("w:h"), str(h_tw))
+        if w_tw > h_tw:
+            pg_sz.set(qn("w:orient"), "landscape")
+        elif qn("w:orient") in pg_sz.attrib:
+            del pg_sz.attrib[qn("w:orient")]
+
+    max_mx = max(12.0, min(geom.width_pt * 0.20, 72.0))
+    max_my = max(12.0, min(geom.height_pt * 0.15, 72.0))
+    ml = max(12.0, min(geom.margin_left_pt, max_mx))
+    mr = max(12.0, min(geom.margin_right_pt, max_mx))
+    mt = max(12.0, min(geom.margin_top_pt, max_my))
+    mb = max(12.0, min(geom.margin_bottom_pt, max_my))
+
+    section.left_margin = Pt(ml)
+    section.right_margin = Pt(mr)
+    section.top_margin = Pt(mt)
+    section.bottom_margin = Pt(mb)
+
+
+def _needs_new_section(prev_geom: PageGeometry, curr_geom: PageGeometry) -> bool:
+    if prev_geom.is_landscape != curr_geom.is_landscape:
+        return True
+    if abs(prev_geom.width_pt - curr_geom.width_pt) > 20.0:
+        return True
+    if abs(prev_geom.height_pt - curr_geom.height_pt) > 20.0:
+        return True
+    return False
+
+
+def _set_run_cjk_fonts(
+    run: Any,
+    font_name: str,
+    cjk_default: str = "Microsoft YaHei",
+    run_text: str = "",
+) -> None:
+    """Set w:rFonts including w:eastAsia via unified CJK/official-doc font mapper."""
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        insert_idx = 0
+        for idx, ch in enumerate(rPr):
+            if ch.tag == qn("w:rStyle"):
+                insert_idx = idx + 1
+                break
+        rPr.insert(insert_idx, rFonts)
+
+    has_astral = contains_astral_cjk(run_text)
+    ascii_font, east_asia = map_pdf_font(
+        font_name,
+        prefer_cjk=cjk_default or "Microsoft YaHei",
+        has_astral=has_astral,
+    )
+    if has_astral:
+        east_asia = astral_cjk_font_for_text(run_text)
+
+    rFonts.set(qn("w:ascii"), ascii_font)
+    rFonts.set(qn("w:hAnsi"), ascii_font)
+    rFonts.set(qn("w:eastAsia"), east_asia)
+    rFonts.set(qn("w:cs"), ascii_font)
+
+
+def _set_run_shading(run: Any, fill_hex: str) -> None:
+    """Attach <w:shd w:val='clear' w:color='auto' w:fill='HEX'/> in valid CT_RPr element order."""
+    if not fill_hex or len(fill_hex) != 6:
+        return
+    rPr = run._r.get_or_add_rPr()
+    old_shd = rPr.find(qn("w:shd"))
+    if old_shd is not None:
+        rPr.remove(old_shd)
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex.upper())
+    # Insert before w:vertAlign / w:rtl / w:cs / w:lang if present
+    after_tags = {
+        qn("w:fitText"),
+        qn("w:vertAlign"),
+        qn("w:rtl"),
+        qn("w:cs"),
+        qn("w:em"),
+        qn("w:lang"),
+        qn("w:eastAsianLayout"),
+        qn("w:oMath"),
+    }
+    for idx, child in enumerate(rPr):
+        if child.tag in after_tags:
+            rPr.insert(idx, shd)
+            return
+    rPr.append(shd)
+
+
+def _alignment_to_wd(align: str) -> Any:
+    mapping = {
+        "left": WD_ALIGN_PARAGRAPH.LEFT,
+        "center": WD_ALIGN_PARAGRAPH.CENTER,
+        "right": WD_ALIGN_PARAGRAPH.RIGHT,
+        "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
+    }
+    return mapping.get(align, WD_ALIGN_PARAGRAPH.LEFT)
+
+
+def _compute_printable_width_pt(geom: PageGeometry | None) -> float:
+    """Return usable page content width in PDF points matching _apply_section_geometry."""
+    if geom is None:
+        return 451.0
+    max_mx = max(12.0, min(geom.width_pt * 0.20, 72.0))
+    ml = max(12.0, min(geom.margin_left_pt, max_mx))
+    mr = max(12.0, min(geom.margin_right_pt, max_mx))
+    return max(144.0, float(geom.width_pt) - ml - mr)
+
+
+def _apply_paragraph_tab_stops(
+    p: Any,
+    tab_stops: Sequence[tuple[float, str, str]],
+    printable_w_pt: float,
+) -> None:
+    """Inject OOXML ``<w:tabs><w:tab .../></w:tabs>`` into ``pPr`` in valid CT_PPr schema order."""
+    if not tab_stops:
+        return
+    pPr = p._p.get_or_add_pPr()
+    old_tabs = pPr.find(qn("w:tabs"))
+    if old_tabs is not None:
+        pPr.remove(old_tabs)
+
+    tabs_el = OxmlElement("w:tabs")
+    valid_aligns = {"left", "center", "right", "decimal", "bar", "clear"}
+    valid_leaders = {"dot", "hyphen", "underscore", "heavy", "middleDot", "none"}
+
+    for raw_pos, raw_align, raw_leader in tab_stops:
+        pos_pt = float(raw_pos or 0.0)
+        if pos_pt <= 0.0:
+            pos_pt = printable_w_pt
+        pos_pt = max(12.0, min(printable_w_pt, pos_pt))
+        pos_twips = max(240, int(round(pos_pt * 20.0)))
+
+        align_val = str(raw_align or "right").lower()
+        if align_val not in valid_aligns:
+            align_val = "right"
+        leader_val = str(raw_leader or "dot").lower()
+        if leader_val not in valid_leaders:
+            leader_val = "dot"
+
+        tab_el = OxmlElement("w:tab")
+        tab_el.set(qn("w:val"), align_val)
+        if leader_val != "none":
+            tab_el.set(qn("w:leader"), leader_val)
+        tab_el.set(qn("w:pos"), str(pos_twips))
+        tabs_el.append(tab_el)
+
+    if len(tabs_el) == 0:
+        return
+
+    # ECMA-376 CT_PPr order: w:tabs comes before w:spacing, w:ind, w:jc, w:outlineLvl, w:rPr, w:sectPr
+    after_tags = {
+        qn("w:suppressAutoHyphens"),
+        qn("w:kinsoku"),
+        qn("w:wordWrap"),
+        qn("w:overflowPunct"),
+        qn("w:topLinePunct"),
+        qn("w:autoSpaceDE"),
+        qn("w:autoSpaceDN"),
+        qn("w:bidi"),
+        qn("w:adjustRightInd"),
+        qn("w:snapToGrid"),
+        qn("w:spacing"),
+        qn("w:ind"),
+        qn("w:contextualSpacing"),
+        qn("w:mirrorIndents"),
+        qn("w:suppressOverlap"),
+        qn("w:jc"),
+        qn("w:textDirection"),
+        qn("w:textAlignment"),
+        qn("w:textboxTightWrap"),
+        qn("w:outlineLvl"),
+        qn("w:divId"),
+        qn("w:cnfStyle"),
+        qn("w:rPr"),
+        qn("w:sectPr"),
+        qn("w:pPrChange"),
+    }
+    for idx, child in enumerate(pPr):
+        if child.tag in after_tags:
+            pPr.insert(idx, tabs_el)
+            return
+    pPr.append(tabs_el)
+
+
+def _write_paragraph_to_doc(
+    doc: Document,
+    block: ParagraphBlock,
+    options: ConvertOptions,
+    *,
+    page_break_before: bool = False,
+    geom: PageGeometry | None = None,
+) -> None:
+    if block.heading_level in (1, 2, 3):
+        p = doc.add_heading("", level=block.heading_level)
+    else:
+        p = doc.add_paragraph()
+
+    pf = p.paragraph_format
+    if page_break_before:
+        pf.page_break_before = True
+    p.alignment = _alignment_to_wd(block.alignment)
+    if block.space_before_pt > 0:
+        pf.space_before = Pt(min(36.0, block.space_before_pt))
+    if block.space_after_pt >= 0:
+        pf.space_after = Pt(min(24.0, block.space_after_pt))
+    if block.line_spacing > 0:
+        pf.line_spacing = max(1.0, min(2.5, block.line_spacing))
+
+    # TOC & explicit paragraph tab stops (<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="..."/></w:tabs>)
+    printable_w_pt = _compute_printable_width_pt(geom)
+    raw_tabs: list[tuple[float, str, str]] = list(getattr(block, "tab_stops", None) or [])
+    if not raw_tabs:
+        right_pt = float(getattr(block, "tab_stop_right_pt", 0.0) or 0.0)
+        leader = str(getattr(block, "tab_leader", "") or "")
+        if right_pt > 0.0:
+            raw_tabs.append((right_pt, "right", leader or "dot"))
+        elif getattr(block, "is_toc_entry", False):
+            raw_tabs.append((printable_w_pt, "right", leader or "dot"))
+    if raw_tabs:
+        _apply_paragraph_tab_stops(p, raw_tabs, printable_w_pt)
+
+    hanging_pt = float(getattr(block, "hanging_indent_pt", 0.0) or 0.0)
+    eff_left_indent = float(block.left_indent_pt or 0.0)
+    if getattr(block, "is_toc_subtitle", False) and eff_left_indent <= 0.0:
+        eff_left_indent = round(max(18.0, float(block.font_size_pt or 10.5) * 2.2), 1)
+
+    if hanging_pt > 0 and block.alignment in ("left", "justify"):
+        hang_clamped = min(72.0, hanging_pt)
+        left_clamped = max(hang_clamped, min(144.0, eff_left_indent))
+        pPr = p._p.get_or_add_pPr()
+        ind = pPr.find(qn("w:ind"))
+        if ind is None:
+            ind = OxmlElement("w:ind")
+            pPr.append(ind)
+        for attr in ("w:firstLine", "w:firstLineChars"):
+            if qn(attr) in ind.attrib:
+                del ind.attrib[qn(attr)]
+        ind.set(qn("w:left"), str(int(round(left_clamped * 20.0))))
+        ind.set(qn("w:hanging"), str(int(round(hang_clamped * 20.0))))
+    else:
+        if block.first_line_indent_pt > 0 and block.alignment in ("left", "justify"):
+            pf.first_line_indent = Pt(min(72.0, block.first_line_indent_pt))
+        if eff_left_indent > 0:
+            pf.left_indent = Pt(min(144.0, eff_left_indent))
+
+    spans = block.spans or [
+        TextSpan(
+            text=block.text,
+            font_size_pt=block.font_size_pt,
+            bold=block.bold,
+            italic=block.italic,
+            color_hex=block.color_hex,
+        )
+    ]
+
+    cjk_default = options.cjk_font or "Microsoft YaHei"
+    for sp in spans:
+        txt = _sanitize_xml_text(sp.text)
+        if not txt:
+            continue
+        run = p.add_run(txt)
+        run.bold = bool(sp.bold)
+        run.italic = bool(sp.italic)
+        run.underline = bool(sp.underline)
+        if getattr(sp, "strikethrough", False):
+            run.font.strike = True
+        if sp.font_size_pt > 0:
+            run.font.size = Pt(max(6.0, min(72.0, sp.font_size_pt)))
+        if sp.color_hex and len(sp.color_hex) == 6:
+            try:
+                run.font.color.rgb = RGBColor.from_string(sp.color_hex)
+            except Exception:
+                pass
+        if getattr(sp, "superscript", False):
+            run.font.superscript = True
+        elif getattr(sp, "subscript", False):
+            run.font.subscript = True
+        bg_hex = getattr(sp, "bg_color_hex", None)
+        if bg_hex and len(bg_hex) == 6:
+            _set_run_shading(run, bg_hex)
+        _set_run_cjk_fonts(run, sp.font_name, cjk_default=cjk_default, run_text=txt)
+
+
+def _write_table_to_doc(
+    doc: Document,
+    block: TableBlock,
+    geom: PageGeometry,
+    options: ConvertOptions,
+    *,
+    page_break_before: bool = False,
+) -> None:
+    """Write a TableBlock cleanly into the single Document with gridSpan, vMerge, and tblHeader."""
+    n_rows = int(block.rows)
+    n_cols = int(block.cols)
+    if n_rows <= 0 or n_cols <= 0:
+        return
+
+    # Enforce Word 63-column hard limit defensively
+    if n_cols > MAX_WORD_TABLE_COLS:
+        et = clamp_table_columns(
+            EnhancedTable(
+                page_index=geom.page_index,
+                bbox=block.bbox,
+                rows=n_rows,
+                cols=n_cols,
+                cells=list(block.cells),
+                col_widths_pt=list(block.col_widths_pt),
+                has_borders=block.has_borders,
+                is_three_line=block.is_three_line,
+                has_header_row=block.has_header_row,
+                header_rows=getattr(block, "header_rows", 1),
+                has_inside_h=getattr(block, "has_inside_h", False),
+            ),
+            MAX_WORD_TABLE_COLS,
+        )
+        n_rows, n_cols = et.rows, et.cols
+        cells_list = et.cells
+        col_widths_pt = et.col_widths_pt
+    else:
+        cells_list = list(block.cells)
+        col_widths_pt = list(block.col_widths_pt)
+
+    # Compute printable content width in twips
+    printable_w_pt = max(144.0, geom.width_pt - min(geom.margin_left_pt, 72.0) - min(geom.margin_right_pt, 72.0))
+    if len(col_widths_pt) != n_cols or sum(col_widths_pt) <= 0:
+        col_widths_pt = [printable_w_pt / n_cols] * n_cols
+    total_w_pt = sum(col_widths_pt)
+    if total_w_pt > printable_w_pt:
+        scale = printable_w_pt / total_w_pt
+        col_widths_pt = [max(10.0, w * scale) for w in col_widths_pt]
+        total_w_pt = sum(col_widths_pt)
+
+    col_twips = [max(240, int(round(w * 20.0))) for w in col_widths_pt]
+    total_twips = sum(col_twips)
+
+    # Build owner lookup: (r, c) -> (anchor_row, anchor_col, row_span, col_span, EnhancedCell)
+    owner: list[list[tuple[int, int, int, int, EnhancedCell] | None]] = [
+        [None] * n_cols for _ in range(n_rows)
+    ]
+
+    if cells_list:
+        for cell in sorted(cells_list, key=lambda c: (c.row, c.col)):
+            if cell.is_merged_continuation:
