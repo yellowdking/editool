@@ -1,0 +1,408 @@
+                self._requested_queue_thumbs.discard(item_id)
+            if self._queue_model.rowCount() > 0:
+                cur_id = self._queue_view.selected_item_id()
+                if not cur_id:
+                    first = self._queue_model.item_at(0)
+                    if first is not None:
+                        self._queue_view.select_item_id(first.item_id)
+            else:
+                self._quick_bar.set_item(None)
+                self._preview_panel.set_item(None)
+            self._sync_view_state()
+            if removed is not None:
+                self.items_removed.emit([removed.item_id])
+            return
+
+        if action in ("move_up", "move_down"):
+            if self._is_batch_running or item.is_active:
+                return
+            delta = -1 if action == "move_up" else 1
+            if self._queue_model.move_item(item_id, delta):
+                self._queue_view.select_item_id(item_id)
+            return
+
+        if action == "preview":
+            self._open_preview_for_item(item_id)
+            return
+
+        if action == "report":
+            self._queue_view.select_item_id(item_id)
+            self._preview_panel.set_item(item, subtab="report")
+            self.set_right_tab("preview")
+            return
+
+        if action == "open_word":
+            out_path = (item.report.output_path if item.report else "") or item.output_path
+            if out_path:
+                self.open_output_requested.emit(out_path)
+            return
+
+        if action == "open_source":
+            if item.file_path:
+                if self._has_receivers("open_source_requested(QString)"):
+                    self.open_source_requested.emit(item.file_path)
+                else:
+                    self.open_source_requested.emit(item.file_path)
+                    if self._has_receivers("open_output_requested(QString)"):
+                        self.open_output_requested.emit(item.file_path)
+            return
+
+        if action == "reveal":
+            out_path = (item.report.output_path if item.report else "") or item.output_path
+            has_done_out = item.status_key in ("DONE", "PARTIAL") and bool(out_path)
+            target_path = out_path if has_done_out else item.file_path
+            if target_path:
+                self._emit_reveal_output(target_path)
+            return
+
+        if action == "copy_path":
+            out_path = (item.report.output_path if item.report else "") or item.output_path
+            has_done_out = item.status_key in ("DONE", "PARTIAL") and bool(out_path)
+            target_path = out_path if has_done_out else item.file_path
+            if target_path:
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(target_path)
+                label = "输出文件路径" if has_done_out else "源 PDF 路径"
+                self._emit_toast(f"已复制{label}到剪贴板", "ok")
+            return
+
+        if action == "force_ocr":
+            self._emit_force_ocr(item_id)
+            return
+
+        if action == "unlock":
+            self._trigger_unlock_flow(item_id)
+            return
+
+        if action == "retry":
+            if item.is_empty_page_selection:
+                self._emit_toast(f"「{item.file_name}」未选择页面，请至少勾选 1 页", "warn")
+                return
+            spec = self._build_task_spec(item, force_ocr=False)
+            self._is_batch_running = True
+            self.mark_item_queued(item_id)
+            self._config_panel.set_converting(
+                True,
+                progress_pct=0.0,
+                status_text=f"正在重试 · {item.file_name}",
+                elapsed_sec=0.0,
+                show_progress_bar=True,
+            )
+            self.start_requested.emit([spec])
+
+    def _on_quickbar_page_range_changed(
+        self,
+        item_id: str,
+        page_range: str,
+        selected_pages: list[int],
+    ) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None:
+            return
+        item.explicit_empty_pages = False
+        item.page_range = page_range
+        item.selected_pages = list(selected_pages)
+        self._queue_model.notify_item_changed(item_id)
+        self._preview_panel.sync_item_selection(item_id, page_range, selected_pages)
+        self._sync_view_state()
+
+    def _on_preview_page_selection_changed(
+        self,
+        item_id: str,
+        page_range: str,
+        selected_pages: list[int],
+    ) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None:
+            return
+        item.explicit_empty_pages = bool(not page_range.strip() and len(selected_pages) == 0)
+        item.page_range = page_range
+        item.selected_pages = list(selected_pages)
+        self._queue_model.notify_item_changed(item_id)
+        self._quick_bar.sync_page_range_from_preview(item_id, page_range, selected_pages)
+        self._sync_view_state()
+
+    def _on_quickbar_unlock_submitted(self, item_id: str, password: str) -> None:
+        if password:
+            self.submit_password(item_id, password, apply_to_other_locked=False)
+        else:
+            self._trigger_unlock_flow(item_id)
+
+    def _trigger_unlock_flow(self, item_id: str) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None:
+            return
+        if self._has_receivers("unlock_dialog_requested(QString,QString)"):
+            self.unlock_dialog_requested.emit(item.item_id, item.file_path)
+            return
+        # Built-in fallback dialog when running standalone
+        other_locked = any(it.item_id != item_id and it.is_locked for it in self._queue_model.items())
+        dlg = _PasswordPromptDialog(item.file_name, has_other_locked=other_locked, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.submit_password(item_id, dlg.password(), apply_to_other_locked=dlg.apply_to_others())
+
+    def _open_preview_for_item(self, item_id: str) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None:
+            return
+        self._queue_view.select_item_id(item_id)
+        self._preview_panel.set_item(item, subtab="pages")
+        self.set_right_tab("preview")
+
+    def _build_task_spec(self, item: QueueItemState, *, force_ocr: bool = False) -> QueueTaskSpec:
+        global_opts = self.get_global_options()
+        spec = item.to_task_spec(
+            global_opts,
+            output_dir=global_opts.output_dir,
+            force_ocr=force_ocr,
+        )
+        if spec.options is not None:
+            for attr in (
+                "body_only",
+                "body_only_keep_toc",
+                "ocr_provider",
+                "ocr_hub_url",
+                "ocr_hub_key",
+                "ocr_hub_model",
+            ):
+                if hasattr(global_opts, attr):
+                    setattr(spec.options, attr, getattr(global_opts, attr))
+        return spec
+
+    def _on_start_clicked(self) -> None:
+        all_items = self._queue_model.items()
+        if not all_items:
+            self._emit_toast("请先添加要转换的 PDF 文件", "warn")
+            return
+
+        specs: list[QueueTaskSpec] = []
+        empty_items: list[QueueItemState] = []
+        invalid_range_items: list[QueueItemState] = []
+
+        for it in all_items:
+            if it.status_key in ("READY", "FAILED", "CANCELLED", "DONE", "PARTIAL") and not it.is_locked:
+                if it.is_empty_page_selection:
+                    empty_items.append(it)
+                    continue
+                # Validate selected pages for items with custom ranges
+                if it.page_range.strip() and it.page_count > 0:
+                    try:
+                        pages = parse_page_range(it.page_range, it.page_count)
+                        it.selected_pages = pages
+                        it.page_range = format_page_range(pages, total_pages=it.page_count, collapse_all=True)
+                    except PageRangeError:
+                        invalid_range_items.append(it)
+                        continue
+                specs.append(self._build_task_spec(it, force_ocr=False))
+
+        if not specs:
+            if empty_items:
+                self._emit_toast(
+                    f"「{empty_items[0].file_name}」未选择页面，请至少勾选 1 页",
+                    "warn",
+                )
+            elif invalid_range_items:
+                self._emit_toast(
+                    f"「{invalid_range_items[0].file_name}」页码范围格式有误，请检查",
+                    "err",
+                )
+            elif any(it.is_locked for it in all_items):
+                self._emit_toast("请先输入密码解锁加密 PDF 文件", "warn")
+            return
+
+        if empty_items:
+            self._emit_toast(
+                f"已跳过未选页文件「{empty_items[0].file_name}」（请至少勾选 1 页）",
+                "warn",
+            )
+
+        self._is_batch_running = True
+        self._batch_total_items = len(specs)
+        self._batch_elapsed_sec = 0.0
+        for spec in specs:
+            self.mark_item_queued(spec.item_id)
+
+        self._config_panel.set_converting(
+            True,
+            progress_pct=0.0,
+            status_text=f"正在准备转换 {len(specs)} 个文件...",
+            elapsed_sec=0.0,
+            show_progress_bar=True,
+        )
+        self.start_requested.emit(specs)
+
+    def _on_stop_clicked(self) -> None:
+        self.cancel_requested.emit("")
+
+    def _emit_force_ocr(self, item_id: str) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None or item.is_locked or item.status_key == "INVALID":
+            return
+        if item.is_empty_page_selection:
+            self._emit_toast(f"「{item.file_name}」未选择页面，请至少勾选 1 页", "warn")
+            return
+        spec = self._build_task_spec(item, force_ocr=True)
+        self.retry_ocr_requested.emit(spec)
+
+    def _emit_reveal_output(self, output_path: str) -> None:
+        if self._has_receivers("reveal_output_requested(QString)"):
+            self.reveal_output_requested.emit(output_path)
+        else:
+            parent_dir = str(Path(output_path).parent)
+            self.open_output_requested.emit(parent_dir)
+
+    def _has_receivers(self, signature: str) -> bool:
+        try:
+            from PySide6.QtCore import SIGNAL
+
+            if self.receivers(SIGNAL(signature)) > 0:
+                return True
+        except Exception:
+            pass
+        try:
+            sig_name = signature.split("(", 1)[0].strip()
+            meta = self.metaObject()
+            for idx in range(meta.methodCount()):
+                method = meta.method(idx)
+                if bytes(method.name()).decode("utf-8", errors="ignore") == sig_name:
+                    return bool(self.isSignalConnected(method))
+        except Exception:
+            pass
+        return False
+
+    def _clear_completed_items(self) -> None:
+        removed = self._queue_model.clear_completed()
+        self._finalize_bulk_removed(removed)
+
+    def _clear_failed_items(self) -> list[str]:
+        removed = self._queue_model.clear_failed()
+        return self._finalize_bulk_removed(removed)
+
+    def _finalize_bulk_removed(self, removed: Sequence[QueueItemState]) -> list[str]:
+        if not removed:
+            return []
+        for it in removed:
+            self._preview_service.cancel_for_file(it.file_path)
+            self._requested_queue_thumbs.discard(it.item_id)
+        if self._queue_model.rowCount() == 0:
+            self._quick_bar.set_item(None)
+            self._preview_panel.set_item(None)
+        elif not self._queue_view.selected_item_id():
+            first = self._queue_model.item_at(0)
+            if first is not None:
+                self._queue_view.select_item_id(first.item_id)
+        self._sync_view_state()
+        removed_ids = [it.item_id for it in removed]
+        self.items_removed.emit(removed_ids)
+        return removed_ids
+
+    # ------------------------------------------------------------------
+    # Queue Lazy Thumbnail Loading
+    # ------------------------------------------------------------------
+
+    def _request_queue_thumbnail(self, item: QueueItemState) -> None:
+        if not item.file_path or item.is_locked or item.status_key == "INVALID":
+            return
+        cached = self._preview_service.get_cached_image(
+            item.file_path,
+            0,
+            kind=PreviewKind.QUEUE_THUMB,
+            password=item.password,
+        )
+        if cached is not None:
+            self._queue_model.set_thumbnail(item.item_id, cached)
+            self._requested_queue_thumbs.add(item.item_id)
+            return
+        if item.item_id in self._requested_queue_thumbs:
+            return
+        if not Path(item.file_path).is_file():
+            return
+        self._requested_queue_thumbs.add(item.item_id)
+        self._preview_service.request_page(
+            item.file_path,
+            0,
+            kind=PreviewKind.QUEUE_THUMB,
+            password=item.password,
+        )
+
+    def _on_queue_thumb_ready(
+        self,
+        _req_id: str,
+        file_path: str,
+        page_index: int,
+        kind: object,
+        qimage: object,
+    ) -> None:
+        if kind != PreviewKind.QUEUE_THUMB or page_index != 0:
+            return
+        if not isinstance(qimage, QImage) or qimage.isNull():
+            return
+        for it in self._queue_model.items():
+            if it.file_path == file_path:
+                self._queue_model.set_thumbnail(it.item_id, qimage)
+
+    # ------------------------------------------------------------------
+    # File / Folder Pickers & Whole-Window Drag-Drop
+    # ------------------------------------------------------------------
+
+    def _pick_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择要转换的 PDF 文件",
+            "",
+            "PDF 文档 (*.pdf);;所有文件 (*.*)",
+        )
+        if files:
+            self.add_files(files)
+
+    def _pick_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择包含 PDF 的文件夹", "")
+        if folder:
+            self.add_files([folder])
+
+    def _apply_queue_drag_style(self) -> None:
+        t = self._tokens
+        if self._drag_overlay_active:
+            self._queue_container.setStyleSheet(
+                f"QFrame#QueueListContainer {{"
+                f" background-color: {t.accent_soft};"
+                f" border: 1.5px dashed {t.accent};"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+        else:
+            self._queue_container.setStyleSheet(
+                "QFrame#QueueListContainer { background: transparent; border: none; }"
+            )
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls() and has_acceptable_drop_urls(mime.urls()):
+            self._drag_overlay_active = True
+            self._apply_queue_drag_style()
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self._drag_overlay_active = False
+        self._apply_queue_drag_style()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._drag_overlay_active = False
+        self._apply_queue_drag_style()
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            event.ignore()
+            return
+        raw_paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+        added = self.add_files(raw_paths)
+        if added:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
+__all__ = ["WorkbenchPage"]
