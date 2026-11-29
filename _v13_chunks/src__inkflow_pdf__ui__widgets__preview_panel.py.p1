@@ -1,0 +1,879 @@
+"""Right-pane Tab B visual page preview & conversion quality inspection panel.
+
+Two integrated sub-views switched via a top ``SegmentedControl``:
+1. **页面预览 (``pages``)**:
+   - Left narrow virtualized ``QListView`` thumbnail strip (``PageThumbListModel``
+     + ``PageThumbDelegate``) displaying per-page checkboxes and lazy-rendered
+     ``PreviewKind.PAGE_THUMB`` (<= 160px) thumbnails.
+   - Quick selection toolbar: 全选 / 反选 / 清除 — every checkbox toggle
+     synchronizes bidirectionally in real time with the selected item's
+     ``page_range`` expression.
+   - Right high-resolution single-page canvas (``PreviewKind.CANVAS`` <= 1600px)
+     with previous/next navigation, direct page number entry, zoom (-/+), and
+     fit-to-width scaling.
+   - Encrypted PDFs prompt an immediate unlock button and render as soon as
+     unlocked.
+2. **质量体检 (``report``)**:
+   - Conversion diagnostics cards (elapsed time, converted pages, extracted
+     characters, tables detected/merged, images extracted, OCR pages).
+   - Clickable per-page warnings list: clicking any page warning jumps directly
+     to that source PDF page in the preview canvas!
+   - Prominent ``强制 OCR 重转`` action CTA.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from inkflow_pdf.core.models import (
+    ConvertMode,
+    ConvertReport,
+    DocKind,
+    ErrorCode,
+    OCRMode,
+    PageAnalysis,
+    PageType,
+    PresetId,
+    QueueItemStatus,
+    error_message_zh,
+)
+from inkflow_pdf.core.page_range import PageRangeError, format_page_range, parse_page_range
+from inkflow_pdf.core.presets import PRESETS
+from inkflow_pdf.ui.contracts import PreviewKind, QueueItemState, ThemeMode, ThemeTokens
+from inkflow_pdf.ui.icons import get_icon, paint_icon, render_icon_pixmap
+from inkflow_pdf.ui.preview_service import PreviewService
+from inkflow_pdf.ui.theme import get_mono_font, get_theme_manager, get_ui_font, resolve_theme_tokens
+from inkflow_pdf.ui.widgets.common import (
+    Divider,
+    EmptyStateWidget,
+    IconButton,
+    SegmentedControl,
+    StatusBadge,
+)
+from inkflow_pdf.ui.widgets.queue_list import format_elapsed, format_file_size, preflight_badge_info
+
+ROLE_PAGE_NUM: int = int(Qt.ItemDataRole.UserRole) + 10     # 1-based int
+ROLE_PAGE_CHECKED: int = int(Qt.ItemDataRole.UserRole) + 11
+ROLE_PAGE_PIXMAP: int = int(Qt.ItemDataRole.UserRole) + 12
+ROLE_PAGE_WARN: int = int(Qt.ItemDataRole.UserRole) + 13
+
+THUMB_STRIP_WIDTH: int = 114
+THUMB_ROW_HEIGHT: int = 126
+
+_PAGE_NUM_RE = re.compile(r"(?:第\s*(\d+)\s*页|[Pp]age\s*(\d+)|\b[Pp](\d+)\b)")
+
+
+def _repolish(widget: QWidget) -> None:
+    st = widget.style()
+    if st is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+
+
+def _current_tokens(theme: Optional[ThemeTokens | ThemeMode | str] = None) -> ThemeTokens:
+    if theme is not None:
+        return resolve_theme_tokens(theme)
+    mgr = get_theme_manager()
+    if mgr is not None:
+        return mgr.tokens
+    return resolve_theme_tokens(ThemeMode.LIGHT)
+
+
+def extract_warning_page_number(text: str) -> Optional[int]:
+    """Extract 1-based page number referenced inside a warning message, if any."""
+    match = _PAGE_NUM_RE.search(text or "")
+    if not match:
+        return None
+    for grp in match.groups():
+        if grp and grp.isdigit():
+            val = int(grp)
+            return val if val >= 1 else None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Virtualized Page Thumbnail Model & Delegate
+# ---------------------------------------------------------------------------
+
+
+class PageThumbListModel(QAbstractListModel):
+    """Virtualized model for 1..N pages of the currently selected PDF."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._page_count: int = 0
+        self._checked_pages: set[int] = set()
+        self._pixmaps: dict[int, QPixmap] = {}  # 0-based page_index -> QPixmap
+        self._warn_pages: set[int] = set()      # 1-based pages flagged in preflight
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return self._page_count
+
+    def data(self, index: QModelIndex, role: int = int(Qt.ItemDataRole.DisplayRole)) -> Any:
+        if not index.isValid():
+            return None
+        row = index.row()
+        if row < 0 or row >= self._page_count:
+            return None
+        page_num = row + 1
+        if role == int(Qt.ItemDataRole.DisplayRole):
+            return f"P{page_num}"
+        if role == ROLE_PAGE_NUM:
+            return page_num
+        if role == ROLE_PAGE_CHECKED:
+            return page_num in self._checked_pages
+        if role == ROLE_PAGE_PIXMAP:
+            return self._pixmaps.get(row)
+        if role == ROLE_PAGE_WARN:
+            return page_num in self._warn_pages
+        return None
+
+    def set_document(
+        self,
+        page_count: int,
+        checked_pages: Sequence[int],
+        *,
+        warn_pages: Optional[set[int]] = None,
+        clear_pixmaps: bool = True,
+    ) -> None:
+        self.beginResetModel()
+        self._page_count = max(0, int(page_count))
+        self._checked_pages = {int(p) for p in checked_pages if 1 <= int(p) <= self._page_count}
+        self._warn_pages = set(warn_pages) if warn_pages else set()
+        if clear_pixmaps:
+            self._pixmaps.clear()
+        self.endResetModel()
+
+    def set_checked_pages(self, pages: Sequence[int]) -> None:
+        new_set = {int(p) for p in pages if 1 <= int(p) <= self._page_count}
+        if new_set == self._checked_pages:
+            return
+        self._checked_pages = new_set
+        if self._page_count > 0:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(self._page_count - 1, 0),
+                [ROLE_PAGE_CHECKED],
+            )
+
+    def toggle_page(self, page_num: int) -> list[int]:
+        if page_num < 1 or page_num > self._page_count:
+            return self.checked_pages_sorted()
+        if page_num in self._checked_pages:
+            self._checked_pages.remove(page_num)
+        else:
+            self._checked_pages.add(page_num)
+        idx = self.index(page_num - 1, 0)
+        self.dataChanged.emit(idx, idx, [ROLE_PAGE_CHECKED])
+        return self.checked_pages_sorted()
+
+    def select_all(self) -> list[int]:
+        self.set_checked_pages(range(1, self._page_count + 1))
+        return self.checked_pages_sorted()
+
+    def clear_selection(self) -> list[int]:
+        self.set_checked_pages([])
+        return []
+
+    def invert_selection(self) -> list[int]:
+        inverted = [p for p in range(1, self._page_count + 1) if p not in self._checked_pages]
+        self.set_checked_pages(inverted)
+        return inverted
+
+    def checked_pages_sorted(self) -> list[int]:
+        return sorted(self._checked_pages)
+
+    def set_page_pixmap(self, page_index: int, image: QImage | QPixmap) -> bool:
+        if page_index < 0 or page_index >= self._page_count:
+            return False
+        pm = image if isinstance(image, QPixmap) else QPixmap.fromImage(image)
+        if pm.isNull():
+            return False
+        self._pixmaps[page_index] = pm
+        idx = self.index(page_index, 0)
+        self.dataChanged.emit(idx, idx, [ROLE_PAGE_PIXMAP])
+        return True
+
+
+class PageThumbDelegate(QStyledItemDelegate):
+    """Custom virtualized thumbnail tile renderer with crisp hit-tested checkbox."""
+
+    def __init__(
+        self,
+        *,
+        theme: ThemeTokens,
+        thumb_requester: Optional[Callable[[int], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = theme
+        self._thumb_requester = thumb_requester
+        self._mono_font = get_mono_font(8.0, QFont.Weight.DemiBold)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+
+    def sizeHint(self, option: QStyleOptionViewItem, _index: QModelIndex) -> QSize:
+        w = option.rect.width() if option.rect.width() > 0 else THUMB_STRIP_WIDTH - 12
+        return QSize(w, THUMB_ROW_HEIGHT)
+
+    @staticmethod
+    def checkbox_rect(item_rect: QRect) -> QRect:
+        card = item_rect.adjusted(5, 4, -5, -4)
+        return QRect(card.left() + 6, card.top() + 6, 20, 20)
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        page_num = index.data(ROLE_PAGE_NUM)
+        if not isinstance(page_num, int):
+            return
+        checked = bool(index.data(ROLE_PAGE_CHECKED))
+        pm = index.data(ROLE_PAGE_PIXMAP)
+        has_warn = bool(index.data(ROLE_PAGE_WARN))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+
+        t = self._tokens
+        card = option.rect.adjusted(5, 4, -5, -4)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Tile container
+        bg = QColor(t.accent_soft if selected else t.bg_surface)
+        border = QColor(t.accent if selected else t.border)
+        painter.setBrush(QBrush(bg))
+        painter.setPen(QPen(border, 1.5 if selected else 1.0))
+        painter.drawRoundedRect(QRectF(card).adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
+
+        # Page miniature area
+        thumb_box = QRect(card.left() + 8, card.top() + 8, card.width() - 16, card.height() - 30)
+        painter.setBrush(QBrush(QColor("#FFFFFF" if not t.is_dark else t.bg_elevated)))
+        painter.setPen(QPen(QColor(t.border_subtle), 1.0))
+        painter.drawRoundedRect(QRectF(thumb_box), 4.0, 4.0)
+
+        if isinstance(pm, QPixmap) and not pm.isNull():
+            inner = thumb_box.adjusted(1, 1, -1, -1)
+            scaled = pm.scaled(
+                inner.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            tx = inner.left() + (inner.width() - scaled.width()) // 2
+            ty = inner.top() + (inner.height() - scaled.height()) // 2
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(inner), 3.0, 3.0)
+            painter.save()
+            painter.setClipPath(clip)
+            painter.drawPixmap(tx, ty, scaled)
+            painter.restore()
+            if not checked:
+                # Subtle dim scrim for excluded pages
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(0, 0, 0, 52 if not t.is_dark else 110)))
+                painter.drawRoundedRect(QRectF(inner), 3.0, 3.0)
+        else:
+            # Subtle loading skeleton lines + trigger lazy async render
+            line_col = QColor(t.border)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(line_col))
+            lx = thumb_box.left() + 8
+            lw = max(12, thumb_box.width() - 16)
+            for idx_line, frac in enumerate((0.65, 0.92, 0.85, 0.72)):
+                ly = thumb_box.top() + 14 + idx_line * 12
+                if ly + 4 < thumb_box.bottom() - 6:
+                    painter.drawRoundedRect(QRectF(lx, ly, lw * frac, 4.0), 2.0, 2.0)
+            if self._thumb_requester is not None:
+                self._thumb_requester(page_num - 1)
+
+        # Top-left selection checkbox
+        cb_rect = self.checkbox_rect(option.rect)
+        cb_f = QRectF(cb_rect).adjusted(1.5, 1.5, -1.5, -1.5)
+        if checked:
+            painter.setBrush(QBrush(QColor(t.accent)))
+            painter.setPen(QPen(QColor(t.accent), 1.0))
+            painter.drawRoundedRect(cb_f, 4.5, 4.5)
+            paint_icon(painter, "check", cb_f.adjusted(2.2, 2.2, -2.2, -2.2), "#FFFFFF", stroke_width=2.2)
+        else:
+            painter.setBrush(QBrush(QColor(t.bg_surface)))
+            painter.setPen(QPen(QColor(t.border_strong), 1.3))
+            painter.drawRoundedRect(cb_f, 4.5, 4.5)
+
+        # Optional warning dot at top-right if page flagged (scanned/garbled)
+        if has_warn:
+            dot_rect = QRectF(card.right() - 14, card.top() + 9, 7, 7)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(t.badge_warn_fg)))
+            painter.drawEllipse(dot_rect)
+
+        # Bottom monospace page number label
+        lbl_rect = QRect(card.left() + 4, card.bottom() - 21, card.width() - 8, 17)
+        painter.setFont(self._mono_font)
+        painter.setPen(QColor(t.accent if selected else (t.text_primary if checked else t.text_muted)))
+        painter.drawText(lbl_rect, Qt.AlignmentFlag.AlignCenter, f"P{page_num}")
+
+        painter.restore()
+
+
+class PageThumbListView(QListView):
+    """Virtualized thumbnail strip handling both checkbox toggling and page activation."""
+
+    page_toggled = Signal(int)      # 1-based page number
+    page_activated = Signal(int)    # 1-based page number
+
+    def __init__(
+        self,
+        model: PageThumbListModel,
+        *,
+        theme: ThemeTokens,
+        thumb_requester: Optional[Callable[[int], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._thumb_model = model
+        self._delegate = PageThumbDelegate(theme=theme, thumb_requester=thumb_requester, parent=self)
+        self.setModel(model)
+        self.setItemDelegate(self._delegate)
+        self.setProperty("frameless", True)
+        self.setUniformItemSizes(True)
+        self.setFixedWidth(THUMB_STRIP_WIDTH)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._delegate.apply_theme(tokens)
+        self.viewport().update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            idx = self.indexAt(pos)
+            if idx.isValid():
+                page_num = idx.row() + 1
+                cb_rect = self._delegate.checkbox_rect(self.visualRect(idx)).adjusted(-3, -3, 3, 3)
+                if cb_rect.contains(pos):
+                    self.page_toggled.emit(page_num)
+                    event.accept()
+                    return
+                self.setCurrentIndex(idx)
+                self.page_activated.emit(page_num)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Quality Inspection Metric Tile & Warning Row
+# ---------------------------------------------------------------------------
+
+
+class _WarningRowCard(QFrame):
+    """Clickable multi-line warning item with page chip, wrapped text & chevron."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        text: str,
+        *,
+        page_num: Optional[int],
+        theme: ThemeTokens,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ReportWarningRowCard")
+        self._page_num = page_num
+        self._tokens = theme
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor if page_num is not None else Qt.CursorShape.ArrowCursor
+        )
+        self.setToolTip(f"点击跳转查看第 {page_num} 页原 PDF" if page_num is not None else text)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 7, 9, 7)
+        row.setSpacing(8)
+
+        self._page_lbl: Optional[QLabel] = None
+        if page_num is not None:
+            self._page_lbl = QLabel(f"P{page_num}", self)
+            self._page_lbl.setProperty("mono", True)
+            self._page_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._page_lbl.setMinimumWidth(28)
+            self._page_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            row.addWidget(self._page_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+        self._text_lbl = QLabel(text, self)
+        self._text_lbl.setWordWrap(True)
+        self._text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        row.addWidget(self._text_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._chevron_lbl: Optional[QLabel] = None
+        if page_num is not None:
+            self._chevron_lbl = QLabel(self)
+            self._chevron_lbl.setFixedSize(14, 14)
+            self._chevron_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._chevron_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            row.addWidget(self._chevron_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.apply_theme(theme)
+
+    @property
+    def page_num(self) -> Optional[int]:
+        return self._page_num
+
+    def click(self) -> None:
+        if self._page_num is not None:
+            self.clicked.emit()
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        btn_fn = getattr(event, "button", None)
+        if self._page_num is not None and callable(btn_fn) and btn_fn() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.setStyleSheet(
+            f"QFrame#ReportWarningRowCard {{"
+            f" background-color: {tokens.badge_warn_bg};"
+            f" border: 1px solid {tokens.badge_warn_border};"
+            f" border-radius: 8px;"
+            f"}}"
+            f"QFrame#ReportWarningRowCard:hover {{"
+            f" border-color: {tokens.badge_warn_fg};"
+            f"}}"
+        )
+        self._text_lbl.setStyleSheet(
+            f"color: {tokens.badge_warn_fg}; font-size: 12px; font-weight: 500;"
+        )
+        if self._page_lbl is not None:
+            self._page_lbl.setStyleSheet(
+                f"color: {tokens.badge_warn_fg}; background-color: {tokens.bg_surface};"
+                f" border: 1px solid {tokens.badge_warn_border}; border-radius: 5px;"
+                f" padding: 1px 5px; font-size: 11px; font-weight: 700;"
+            )
+        if self._chevron_lbl is not None:
+            self._chevron_lbl.setPixmap(
+                render_icon_pixmap("chevron-right", 13, tokens.badge_warn_fg, stroke_width=1.8)
+            )
+
+
+class _MetricTile(QFrame):
+    """Compact KPI tile for the quality inspection report."""
+
+    def __init__(
+        self,
+        label: str,
+        value: str = "—",
+        *,
+        theme: ThemeTokens,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ReportMetricTile")
+        self._tokens = theme
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(2)
+
+        self._val_lbl = QLabel(value, self)
+        self._val_lbl.setProperty("mono", True)
+        lay.addWidget(self._val_lbl)
+
+        self._name_lbl = QLabel(label, self)
+        self._name_lbl.setProperty("role", "muted")
+        lay.addWidget(self._name_lbl)
+
+        self.apply_theme(theme)
+
+    def set_value(self, value: str) -> None:
+        self._val_lbl.setText(value)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        obj_name = self.objectName() or "ReportMetricTile"
+        self.setStyleSheet(
+            f"QFrame#{obj_name} {{"
+            f" background-color: {tokens.bg_elevated};"
+            f" border: 1px solid {tokens.border};"
+            f" border-radius: 8px;"
+            f"}}"
+        )
+        self._val_lbl.setStyleSheet(
+            f"color: {tokens.text_primary}; font-size: 14px; font-weight: 700;"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Preview & Inspection Panel (Tab B)
+# ---------------------------------------------------------------------------
+
+
+class PreviewPanel(QWidget):
+    """Right-pane Tab B combining virtualized page-selection preview and quality report.
+
+    Signals:
+        page_selection_changed(str, str, list): ``(item_id, canonical_page_range, sorted_pages)``
+        unlock_requested(str): User clicked unlock for a locked PDF.
+        force_ocr_requested(str): User clicked ``强制 OCR 重转``.
+        open_output_requested(str): Open generated ``.docx``.
+        reveal_output_requested(str): Reveal generated ``.docx`` in Explorer.
+    """
+
+    page_selection_changed = Signal(str, str, list)
+    unlock_requested = Signal(str)
+    force_ocr_requested = Signal(str)
+    open_output_requested = Signal(str)
+    reveal_output_requested = Signal(str)
+    apply_preset_requested = Signal(object)
+    enable_body_only_requested = Signal()
+    toast_requested = Signal(str, str)
+
+    def __init__(
+        self,
+        *,
+        preview_service: Optional[PreviewService] = None,
+        theme: Optional[ThemeTokens | ThemeMode | str] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = _current_tokens(theme)
+        self._preview_service = preview_service
+        self._owns_service = False
+        if self._preview_service is None:
+            self._preview_service = PreviewService(parent=self)
+            self._owns_service = True
+
+        self._preview_service.page_ready.connect(self._on_preview_ready)
+        self._preview_service.page_failed.connect(self._on_preview_failed)
+
+        self._item: Optional[QueueItemState] = None
+        self._active_page: int = 1  # 1-based
+        self._zoom_factor: float = 1.0
+        self._fit_width: bool = True
+        self._raw_canvas_pixmap: Optional[QPixmap] = None
+        self._requested_thumbs: set[tuple[str, int]] = set()
+        self._pending_canvas_req: Optional[tuple[str, int]] = None
+        self._active_canvas_req_id: str = ""
+        self._prefetch_canvas_req_id: str = ""
+        self._prefetch_canvas_page: int = -1
+        self._current_preset: Optional[PresetId] = None
+        self._recommended_preset: Optional[PresetId] = None
+        self._body_only_enabled: bool = False
+        self._current_warnings: list[str] = []
+        self._syncing_page_edit = False
+
+        self._resize_debounce_timer = QTimer(self)
+        self._resize_debounce_timer.setSingleShot(True)
+        self._resize_debounce_timer.setInterval(50)
+        self._resize_debounce_timer.timeout.connect(self._on_resize_debounced)
+
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumWidth(330)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(10)
+
+        # Sub-view switcher (页面预览 | 质量体检)
+        self._subtab_seg = SegmentedControl(
+            [("pages", "页面预览", "eye"), ("report", "质量体检", "check-circle")],
+            current="pages",
+            theme=self._tokens,
+            parent=self,
+        )
+        self._subtab_seg.current_changed.connect(self._on_subtab_changed)
+        root.addWidget(self._subtab_seg)
+
+        # Stacked sub-views
+        self._sub_stack = QStackedWidget(self)
+        self._pages_view = self._build_pages_view()
+        self._report_view = self._build_report_view()
+        self._sub_stack.addWidget(self._pages_view)   # index 0: pages
+        self._sub_stack.addWidget(self._report_view)  # index 1: report
+        root.addWidget(self._sub_stack, 1)
+
+        self.set_item(None)
+        self.apply_theme(self._tokens)
+
+    # ------------------------------------------------------------------
+    # Sub-view Builders
+    # ------------------------------------------------------------------
+
+    def _build_pages_view(self) -> QWidget:
+        host = QWidget(self)
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self._pages_state_stack = QStackedWidget(host)
+
+        # State 0: Empty / No selection
+        self._empty_preview = EmptyStateWidget(
+            "eye",
+            "选择文件预览",
+            "",
+            theme=self._tokens,
+            parent=host,
+        )
+        self._pages_state_stack.addWidget(self._empty_preview)  # 0
+
+        # State 1: Locked PDF prompt
+        self._locked_preview = EmptyStateWidget(
+            "lock",
+            "输入密码解锁",
+            "",
+            icon_tone="warn",
+            theme=self._tokens,
+            parent=host,
+        )
+        locked_btn = QPushButton("解锁", self._locked_preview)
+        locked_btn.setProperty("variant", "primary")
+        locked_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_locked_unlock = self._locked_preview.add_action(
+            locked_btn,
+            self._on_unlock_clicked,
+            variant="primary",
+            icon_name="unlock",
+        )
+        self._pages_state_stack.addWidget(self._locked_preview)  # 1
+
+        # State 2: Invalid / Error PDF
+        self._invalid_preview = EmptyStateWidget(
+            "x-circle",
+            "无法预览",
+            "",
+            icon_tone="err",
+            theme=self._tokens,
+            parent=host,
+        )
+        self._pages_state_stack.addWidget(self._invalid_preview)  # 2
+
+        # State 3: Active PDF Viewer + Thumbnail Strip
+        viewer = QWidget(host)
+        v_lay = QVBoxLayout(viewer)
+        v_lay.setContentsMargins(0, 0, 0, 0)
+        v_lay.setSpacing(8)
+
+        # Selection toolbar
+        sel_bar = QFrame(viewer)
+        sel_bar.setProperty("summaryStrip", True)
+        sb_lay = QHBoxLayout(sel_bar)
+        sb_lay.setContentsMargins(10, 5, 8, 5)
+        sb_lay.setSpacing(6)
+
+        self._sel_count_badge = StatusBadge("已选 0/0 页", tone="info", parent=sel_bar)
+        sb_lay.addWidget(self._sel_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        sb_lay.addStretch(1)
+
+        self._btn_sel_all = QPushButton("全选", sel_bar)
+        self._btn_sel_inv = QPushButton("反选", sel_bar)
+        self._btn_sel_clr = QPushButton("清除", sel_bar)
+        for btn, handler in (
+            (self._btn_sel_all, self._on_select_all),
+            (self._btn_sel_inv, self._on_invert_selection),
+            (self._btn_sel_clr, self._on_clear_selection),
+        ):
+            btn.setProperty("variant", "ghost")
+            btn.setProperty("compact", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(handler)
+            sb_lay.addWidget(btn)
+        v_lay.addWidget(sel_bar)
+
+        # Split area: left thumbnail QListView + right HD canvas
+        split_row = QHBoxLayout()
+        split_row.setContentsMargins(0, 0, 0, 0)
+        split_row.setSpacing(8)
+
+        self._thumb_model = PageThumbListModel(viewer)
+        self._thumb_list = PageThumbListView(
+            self._thumb_model,
+            theme=self._tokens,
+            thumb_requester=self._request_page_thumb,
+            parent=viewer,
+        )
+        self._thumb_list.page_toggled.connect(self._on_page_toggled)
+        self._thumb_list.page_activated.connect(self.jump_to_page)
+        split_row.addWidget(self._thumb_list, 0)
+
+        # Right canvas column
+        canvas_card = QFrame(viewer)
+        canvas_card.setProperty("card", True)
+        c_lay = QVBoxLayout(canvas_card)
+        c_lay.setContentsMargins(8, 6, 8, 8)
+        c_lay.setSpacing(6)
+
+        # Canvas toolbar (page nav + zoom controls)
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
+
+        self._btn_prev_page = IconButton("chevron-left", tooltip="上一页 (← / PgUp)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_prev_page.clicked.connect(lambda: self.jump_to_page(self._active_page - 1))
+        nav_row.addWidget(self._btn_prev_page, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._page_num_edit = QLineEdit("1", canvas_card)
+        self._page_num_edit.setObjectName("PreviewPageInput")
+        self._page_num_edit.setProperty("mono", True)
+        self._page_num_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._page_num_edit.setFixedSize(40, 26)
+        self._page_num_edit.returnPressed.connect(self._on_page_input_commit)
+        nav_row.addWidget(self._page_num_edit, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._page_total_lbl = QLabel("/ 1", canvas_card)
+        self._page_total_lbl.setProperty("role", "muted")
+        self._page_total_lbl.setProperty("mono", True)
+        self._page_total_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._page_total_lbl.setFixedHeight(26)
+        nav_row.addWidget(self._page_total_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_next_page = IconButton("chevron-right", tooltip="下一页 (→ / PgDn)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_next_page.clicked.connect(lambda: self.jump_to_page(self._active_page + 1))
+        nav_row.addWidget(self._btn_next_page, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        nav_row.addStretch(1)
+
+        self._btn_zoom_out = IconButton("zoom-out", tooltip="缩小 (Ctrl+-)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_zoom_out.clicked.connect(lambda: self._step_zoom(-0.2))
+        nav_row.addWidget(self._btn_zoom_out, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._zoom_lbl = QLabel("适应", canvas_card)
+        self._zoom_lbl.setProperty("role", "muted")
+        self._zoom_lbl.setProperty("mono", True)
+        self._zoom_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._zoom_lbl.setMinimumWidth(38)
+        self._zoom_lbl.setFixedHeight(26)
+        nav_row.addWidget(self._zoom_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_zoom_in = IconButton("zoom-in", tooltip="放大 (Ctrl++)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_zoom_in.clicked.connect(lambda: self._step_zoom(0.2))
+        nav_row.addWidget(self._btn_zoom_in, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_fit_width = IconButton("fit-width", tooltip="适应宽度 (Ctrl+0)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_fit_width.clicked.connect(self._set_fit_width)
+        nav_row.addWidget(self._btn_fit_width, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        c_lay.addLayout(nav_row)
+        c_lay.addWidget(Divider(Qt.Orientation.Horizontal, canvas_card))
+
+        # Canvas scroll area
+        self._canvas_scroll = QScrollArea(canvas_card)
+        self._canvas_scroll.setWidgetResizable(True)
+        self._canvas_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._canvas_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._canvas_scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._thumb_list.installEventFilter(self)
+        self._canvas_scroll.installEventFilter(self)
+        self._canvas_scroll.viewport().installEventFilter(self)
+
+        self._canvas_holder = QWidget(self._canvas_scroll)
+        holder_lay = QVBoxLayout(self._canvas_holder)
+        holder_lay.setContentsMargins(8, 8, 8, 8)
+        holder_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._canvas_label = QLabel("正在渲染页面...", self._canvas_holder)
+        self._canvas_label.setObjectName("PdfCanvasLabel")
+        self._canvas_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._canvas_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        holder_lay.addWidget(self._canvas_label, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._canvas_scroll.setWidget(self._canvas_holder)
+        c_lay.addWidget(self._canvas_scroll, 1)
+
+        split_row.addWidget(canvas_card, 1)
+        v_lay.addLayout(split_row, 1)
+
+        self._pages_state_stack.addWidget(viewer)  # 3
+        lay.addWidget(self._pages_state_stack, 1)
+        return host
+
+    def _build_report_view(self) -> QWidget:
+        host = QWidget(self)
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self._report_state_stack = QStackedWidget(host)
+
+        self._empty_report = EmptyStateWidget(
+            "check-circle",
+            "暂无报告",
+            "",
+            theme=self._tokens,
+            parent=host,
+        )
+        self._report_state_stack.addWidget(self._empty_report)  # 0
+
+        # Active report scrollable body
+        scroll = QScrollArea(host)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        body_w = QWidget(scroll)
+        body = QVBoxLayout(body_w)
+        body.setContentsMargins(2, 2, 2, 6)
+        body.setSpacing(10)
+
+        # Header summary card
+        self._rep_header_card = QFrame(body_w)
+        self._rep_header_card.setProperty("card", True)
+        rh_lay = QVBoxLayout(self._rep_header_card)
