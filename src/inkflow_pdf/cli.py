@@ -3,8 +3,9 @@
 Usage:
     editool convert <paths...> [-o <dir>] [--mode flowing|exact]
         [--preset general|academic|table|scan] [--pages 1-5]
-        [--ocr auto|force|off] [--body-only] [--keep-toc-in-body]
-        [--password <pw>] [--json-report <file>]
+        [--ocr auto|force|off] [--ocr-engine auto|ocr_hub|local]
+        [--ocr-hub-url <url>] [--ocr-hub-key <key>] [--ocr-hub-model accurate|fast]
+        [--body-only] [--keep-toc-in-body] [--password <pw>] [--json-report <file>]
 
 Exit codes:
     0 — All files converted successfully (or skipped by conflict policy).
@@ -33,16 +34,19 @@ from inkflow_pdf.core.models import (
     ErrorCode,
     HeaderFooterMode,
     OCRMode,
+    OCRProvider,
     PresetId,
     QueueItemStatus,
+    VALID_OCR_HUB_MODELS,
     error_message_zh,
+    normalize_ocr_hub_model,
 )
 from inkflow_pdf.core.page_range import PageRangeError, parse_page_range
 from inkflow_pdf.core.presets import apply_preset
 from inkflow_pdf.ipc.worker_manager import WorkerManager
 
 APP_NAME = "EdiTool"
-APP_SUBTITLE = "本地离线 PDF 转 Word 工作台"
+APP_SUBTITLE = "PDF 转 Word"
 
 EXIT_OK = 0
 EXIT_PARTIAL_OR_FAIL = 1
@@ -52,7 +56,7 @@ EXIT_BAD_ARGS = 2
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="editool",
-        description=f"{APP_NAME} v{__version__} — {APP_SUBTITLE}（命令行工具）",
+        description=f"{APP_NAME} v{__version__} — {APP_SUBTITLE}",
     )
     parser.add_argument(
         "--version",
@@ -64,81 +68,107 @@ def _build_parser() -> argparse.ArgumentParser:
 
     conv = subparsers.add_parser(
         "convert",
-        help="将一个或多个 PDF 文件转换为 .docx 文档",
+        help="将 PDF 转换为 .docx 文档",
     )
     conv.add_argument(
         "paths",
         nargs="+",
-        help="输入 PDF 文件路径（支持多个路径或通配符）",
+        help="输入 PDF 路径（文件、目录或通配符）",
     )
     conv.add_argument(
         "-o",
         "--output",
         dest="output_dir",
         default="",
-        help="输出目录（默认与源 PDF 同目录）",
+        help="输出目录（默认与源文件同目录）",
     )
     conv.add_argument(
         "--mode",
         choices=[m.value for m in ConvertMode],
         default=None,
-        help="转换模式: flowing（重排流式）或 exact（精确版面）",
+        help="转换模式: flowing / exact",
     )
     conv.add_argument(
         "--preset",
         choices=[p.value for p in PresetId],
         default=PresetId.GENERAL.value,
-        help="场景预设: general / academic / table / scan（默认 general）",
+        help="场景预设: general / academic / table / scan",
     )
     conv.add_argument(
         "--pages",
         default="",
-        help="页码范围，例如 '1-5, 8, 12-15'（默认全部页）",
+        help="页码范围，如 '1-5, 8'",
     )
     conv.add_argument(
         "--ocr",
         choices=[o.value for o in OCRMode],
         default=None,
-        help="离线 OCR 策略: auto / force / off",
+        help="OCR 触发策略: auto / force / off",
+    )
+    conv.add_argument(
+        "--ocr-engine",
+        dest="ocr_engine",
+        choices=[p.value for p in OCRProvider],
+        default=None,
+        help="OCR 识别引擎: auto / ocr_hub / local",
+    )
+    conv.add_argument(
+        "--ocr-hub-url",
+        dest="ocr_hub_url",
+        default=None,
+        help="OCR Hub 服务地址（如 127.0.0.1:18620）",
+    )
+    conv.add_argument(
+        "--ocr-hub-key",
+        dest="ocr_hub_key",
+        default=None,
+        help="OCR Hub 访问密钥",
+    )
+    conv.add_argument(
+        "--ocr-hub-model",
+        dest="ocr_hub_model",
+        choices=list(VALID_OCR_HUB_MODELS),
+        default=None,
+        help="OCR Hub 识别精度: accurate / fast",
     )
     conv.add_argument(
         "--hf",
         choices=[h.value for h in HeaderFooterMode],
         default=None,
-        help="页眉页脚策略: native / ignore / keep_body",
+        help="页眉页脚: native / ignore / keep_body",
     )
     conv.add_argument(
         "--conflict",
         choices=[c.value for c in ConflictPolicy],
         default=ConflictPolicy.AUTO_RENAME.value,
-        help="重名处理策略: auto_rename / overwrite / skip（默认 auto_rename）",
+        help="重名策略: auto_rename / overwrite / skip",
     )
     conv.add_argument(
         "--body-only",
         action="store_true",
-        help="专注正文模式：自动过滤封面、版权页、扉页、致谢/前言、空白页与书脊护封等非正文页",
+        help="专注正文",
     )
     conv.add_argument(
         "--keep-toc-in-body",
         action="store_true",
-        help="配合 --body-only 使用：保留目录页并以 Word 制表位高保真排版",
+        help="专注正文时保留目录页",
     )
     conv.add_argument(
         "--password",
         default="",
-        help="加密 PDF 打开密码（仅驻留内存，绝不落盘）",
+        help="加密 PDF 打开密码",
     )
     conv.add_argument(
         "--json-report",
         dest="json_report",
         default="",
-        help="将批量转换结果摘要与详细指标输出为 JSON 文件",
+        help="输出 JSON 报告文件路径",
     )
     conv.add_argument(
         "-q",
         "--quiet",
         action="store_true",
-        help="静默模式，仅输出错误与最终摘要",
+        help="静默模式",
     )
     return parser
 
@@ -229,6 +259,14 @@ def run_cli(
         options.mode = ConvertMode(args.mode)
     if args.ocr is not None:
         options.ocr_mode = OCRMode(args.ocr)
+    if args.ocr_engine is not None:
+        options.ocr_provider = OCRProvider(args.ocr_engine)
+    if args.ocr_hub_url is not None:
+        options.ocr_hub_url = str(args.ocr_hub_url).strip()
+    if args.ocr_hub_key is not None:
+        options.ocr_hub_key = str(args.ocr_hub_key)
+    if args.ocr_hub_model is not None:
+        options.ocr_hub_model = normalize_ocr_hub_model(args.ocr_hub_model)
     if args.hf is not None:
         options.hf_mode = HeaderFooterMode(args.hf)
     options.conflict_policy = ConflictPolicy(args.conflict)
