@@ -15,6 +15,7 @@ from .base import (
 
 __all__ = [
     "AutoFallbackOCRBackend",
+    "DEFAULT_OCR_HUB_URL",
     "NullOCRBackend",
     "OCRBackend",
     "OCRHubBackend",
@@ -22,6 +23,7 @@ __all__ = [
     "OCRLine",
     "OCRPageResult",
     "OCRWord",
+    "OFFICIAL_OCR_HUB_URL",
     "WinRTOCRBackend",
     "clear_ocr_hub_probe_cache",
     "get_default_ocr_backend",
@@ -39,7 +41,9 @@ def __getattr__(name: str) -> Any:
         return getattr(winrt_ocr, name)
     if name in (
         "AutoFallbackOCRBackend",
+        "DEFAULT_OCR_HUB_URL",
         "OCRHubBackend",
+        "OFFICIAL_OCR_HUB_URL",
         "clear_ocr_hub_probe_cache",
         "parse_ocr_hub_endpoint",
         "probe_ocr_hub",
