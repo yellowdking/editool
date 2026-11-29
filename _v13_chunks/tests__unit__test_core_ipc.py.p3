@@ -272,7 +272,7 @@ def test_v130_rthook_stub_crypto_pdfplumber_table_extract() -> None:
 
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             tables = pdf.pages[0].extract_tables()
-            assert len(tables) == 1, f"Expected 1 table, got {{tables}}"`
+            assert len(tables) == 1, f"Expected 1 table, got {{tables}}"
             assert tables[0][0] == ["HeaderA", "HeaderB"]
             assert tables[0][1] == ["Val1", "Val2"]
         assert "_cffi_backend" not in sys.modules
