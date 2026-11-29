@@ -1,0 +1,802 @@
+        assert DARK_TOKENS.bg_surface in menu_dark.styleSheet()
+        dark_acts = {a.data(): a for a in menu_dark.actions() if a.data()}
+        assert dark_acts["open_word"].isEnabled() is True
+        assert dark_acts["move_up"].isEnabled() is False  # top row cannot move up
+        dark_acts["copy_path"].trigger()
+        assert QApplication.clipboard().text() == str(out_docx)
+        dark_acts["reveal"].trigger()
+        assert revealed_paths[-1] == str(out_docx)
+
+        # Queue keyboard reordering: Alt+Up / Alt+Down on QueueListView
+        wb.select_item(ids[1])
+        wb.queue_view.setFocus()
+        _pump()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier)
+        _pump()
+        assert [it.item_id for it in wb.get_items()] == [ids[1], ids[0], ids[2]]
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        _pump()
+        assert [it.item_id for it in wb.get_items()] == [ids[0], ids[1], ids[2]]
+
+        # Input focus guard: pressing Delete / Backspace / Alt+Up inside PerFilePageRangeEdit
+        # MUST edit text and NEVER delete or reorder queue items!
+        wb.select_item(ids[1])
+        wb.quick_bar.page_range_edit.setFocus()
+        wb.quick_bar.page_range_edit.setText("1-2")
+        _pump()
+        QTest.keyClick(wb.quick_bar.page_range_edit, Qt.Key.Key_Backspace)
+        QTest.keyClick(
+            wb.quick_bar.page_range_edit, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier
+        )
+        _pump()
+        assert len(wb.get_items()) == 3
+        assert [it.item_id for it in wb.get_items()] == [ids[0], ids[1], ids[2]]
+
+        # Return key default actions: DONE -> open_word, READY -> preview, LOCKED -> unlock
+        wb.select_item(ids[0])
+        wb.queue_view.setFocus()
+        _pump()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Return)
+        assert opened_outputs[-1] == str(out_docx)
+
+        wb.set_right_tab("config")
+        wb.select_item(ids[1])
+        wb.queue_view.setFocus()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Return)
+        assert wb.current_right_tab() == "preview"
+
+        # Wrong password clears stale password on QueueItemState; Return triggers unlock dialog
+        wb.submit_password(ids[2], "wrong-pw")
+        assert wb.get_item(ids[2]).password == "wrong-pw"
+        wb.update_item_preflight(
+            ids[2],
+            FilePreflight(
+                file_path=str(p3),
+                doc_kind=DocKind.ENCRYPTED,
+                is_encrypted=True,
+                needs_password=True,
+                password_accepted=False,
+                error_code=ErrorCode.ERR_WRONG_PASSWORD,
+            ),
+        )
+        assert wb.get_item(ids[2]).password == ""
+        wb.select_item(ids[2])
+        wb.queue_view.setFocus()
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Return)
+        assert unlock_dialogs == [(ids[2], str(p3))]
+
+        # Delete key removes selected item and emits items_removed([ids[2]])
+        QTest.keyClick(wb.queue_view, Qt.Key.Key_Delete)
+        _pump()
+        assert wb.get_item(ids[2]) is None
+        assert removed_batches[-1] == [ids[2]]
+
+        # Dynamic Clear-Failed button appears when item fails, and removes all abnormal items
+        wb.update_item_done(
+            ids[1],
+            ConvertReport(
+                task_id=ids[1],
+                source_path=str(p2),
+                status=QueueItemStatus.FAILED,
+                error_code=ErrorCode.ERR_INVALID_PDF,
+                error_message="损坏样本",
+            ),
+        )
+        _pump()
+        assert wb.clear_failed_button.isVisible() is True
+        wb.clear_failed_button.click()
+        _pump()
+        assert wb.get_item(ids[1]) is None
+        assert removed_batches[-1] == [ids[1]]
+        assert wb.clear_failed_button.isVisible() is False
+    finally:
+        wb.close()
+        svc.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 8. After-Convert Action Sync, Copy Report Summary, Apply Preset & Smooth Preview
+# ---------------------------------------------------------------------------
+
+
+def test_after_convert_sync_report_copy_apply_preset_and_preview_ux(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    pdf = _create_pdf(tmp_path / "ux_preview.pdf", num_pages=6)
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    wb.activateWindow()
+    _pump()
+
+    try:
+        # 1. ConfigPanel QSS integer px check & after_convert_action bidirectional sync
+        for card in wb.config_panel._mode_cards.values():
+            assert "11.5px" not in card._sub_lbl.styleSheet()
+            assert "12px" in card._sub_lbl.styleSheet()
+            assert card._sub_lbl.isHidden() is True
+            assert card._badge is None
+
+        after_events: list[str] = []
+        wb.after_convert_action_changed.connect(after_events.append)
+        assert wb.after_convert_action() == "none"
+
+        combo = wb.config_panel.after_convert_combo
+        idx_single = combo.findData("open_word_single")
+        assert idx_single >= 0
+        combo.setCurrentIndex(idx_single)
+        assert after_events == ["open_word_single"]
+        assert wb.after_convert_action() == "open_word_single"
+
+        # Programmatic sync from SettingsPage/MainWindow does not re-emit loop
+        wb.set_after_convert_action("open_dir")
+        assert wb.after_convert_action() == "open_dir"
+        assert combo.currentData() == "open_dir"
+        assert after_events == ["open_word_single"]
+
+        # 2. Preflight state: Copy report summary + One-click apply recommended preset
+        ids = wb.add_files([str(pdf)])
+        wb.update_item_preflight(
+            ids[0],
+            FilePreflight(
+                file_path=str(pdf),
+                file_name="ux_preview.pdf",
+                page_count=6,
+                doc_kind=DocKind.SCANNED,
+                scanned_pages=6,
+                recommended_preset=PresetId.SCAN,
+                warnings=["第 2 页为低对比度扫描页"],
+            ),
+        )
+        wb.select_item(ids[0])
+        wb.set_right_tab("preview")
+        wb.preview_panel.set_subtab("report")
+        _pump()
+
+        toasts: list[tuple[str, str]] = []
+        wb.toast_requested.connect(lambda m, t: toasts.append((m, t)))
+
+        assert wb.preview_panel.copy_report_button.isVisible() is True
+        assert wb.preview_panel.apply_preset_button.isVisible() is True
+
+        # Copy preflight report summary
+        wb.preview_panel.copy_report_button.click()
+        pf_clip = QApplication.clipboard().text()
+        assert "ux_preview.pdf" in pf_clip
+        assert "扫描件 OCR" in pf_clip
+        assert "第 2 页为低对比度扫描页" in pf_clip
+        assert any("已复制质量体检摘要" in m for m, _ in toasts)
+
+        # Click "一键套用推荐预设" -> switches ConfigPanel to PresetId.SCAN!
+        assert wb.get_global_options().preset == PresetId.GENERAL
+        wb.preview_panel.apply_preset_button.click()
+        _pump()
+        assert wb.get_global_options().preset == PresetId.SCAN
+        assert wb.get_global_options().ocr_mode == OCRMode.FORCE
+
+        # Failed state report copy
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(pdf),
+                status=QueueItemStatus.FAILED,
+                error_code=ErrorCode.ERR_WORKER_CRASH,
+                error_message="模拟子进程异常中断",
+                elapsed_sec=0.5,
+            ),
+        )
+        _pump()
+        assert wb.preview_panel.apply_preset_button.isVisible() is False
+        wb.preview_panel.copy_report_button.click()
+        fail_clip = QApplication.clipboard().text()
+        assert "转换失败" in fail_clip and "模拟子进程异常中断" in fail_clip
+
+        # Completed state report copy
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(pdf),
+                output_path=str(tmp_path / "ux_preview.docx"),
+                status=QueueItemStatus.DONE,
+                total_pages=6,
+                converted_pages=6,
+                tables_detected=4,
+                tables_merged=1,
+                ocr_pages=6,
+                elapsed_sec=3.2,
+                warnings=["第 5 页倾斜已自动校正"],
+            ),
+        )
+        _pump()
+        wb.preview_panel.copy_report_button.click()
+        done_clip = QApplication.clipboard().text()
+        assert "转换完成" in done_clip
+        assert "表格 4 个" in done_clip
+        assert "第 5 页倾斜已自动校正" in done_clip
+
+        # 3. Preview canvas: rapid page flip cancels previous CANVAS request & prefetches page+1
+        wb.preview_panel.set_subtab("pages")
+        _pump()
+
+        cancelled_reqs: list[str] = []
+        requested_calls: list[tuple[int, PreviewKind, Any]] = []
+        orig_cancel = svc.cancel_request
+        orig_request = svc.request_page
+
+        def _spy_cancel(req_id: str) -> bool:
+            cancelled_reqs.append(req_id)
+            return orig_cancel(req_id)
+
+        def _spy_request(
+            file_path: str | Path,
+            page_index: int = 0,
+            *,
+            kind: PreviewKind = PreviewKind.QUEUE_THUMB,
+            max_edge: Any = None,
+            password: str = "",
+            priority: Any = None,
+        ) -> str:
+            requested_calls.append((int(page_index), kind, priority))
+            return orig_request(
+                file_path,
+                page_index,
+                kind=kind,
+                max_edge=max_edge,
+                password=password,
+                priority=priority,
+            )
+
+        svc.cancel_request = _spy_cancel  # type: ignore[method-assign]
+        svc.request_page = _spy_request  # type: ignore[method-assign]
+        try:
+            svc.clear_cache()
+            wb.preview_panel.jump_to_page(2)
+            first_req_id = wb.preview_panel._active_canvas_req_id
+            assert first_req_id != ""
+            # Rapidly flip to page 4 before page 2 finishes
+            wb.preview_panel.jump_to_page(4)
+            assert first_req_id in cancelled_reqs
+
+            # Wait for page 4 (index 3) to render -> verifies low-priority prefetch of page 5 (index 4)!
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                _pump(25)
+                if any(
+                    p_idx == 4 and k == PreviewKind.CANVAS and prio == 25
+                    for p_idx, k, prio in requested_calls
+                ):
+                    break
+            assert any(
+                p_idx == 4 and k == PreviewKind.CANVAS and prio == 25
+                for p_idx, k, prio in requested_calls
+            )
+        finally:
+            svc.cancel_request = orig_cancel  # type: ignore[method-assign]
+            svc.request_page = orig_request  # type: ignore[method-assign]
+
+        # 4. 50ms resizeEvent debounce coalescing check
+        img = svc.render_page_sync(pdf, 0, kind=PreviewKind.CANVAS)
+        wb.preview_panel.jump_to_page(1)
+        wb.preview_panel.inject_rendered_pages(canvas_page_index=0, canvas_image=img)
+        wb.preview_panel._set_fit_width()
+
+        scale_calls = 0
+        orig_apply_pm = wb.preview_panel._apply_canvas_pixmap
+
+        def _counted_apply() -> None:
+            nonlocal scale_calls
+            scale_calls += 1
+            orig_apply_pm()
+
+        wb.preview_panel._apply_canvas_pixmap = _counted_apply  # type: ignore[method-assign]
+        try:
+            for w_step in (460, 480, 500, 520, 540):
+                wb.preview_panel.resize(w_step, 680)
+            # Immediately after burst, timer is active and 0 synchronous re-scales ran!
+            assert wb.preview_panel.resize_debounce_timer.interval() == 50
+            assert wb.preview_panel.resize_debounce_timer.isActive() is True
+            assert scale_calls == 0
+            # Wait > 50ms for single coalesced rescale
+            time.sleep(0.08)
+            _pump(40)
+            assert scale_calls == 1
+        finally:
+            wb.preview_panel._apply_canvas_pixmap = orig_apply_pm  # type: ignore[method-assign]
+
+        # 5. Keyboard navigation, Ctrl++/Ctrl+-/Ctrl+0, Ctrl+Wheel zoom, and page-input focus guard
+        wb.preview_panel.jump_to_page(2)
+        wb.preview_panel.setFocus()
+        _pump()
+
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_Right)
+        assert wb.preview_panel.active_page == 3
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_PageDown)
+        assert wb.preview_panel.active_page == 4
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_Left)
+        assert wb.preview_panel.active_page == 3
+        QTest.keyClick(wb.preview_panel, Qt.Key.Key_PageUp)
+        assert wb.preview_panel.active_page == 2
+
+        # Focus guard on PreviewPageInput: Left/Right moves cursor, NEVER flips pages!
+        wb.preview_panel._page_num_edit.setFocus()
+        _pump()
+        QTest.keyClick(wb.preview_panel._page_num_edit, Qt.Key.Key_Right)
+        QTest.keyClick(wb.preview_panel._page_num_edit, Qt.Key.Key_Left)
+        assert wb.preview_panel.active_page == 2
+
+        # Return focus to canvas scroll & test Ctrl++/Ctrl+-/Ctrl+0 + Ctrl+Wheel
+        wb.preview_panel._canvas_scroll.setFocus()
+        _pump()
+        QTest.keyClick(wb.preview_panel._canvas_scroll, Qt.Key.Key_Equal, Qt.KeyboardModifier.ControlModifier)
+        assert wb.preview_panel.is_fit_width is False
+        assert wb.preview_panel.zoom_factor == pytest.approx(1.2)
+
+        QTest.keyClick(wb.preview_panel._canvas_scroll, Qt.Key.Key_Minus, Qt.KeyboardModifier.ControlModifier)
+        assert wb.preview_panel.zoom_factor == pytest.approx(1.0)
+
+        wheel_up = QWheelEvent(
+            QPointF(100, 100),
+            QPointF(100, 100),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.ControlModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QCoreApplication.sendEvent(wb.preview_panel._canvas_scroll.viewport(), wheel_up)
+        assert wb.preview_panel.zoom_factor == pytest.approx(1.1)
+
+        QTest.keyClick(wb.preview_panel._canvas_scroll, Qt.Key.Key_0, Qt.KeyboardModifier.ControlModifier)
+        assert wb.preview_panel.is_fit_width is True
+    finally:
+        wb.close()
+        svc.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 9. V1.2 Book Body-Only Toggle, Preflight Recommendation & Skipped Summary
+# ---------------------------------------------------------------------------
+
+
+def test_v12_body_only_toggle_book_recommendation_and_skipped_summary(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from inkflow_pdf.core.config import ConfigManager
+    from inkflow_pdf.core.history import HistoryStore
+
+    pdf = _create_pdf(tmp_path / "scanned_book_sample.pdf", num_pages=6)
+    cfg_mgr = ConfigManager(tmp_path / "v12_ui_cfg.json")
+    hist_store = HistoryStore(tmp_path / "v12_ui_hist.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, config_manager=cfg_mgr, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    _pump()
+
+    try:
+        cfg_panel = wb.config_panel
+        prev_panel = wb.preview_panel
+
+        # 1. Defaults: body_only=False, body_only_keep_toc=False, child row hidden & disabled
+        init_opts = wb.get_global_options()
+        assert bool(getattr(init_opts, "body_only", False)) is False
+        assert bool(getattr(init_opts, "body_only_keep_toc", False)) is False
+        assert cfg_panel.body_only_checkbox.isChecked() is False
+        assert cfg_panel.body_only_sub_row.isVisible() is False
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is False
+        assert cfg_panel.body_only_checkbox.text() == "专注正文"
+        assert cfg_panel.body_only_keep_toc_checkbox.text() == "保留目录页"
+
+        # 2. Bidirectional set_options / get_options & linked sub-switch visibility
+        emitted_opts: list[ConvertOptions] = []
+        wb.options_changed.connect(emitted_opts.append)
+
+        cfg_panel.body_only_checkbox.click()
+        _pump()
+        assert cfg_panel.body_only_sub_row.isVisible() is True
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is True
+        assert bool(getattr(wb.get_global_options(), "body_only", False)) is True
+        assert bool(getattr(wb.get_global_options(), "body_only_keep_toc", False)) is False
+        assert len(emitted_opts) == 1
+        assert bool(getattr(emitted_opts[-1], "body_only", False)) is True
+
+        # Check child checkbox width / zero horizontal clipping
+        for chk in (cfg_panel.body_only_checkbox, cfg_panel.body_only_keep_toc_checkbox):
+            assert chk.width() >= chk.sizeHint().width() - 2, (
+                f"Checkbox {chk.text()!r} clipped: width={chk.width()} < hint={chk.sizeHint().width()}"
+            )
+
+        cfg_panel.body_only_keep_toc_checkbox.click()
+        _pump()
+        assert bool(getattr(wb.get_global_options(), "body_only_keep_toc", False)) is True
+        assert len(emitted_opts) == 2
+
+        # Preset switches preserve body_only & body_only_keep_toc
+        cfg_panel.select_preset(PresetId.SCAN, emit=True)
+        _pump()
+        after_preset = wb.get_global_options()
+        assert after_preset.preset == PresetId.SCAN
+        assert bool(getattr(after_preset, "body_only", False)) is True
+        assert bool(getattr(after_preset, "body_only_keep_toc", False)) is True
+
+        # Reset back to False via set_global_options (no signal emission)
+        count_before = len(emitted_opts)
+        reset_opts = ConvertOptions()
+        setattr(reset_opts, "body_only", False)
+        setattr(reset_opts, "body_only_keep_toc", False)
+        wb.set_global_options(reset_opts)
+        _pump()
+        assert len(emitted_opts) == count_before
+        assert cfg_panel.body_only_checkbox.isChecked() is False
+        assert cfg_panel.body_only_sub_row.isVisible() is False
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is False
+
+        # 3. Preflight looks_like_book=False -> recommendation banner hidden
+        ids = wb.add_files([str(pdf)])
+        pf_normal = FilePreflight(
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            page_count=6,
+            doc_kind=DocKind.SCANNED,
+            scanned_pages=6,
+            recommended_preset=PresetId.SCAN,
+        )
+        setattr(pf_normal, "looks_like_book", False)
+        wb.update_item_preflight(ids[0], pf_normal)
+        wb.select_item(ids[0])
+        wb.set_right_tab("preview")
+        prev_panel.set_subtab("report")
+        _pump()
+        assert prev_panel.book_recommend_banner.isVisible() is False
+
+        # 4. Preflight looks_like_book=True & body_only=False -> gentle recommendation visible
+        pf_book = FilePreflight(
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            page_count=120,
+            doc_kind=DocKind.SCANNED,
+            scanned_pages=120,
+            recommended_preset=PresetId.SCAN,
+        )
+        setattr(pf_book, "looks_like_book", True)
+        wb.update_item_preflight(ids[0], pf_book)
+        _pump()
+        assert prev_panel.book_recommend_banner.isVisible() is True
+        assert prev_panel.enable_body_only_button.isVisible() is True
+        assert prev_panel._book_rec_lbl.text() == "检测到书籍版式"
+        assert prev_panel.enable_body_only_button.text() == "开启专注正文"
+
+        # Click "一键开启专注正文" -> enables ConfigPanel, persists to ConfigManager, hides banner
+        toasts: list[tuple[str, str]] = []
+        wb.toast_requested.connect(lambda m, t: toasts.append((m, t)))
+        count_before = len(emitted_opts)
+        prev_panel.enable_body_only_button.click()
+        _pump()
+        assert cfg_panel.body_only_checkbox.isChecked() is True
+        assert cfg_panel.body_only_sub_row.isVisibleTo(cfg_panel) is True
+        assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is True
+        assert bool(getattr(wb.get_global_options(), "body_only", False)) is True
+        assert len(emitted_opts) == count_before + 1
+        assert prev_panel.book_recommend_banner.isVisible() is False
+        assert any("专注正文" in m for m, _ in toasts)
+
+        # Persisted in ConfigManager if AppConfig supports body_only
+        reloaded = cfg_mgr.load()
+        if hasattr(reloaded, "body_only"):
+            assert reloaded.body_only is True
+
+        # Enable keep_toc and start conversion -> QueueTaskSpec carries both flags!
+        cfg_panel.body_only_keep_toc_checkbox.click()
+        _pump()
+        batches: list[list[QueueTaskSpec]] = []
+        wb.start_requested.connect(batches.append)
+        wb.request_start_conversion()
+        _pump()
+        assert len(batches) == 1
+        spec_opts = batches[0][0].options
+        assert spec_opts is not None
+        assert bool(getattr(spec_opts, "body_only", False)) is True
+        assert bool(getattr(spec_opts, "body_only_keep_toc", False)) is True
+
+        # 5. Completed quality report with skipped_non_body_pages == 0 vs > 0
+        rep_zero = ConvertReport(
+            task_id=ids[0],
+            source_path=str(pdf),
+            output_path=str(tmp_path / "scanned_book_sample.docx"),
+            status=QueueItemStatus.DONE,
+            total_pages=120,
+            converted_pages=120,
+            ocr_pages=120,
+            elapsed_sec=12.5,
+        )
+        setattr(rep_zero, "skipped_non_body_pages", 0)
+        wb.update_item_done(ids[0], rep_zero)
+        _pump()
+        assert prev_panel.skipped_non_body_tile.isVisible() is False
+        assert "已过滤非正文页" not in prev_panel.build_report_summary_text()
+
+        rep_skipped = ConvertReport(
+            task_id=ids[0],
+            source_path=str(pdf),
+            output_path=str(tmp_path / "scanned_book_sample.docx"),
+            status=QueueItemStatus.DONE,
+            total_pages=120,
+            converted_pages=106,
+            ocr_pages=106,
+            elapsed_sec=11.2,
+        )
+        setattr(rep_skipped, "skipped_non_body_pages", 14)
+        wb.update_item_done(ids[0], rep_skipped)
+        _pump()
+        assert prev_panel.skipped_non_body_tile.isVisible() is True
+        assert "14 页" in prev_panel.skipped_non_body_tile._val_lbl.text()
+        assert "已过滤非正文页：14 页" in prev_panel._rep_meta_lbl.text()
+        tile_qss = prev_panel.skipped_non_body_tile.styleSheet()
+        assert "QFrame#ReportSkippedNonBodyTile" in tile_qss
+        assert LIGHT_TOKENS.bg_elevated in tile_qss
+        assert LIGHT_TOKENS.border in tile_qss
+
+        prev_panel.copy_report_button.click()
+        clip_txt = QApplication.clipboard().text()
+        assert "已过滤非正文页：14 页" in clip_txt
+    finally:
+        wb.close()
+        svc.shutdown()
+
+    # 6. Dual-theme 1200x760 & 960x640 zero-clipping audit with new V1.2 controls visible
+    shell_svc = PreviewService()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        preview_service=shell_svc,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    try:
+        win.show()
+        wpage = win.workbench_page
+        pf_book2 = FilePreflight(
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            page_count=120,
+            doc_kind=DocKind.SCANNED,
+            scanned_pages=120,
+            recommended_preset=PresetId.SCAN,
+        )
+        setattr(pf_book2, "looks_like_book", True)
+        book_item = QueueItemState(
+            item_id="v12-book-1",
+            file_path=str(pdf),
+            file_name="scanned_book_sample.pdf",
+            file_size=1_234_567,
+            page_count=120,
+            status=QueueItemStatus.READY,
+            preflight=pf_book2,
+        )
+        wpage.queue_model.add_items([book_item])
+        wpage._sync_view_state()
+        wpage.select_item("v12-book-1")
+
+        for theme_mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(theme_mode, force_emit=True)
+            for width, height in ((1200, 760), (960, 640)):
+                win.resize(width, height)
+                # Config tab with body_only=True (both main + child checkboxes visible)
+                wpage.config_panel.set_body_only(True, keep_toc=True, emit=False)
+                wpage.set_right_tab("config")
+                _pump(35)
+                tag = f"v12_{theme_mode.value}_{width}x{height}_config"
+                assert audit_layout_clipping(win, scene_label=tag) == []
+                _assert_no_clipped_controls(wpage, tag)
+                _assert_quickbar_zero_overlap(wpage, tag)
+                for chk in (
+                    wpage.config_panel.body_only_checkbox,
+                    wpage.config_panel.body_only_keep_toc_checkbox,
+                ):
+                    assert chk.width() >= chk.sizeHint().width() - 2, (
+                        f"[{tag}] Checkbox clipped: {chk.text()!r} w={chk.width()} < hint={chk.sizeHint().width()}"
+                    )
+
+                # Preview report tab with looks_like_book recommendation banner visible
+                wpage.config_panel.set_body_only(False, emit=True)
+                wpage.set_right_tab("preview")
+                wpage.preview_panel.set_subtab("report")
+                _pump(35)
+                tag_rec = f"v12_{theme_mode.value}_{width}x{height}_book_rec"
+                assert wpage.preview_panel.book_recommend_banner.isVisible() is True
+                assert audit_layout_clipping(win, scene_label=tag_rec) == []
+                _assert_no_clipped_controls(wpage, tag_rec)
+                _assert_quickbar_zero_overlap(wpage, tag_rec)
+    finally:
+        win.close()
+        win.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 10. V1.3 Minimalist UI Copy Audit, Zero WA_NativeWindow & OCR Hub Passthrough
+# ---------------------------------------------------------------------------
+
+
+def _collect_visible_ui_strings(root: QWidget) -> list[str]:
+    """Collect text, placeholderText, and combo item texts across child widgets."""
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+
+    texts: list[str] = []
+    for w in [root, *root.findChildren(QWidget)]:
+        if isinstance(w, (QLabel, QAbstractButton)):
+            txt = w.text()
+            if txt:
+                texts.append(txt)
+        elif isinstance(w, QLineEdit):
+            for s in (w.text(), w.placeholderText()):
+                if s:
+                    texts.append(s)
+        elif isinstance(w, QComboBox):
+            for i in range(w.count()):
+                it_txt = w.itemText(i)
+                if it_txt:
+                    texts.append(it_txt)
+        tip = w.toolTip()
+        if tip:
+            texts.append(tip)
+    return texts
+
+
+def test_v13_minimal_copy_compliance_and_ocr_hub_options_passthrough(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    import inkflow_pdf.core.models as models_mod
+    from inkflow_pdf.ui.pages.workbench_page import _PasswordPromptDialog
+
+    pdf = _create_pdf(tmp_path / "v13_sample.pdf", num_pages=5)
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    _pump()
+
+    banned_tokens = (
+        "WinRT",
+        "OHP-v1",
+        "PP-OCR",
+        "ONNX",
+        "不离本机",
+        "绝不落盘",
+        "驻留内存",
+        "安全停止",
+        "一键开启",
+        "默认推荐",
+    )
+
+    try:
+        # 1. DropZone minimal copy & zero feature propaganda pills
+        dz = wb.drop_zone
+        assert dz._title_label.text() == "拖入 PDF 或文件夹"
+        assert dz.select_files_button.text() == "选择文件"
+        assert dz.select_folder_button.text() == "选择文件夹"
+        assert not hasattr(dz, "_subtitle_label")
+        assert dz.findChildren(QWidget, "DropFeaturePill") == []
+
+        # 2. ConfigPanel minimal labels, CTA states, and hidden mode subtitles/badges
+        cp = wb.config_panel
+        assert cp._mode_cards[ConvertMode.FLOWING]._title_lbl.text() == "流式文档"
+        assert cp._mode_cards[ConvertMode.EXACT]._title_lbl.text() == "精准版面"
+        for card in cp._mode_cards.values():
+            assert card._sub_lbl.isHidden() is True
+            assert card._badge is None
+        assert not hasattr(cp, "_preset_desc_lbl")
+        assert cp.body_only_checkbox.text() == "专注正文"
+        assert cp.body_only_keep_toc_checkbox.text() == "保留目录页"
+        assert [cp._ocr_combo.itemText(i) for i in range(cp._ocr_combo.count())] == [
+            "自动",
+            "强制",
+            "关闭",
+        ]
+        assert [
+            cp._chk_keep_images.text(),
+            cp._chk_remove_watermarks.text(),
+            cp._chk_enhance_tables.text(),
+            cp._chk_merge_tables.text(),
+            cp._chk_multi_column.text(),
+        ] == ["保留图片", "去除水印", "表格增强", "跨页表合并", "多栏顺序"]
+        assert cp.cta_button.text() == "开始转换"
+
+        # 3. PreviewPanel empty states, OCR tile without engine name, and Force OCR button
+        pp = wb.preview_panel
+        assert pp._empty_preview._title_label.text() == "选择文件预览"
+        assert pp._empty_preview._subtitle_label.isHidden() is True
+        assert pp._locked_preview._title_label.text() == "输入密码解锁"
+        assert pp._locked_preview._subtitle_label.isHidden() is True
+        assert pp._empty_report._title_label.text() == "暂无报告"
+        assert pp._empty_report._subtitle_label.isHidden() is True
+        assert pp._tile_ocr._name_lbl.text() == "OCR 页数"
+        assert pp._btn_force_ocr.text() == "强制 OCR 重转"
+
+        # 4. QuickBar & fallback PasswordPromptDialog minimal placeholders
+        qb = wb.quick_bar
+        assert qb.page_range_edit.placeholderText() == "如 1-5, 8"
+        assert qb.password_edit.placeholderText() == "输入打开密码"
+
+        dlg = _PasswordPromptDialog("secret.pdf", has_other_locked=True, parent=wb)
+        try:
+            assert dlg._edit.placeholderText() == "输入打开密码"
+            assert dlg._chk_batch.text() == "应用到同批加密文件"
+            for s in _collect_visible_ui_strings(dlg):
+                for banned in banned_tokens:
+                    assert banned.lower() not in s.lower(), f"Banned {banned!r} found in dialog: {s!r}"
+        finally:
+            dlg.close()
+
+        # 5. OCR Hub fields lossless passthrough across set_options / options() / presets / modes / specs
+        ocr_provider_cls = getattr(models_mod, "OCRProvider", None)
+        hub_provider_val = ocr_provider_cls.OCR_HUB if ocr_provider_cls is not None else "ocr_hub"
+
+        hub_opts = ConvertOptions()
+        setattr(hub_opts, "ocr_provider", hub_provider_val)
+        setattr(hub_opts, "ocr_hub_url", "10.0.0.88:18620")
+        setattr(hub_opts, "ocr_hub_key", "sk-hub-secret-99")
+        setattr(hub_opts, "ocr_hub_model", "fast")
+
+        wb.set_global_options(hub_opts)
+        for pid in (PresetId.GENERAL, PresetId.ACADEMIC, PresetId.TABLE, PresetId.SCAN):
+            cp.select_preset(pid, emit=True)
+            for got in (cp.options(), cp.get_options(), wb.get_global_options()):
+                assert getattr(got, "ocr_provider", None) == hub_provider_val
+                assert getattr(got, "ocr_hub_url", None) == "10.0.0.88:18620"
+                assert getattr(got, "ocr_hub_key", None) == "sk-hub-secret-99"
+                assert getattr(got, "ocr_hub_model", None) == "fast"
+
+        cp._on_mode_selected(ConvertMode.EXACT)
+        cp.set_body_only(True, keep_toc=True, emit=True)
+        got_after_mode = cp.options()
+        assert got_after_mode.mode == ConvertMode.EXACT
+        assert getattr(got_after_mode, "ocr_provider", None) == hub_provider_val
+        assert getattr(got_after_mode, "ocr_hub_url", None) == "10.0.0.88:18620"
+        assert getattr(got_after_mode, "ocr_hub_key", None) == "sk-hub-secret-99"
+        assert getattr(got_after_mode, "ocr_hub_model", None) == "fast"
+
+        # Verify task specs emitted on start_requested & retry_ocr_requested preserve ocr_hub_*
+        ids = wb.add_files([str(pdf)])
+        wb.update_item_preflight(
+            ids[0],
+            FilePreflight(
+                file_path=str(pdf),
+                page_count=5,
+                doc_kind=DocKind.SCANNED,
+                scanned_pages=5,
+                recommended_preset=PresetId.SCAN,
+            ),
+        )
+        _pump()
+        assert cp.cta_button.text() == "开始转换 (1)"
+        assert pp._tile_ocr._val_lbl.text() == "预计 5 页"
+        assert "WinRT" not in pp._tile_ocr._val_lbl.text()
+
+        started: list[list[QueueTaskSpec]] = []
+        retries: list[QueueTaskSpec] = []
+        wb.start_requested.connect(started.append)
+        wb.retry_ocr_requested.connect(retries.append)
+
+        cp.cta_button.click()
+        assert len(started) == 1
+        start_opts = started[0][0].options
+        assert start_opts is not None
+        assert getattr(start_opts, "ocr_provider", None) == hub_provider_val
+        assert getattr(start_opts, "ocr_hub_url", None) == "10.0.0.88:18620"
+        assert getattr(start_opts, "ocr_hub_key", None) == "sk-hub-secret-99"
+        assert getattr(start_opts, "ocr_hub_model", None) == "fast"
+
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(pdf),
+                output_path=str(tmp_path / "v13_sample.docx"),
