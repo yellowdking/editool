@@ -1,0 +1,434 @@
+    @property
+    def config_manager(self) -> ConfigManager:
+        return self._config_manager
+
+    @property
+    def ocr_status(self) -> OcrStatusInfo:
+        return self._ocr_status
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._header = PageHeaderBar(
+            "设置",
+            subtitle="",
+            parent=self,
+        )
+        root.addWidget(self._header)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        self._scroll_host = QWidget(self._scroll)
+        self._scroll_host.setObjectName("SettingsScrollHost")
+        self._scroll_host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._scroll_host.setAutoFillBackground(True)
+        outer_row = QHBoxLayout(self._scroll_host)
+        outer_row.setContentsMargins(24, 18, 24, 24)
+        outer_row.setSpacing(0)
+
+        self._cards_container = QWidget(self._scroll_host)
+        self._cards_container.setObjectName("SettingsCardsContainer")
+        self._cards_container.setMaximumWidth(860)
+        self._cards_container.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+
+        col = QVBoxLayout(self._cards_container)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(14)
+
+        self._cards: list[CardFrame] = [
+            self._build_appearance_card(col, self._cards_container),
+            self._build_defaults_card(col, self._cards_container),
+            self._build_performance_card(col, self._cards_container),
+            self._build_ocr_card(col, self._cards_container),
+            self._build_storage_about_card(col, self._cards_container),
+        ]
+        col.addStretch(1)
+
+        outer_row.addWidget(self._cards_container, 1)
+        outer_row.addStretch(0)
+
+        self._scroll.setWidget(self._scroll_host)
+        root.addWidget(self._scroll, 1)
+
+    # ------------------------------------------------------------------
+    # Card Builders (strict parent=card, zero WA_NativeWindow)
+    # ------------------------------------------------------------------
+
+    def _build_appearance_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
+        card = CardFrame("外观", "", parent=parent)
+        self._theme_segment = SegmentedControl(
+            [
+                (ThemeMode.SYSTEM.value, "跟随系统", "monitor"),
+                (ThemeMode.LIGHT.value, "浅色", "sun"),
+                (ThemeMode.DARK.value, "深色", "moon"),
+            ],
+            current=ThemeMode.SYSTEM.value,
+            theme=self._tokens,
+            parent=card,
+        )
+        self._theme_segment.current_changed.connect(self._on_theme_selected)
+        card.add_widget(self._theme_segment)
+        parent_layout.addWidget(card)
+        return card
+
+    def _build_defaults_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
+        card = CardFrame("默认策略", "", parent=parent)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        grid.setColumnMinimumWidth(0, 118)
+        grid.setColumnStretch(1, 1)
+
+        # Row 0: output dir strategy
+        lbl_out = QLabel("输出位置", card)
+        lbl_out.setProperty("role", "subtitle")
+        self._out_mode_segment = SegmentedControl(
+            [("source", "原文件目录"), ("custom", "指定目录")],
+            current="source",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._out_mode_segment.current_changed.connect(self._on_output_mode_changed)
+        grid.addWidget(lbl_out, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._out_mode_segment, 0, 1)
+
+        # Row 1: custom output directory picker
+        lbl_dir = QLabel("输出目录", card)
+        lbl_dir.setProperty("role", "subtitle")
+        dir_row = QHBoxLayout()
+        dir_row.setContentsMargins(0, 0, 0, 0)
+        dir_row.setSpacing(8)
+        self._out_dir_edit = QLineEdit(card)
+        self._out_dir_edit.setPlaceholderText("默认与源文件同目录")
+        self._out_dir_edit.editingFinished.connect(self._on_control_changed)
+        dir_row.addWidget(self._out_dir_edit, 1)
+
+        self._browse_dir_btn = QPushButton("选择目录", card)
+        self._browse_dir_btn.setProperty("size", "sm")
+        self._browse_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._browse_dir_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._browse_dir_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
+        self._browse_dir_btn.setIconSize(QSize(14, 14))
+        self._browse_dir_btn.clicked.connect(self._on_browse_output_dir)
+        dir_row.addWidget(self._browse_dir_btn, 0)
+
+        grid.addWidget(lbl_dir, 1, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addLayout(dir_row, 1, 1)
+
+        # Row 2: conflict policy
+        lbl_conflict = QLabel("同名文件", card)
+        lbl_conflict.setProperty("role", "subtitle")
+        self._conflict_combo = QComboBox(card)
+        self._conflict_combo.addItem("自动重命名", ConflictPolicy.AUTO_RENAME.value)
+        self._conflict_combo.addItem("覆盖已有文件", ConflictPolicy.OVERWRITE.value)
+        self._conflict_combo.addItem("跳过已有文件", ConflictPolicy.SKIP.value)
+        self._conflict_combo.currentIndexChanged.connect(self._on_control_changed)
+        grid.addWidget(lbl_conflict, 2, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._conflict_combo, 2, 1)
+
+        # Row 3: default convert mode
+        lbl_mode = QLabel("转换模式", card)
+        lbl_mode.setProperty("role", "subtitle")
+        self._mode_segment = SegmentedControl(
+            [
+                (ConvertMode.FLOWING.value, "流式文档"),
+                (ConvertMode.EXACT.value, "精准版面"),
+            ],
+            current=ConvertMode.FLOWING.value,
+            theme=self._tokens,
+            parent=card,
+        )
+        self._mode_segment.current_changed.connect(self._on_control_changed)
+        grid.addWidget(lbl_mode, 3, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._mode_segment, 3, 1)
+
+        # Row 4: default preset
+        lbl_preset = QLabel("场景预设", card)
+        lbl_preset.setProperty("role", "subtitle")
+        self._preset_combo = QComboBox(card)
+        for spec in list_presets():
+            self._preset_combo.addItem(spec.name_zh, spec.id.value)
+        self._preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        grid.addWidget(lbl_preset, 4, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._preset_combo, 4, 1)
+
+        # Row 5: three-state post-conversion action
+        lbl_after = QLabel("完成后", card)
+        lbl_after.setProperty("role", "subtitle")
+        self._after_action_combo = QComboBox(card)
+        self._after_action_combo.addItem("无", "none")
+        self._after_action_combo.addItem("打开文档", "open_word_single")
+        self._after_action_combo.addItem("打开目录", "open_dir")
+        self._after_action_combo.currentIndexChanged.connect(self._on_after_action_changed)
+        grid.addWidget(lbl_after, 5, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._after_action_combo, 5, 1)
+
+        card.add_layout(grid)
+        parent_layout.addWidget(card)
+        return card
+
+    def _build_performance_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
+        card = CardFrame("并发", "", parent=parent)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(14)
+
+        lbl = QLabel("并发数", card)
+        lbl.setProperty("role", "subtitle")
+        lbl.setMinimumWidth(118)
+        row.addWidget(lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._workers_segment = SegmentedControl(
+            [
+                ("1", "1"),
+                ("2", "2"),
+            ],
+            current="1",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._workers_segment.current_changed.connect(self._on_workers_changed)
+        row.addWidget(self._workers_segment, 1)
+        card.add_layout(row)
+
+        parent_layout.addWidget(card)
+        return card
+
+    def _build_ocr_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
+        card = CardFrame("OCR", "", parent=parent)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        grid.setColumnMinimumWidth(0, 118)
+        grid.setColumnStretch(1, 1)
+
+        # Row 0: OCR provider selector (4-state minimalist controls)
+        self._lbl_ocr_provider = QLabel("识别引擎", card)
+        self._lbl_ocr_provider.setProperty("role", "subtitle")
+        self._ocr_provider_segment = SegmentedControl(
+            [
+                ("auto", "自动"),
+                ("official", "官方服务"),
+                ("ocr_hub", "自定义"),
+                ("local", "本地离线"),
+            ],
+            current="auto",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._ocr_provider_segment.current_changed.connect(self._on_ocr_provider_changed)
+        grid.addWidget(self._lbl_ocr_provider, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_provider_segment, 0, 1)
+
+        # Row 1: Official node label OR custom endpoint + async connectivity test
+        self._lbl_ocr_hub_url = QLabel("服务节点", card)
+        self._lbl_ocr_hub_url.setProperty("role", "subtitle")
+        hub_url_row = QHBoxLayout()
+        hub_url_row.setContentsMargins(0, 0, 0, 0)
+        hub_url_row.setSpacing(8)
+
+        self._ocr_official_lbl = QLabel("官方默认", card)
+        self._ocr_official_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        hub_url_row.addWidget(self._ocr_official_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_hub_url_edit = QLineEdit(card)
+        self._ocr_hub_url_edit.setText("")
+        self._ocr_hub_url_edit.setPlaceholderText(OCR_HUB_URL_PLACEHOLDER)
+        self._ocr_hub_url_edit.textChanged.connect(self._on_ocr_hub_url_text_changed)
+        self._ocr_hub_url_edit.editingFinished.connect(self._on_control_changed)
+        hub_url_row.addWidget(self._ocr_hub_url_edit, 1)
+
+        self._ocr_hub_test_btn = QPushButton("测试", card)
+        self._ocr_hub_test_btn.setProperty("size", "sm")
+        self._ocr_hub_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ocr_hub_test_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._ocr_hub_test_btn.clicked.connect(self._on_ocr_hub_test_clicked)
+        hub_url_row.addWidget(self._ocr_hub_test_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_hub_status_badge = StatusBadge("", tone="neutral", parent=card)
+        self._ocr_hub_status_badge.setVisible(False)
+        hub_url_row.addWidget(self._ocr_hub_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_official_spacer = QWidget(card)
+        self._ocr_official_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._ocr_official_spacer.setFixedHeight(1)
+        self._ocr_official_spacer.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        hub_url_row.addWidget(self._ocr_official_spacer, 1)
+
+        grid.addWidget(self._lbl_ocr_hub_url, 1, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addLayout(hub_url_row, 1, 1)
+
+        # Row 2: Custom OCR Hub access key (strictly hidden on auto/official/local)
+        self._lbl_ocr_hub_key = QLabel("访问密钥", card)
+        self._lbl_ocr_hub_key.setProperty("role", "subtitle")
+        self._ocr_hub_key_edit = QLineEdit(card)
+        self._ocr_hub_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ocr_hub_key_edit.setPlaceholderText("选填")
+        self._ocr_hub_key_edit.editingFinished.connect(self._on_control_changed)
+        grid.addWidget(self._lbl_ocr_hub_key, 2, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_hub_key_edit, 2, 1)
+
+        # Row 3: Preferred local language selector
+        self._lbl_ocr_lang = QLabel("识别语种", card)
+        self._lbl_ocr_lang.setProperty("role", "subtitle")
+        self._ocr_lang_combo = QComboBox(card)
+        self._ocr_lang_combo.addItem("简体中文", "zh-Hans")
+        self._ocr_lang_combo.addItem("繁体中文", "zh-Hant")
+        self._ocr_lang_combo.addItem("英语", "en-US")
+        self._ocr_lang_combo.currentIndexChanged.connect(self._on_control_changed)
+        grid.addWidget(self._lbl_ocr_lang, 3, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_lang_combo, 3, 1)
+
+        # Row 4: Local status badge + recheck button
+        self._lbl_ocr_local = QLabel("本地状态", card)
+        self._lbl_ocr_local.setProperty("role", "subtitle")
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(8)
+
+        self._ocr_badge = StatusBadge("检测中...", tone="neutral", parent=card)
+        status_row.addWidget(self._ocr_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_langs_lbl = QLabel("", card)
+        self._ocr_langs_lbl.setProperty("role", "muted")
+        self._ocr_langs_lbl.setWordWrap(True)
+        status_row.addWidget(self._ocr_langs_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_recheck_btn = QPushButton("检测", card)
+        self._ocr_recheck_btn.setProperty("size", "sm")
+        self._ocr_recheck_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ocr_recheck_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
+        self._ocr_recheck_btn.setIconSize(QSize(13, 13))
+        self._ocr_recheck_btn.clicked.connect(self._on_ocr_recheck_clicked)
+        status_row.addWidget(self._ocr_recheck_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        grid.addWidget(self._lbl_ocr_local, 4, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addLayout(status_row, 4, 1)
+
+        card.add_layout(grid)
+
+        # Self-hosted OCR Hub setup guide (strictly visible ONLY in custom 'ocr_hub' mode)
+        self._ocr_hub_guide_box = QFrame(card)
+        self._ocr_hub_guide_box.setObjectName("OcrHubGuideBox")
+        self._ocr_hub_guide_box.setProperty("summaryStrip", True)
+        self._ocr_hub_guide_box.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        guide_lay = QVBoxLayout(self._ocr_hub_guide_box)
+        guide_lay.setContentsMargins(12, 10, 12, 10)
+        guide_lay.setSpacing(8)
+
+        guide_hdr = QHBoxLayout()
+        guide_hdr.setContentsMargins(0, 0, 0, 0)
+        guide_hdr.setSpacing(10)
+
+        self._ocr_guide_title_lbl = QLabel("自定义服务端搭建说明", self._ocr_hub_guide_box)
+        self._ocr_guide_title_lbl.setProperty("role", "section")
+        guide_hdr.addWidget(self._ocr_guide_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        guide_hdr.addStretch(1)
+
+        self._ocr_guide_repo_lbl = QLabel(self._ocr_hub_guide_box)
+        self._ocr_guide_repo_lbl.setProperty("role", "subtitle")
+        self._ocr_guide_repo_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._ocr_guide_repo_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self._ocr_guide_repo_lbl.setOpenExternalLinks(True)
+        self._ocr_guide_repo_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        guide_hdr.addWidget(self._ocr_guide_repo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        guide_lay.addLayout(guide_hdr)
+
+        self._ocr_guide_cmd_frame = QFrame(self._ocr_hub_guide_box)
+        self._ocr_guide_cmd_frame.setObjectName("OcrHubCmdFrame")
+        self._ocr_guide_cmd_frame.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        cmd_lay = QHBoxLayout(self._ocr_guide_cmd_frame)
+        cmd_lay.setContentsMargins(10, 7, 8, 7)
+        cmd_lay.setSpacing(10)
+
+        self._ocr_guide_cmd_lbl = QLabel(OCR_HUB_DOCKER_CMD, self._ocr_guide_cmd_frame)
+        self._ocr_guide_cmd_lbl.setProperty("mono", True)
+        self._ocr_guide_cmd_lbl.setProperty("role", "subtitle")
+        self._ocr_guide_cmd_lbl.setWordWrap(True)
+        self._ocr_guide_cmd_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self._ocr_guide_cmd_lbl.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        cmd_lay.addWidget(self._ocr_guide_cmd_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_copy_cmd_btn = QPushButton("复制命令", self._ocr_guide_cmd_frame)
+        self._ocr_copy_cmd_btn.setProperty("size", "sm")
+        self._ocr_copy_cmd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ocr_copy_cmd_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._ocr_copy_cmd_btn.setIcon(get_icon("copy", 13, theme=self._tokens))
+        self._ocr_copy_cmd_btn.setIconSize(QSize(13, 13))
+        self._ocr_copy_cmd_btn.clicked.connect(self._on_copy_ocr_docker_cmd)
+        cmd_lay.addWidget(self._ocr_copy_cmd_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        guide_lay.addWidget(self._ocr_guide_cmd_frame)
+
+        self._ocr_guide_hint_lbl = QLabel(OCR_HUB_GUIDE_HINT, self._ocr_hub_guide_box)
+        self._ocr_guide_hint_lbl.setProperty("role", "subtitle")
+        self._ocr_guide_hint_lbl.setWordWrap(True)
+        guide_lay.addWidget(self._ocr_guide_hint_lbl)
+
+        self._refresh_ocr_guide_theme()
+        self._ocr_hub_guide_box.setVisible(False)
+        card.add_widget(self._ocr_hub_guide_box)
+
+        # Concise missing-language-pack banner (strictly hidden when ready!)
+        self._ocr_banner = BannerWidget(
+            "",
+            tone="warn",
+            action_text="语言设置",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._ocr_banner.setVisible(False)
+        self._ocr_banner.action_clicked.connect(self._on_open_windows_lang_settings)
+        card.add_widget(self._ocr_banner)
+
+        parent_layout.addWidget(card)
+        return card
+
+    def _build_storage_about_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
+        card = CardFrame("数据与关于", "", parent=parent)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(10)
+
+        lbl_mode = QLabel("运行模式", card)
+        lbl_mode.setProperty("role", "subtitle")
+        lbl_mode.setMinimumWidth(118)
+        mode_row.addWidget(lbl_mode, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._portable_badge = StatusBadge("本地模式", tone="neutral", parent=card)
+        mode_row.addWidget(self._portable_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        mode_row.addStretch(1)
+
+        self._portable_toggle_btn = QPushButton("开启便携模式", card)
+        self._portable_toggle_btn.setProperty("size", "sm")
+        self._portable_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._portable_toggle_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._portable_toggle_btn.clicked.connect(self._on_portable_toggle_clicked)
+        mode_row.addWidget(self._portable_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
