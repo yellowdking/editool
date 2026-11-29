@@ -160,6 +160,9 @@ def _pil_to_bgra8_premultiplied_bytes(img: Image.Image) -> tuple[bytes, int, int
 class WinRTOCRBackend(OCRBackend):
     """Single-threaded offline OCR backend powered by Windows.Media.Ocr."""
 
+    needs_stroke_enhancement: bool = True
+    preferred_dpi: int = 300
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._runner: asyncio.Runner | None = None
