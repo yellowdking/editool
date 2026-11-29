@@ -56,6 +56,7 @@ class OCRProvider(str, Enum):
     """OCR engine routing provider."""
 
     AUTO = "auto"
+    OFFICIAL = "official"
     OCR_HUB = "ocr_hub"
     LOCAL = "local"
 
@@ -63,6 +64,8 @@ class OCRProvider(str, Enum):
     def _missing_(cls, value: object) -> OCRProvider | None:
         if isinstance(value, str):
             norm = value.strip().lower()
+            if norm == "custom":
+                return cls.OCR_HUB
             if norm == "winrt":
                 return cls.LOCAL
         return None
@@ -73,9 +76,9 @@ DEFAULT_OCR_HUB_URL = "127.0.0.1:18620"
 
 
 def normalize_ocr_hub_model(value: Any) -> str:
-    """Normalize OCR Hub recognition model tier to 'accurate' or 'fast'."""
+    """Normalize OCR Hub recognition model tier to 'accurate' or 'fast' (default 'fast')."""
     s = str(value or "").strip().lower()
-    return s if s in VALID_OCR_HUB_MODELS else "accurate"
+    return s if s in VALID_OCR_HUB_MODELS else "fast"
 
 
 class HeaderFooterMode(str, Enum):
@@ -197,7 +200,7 @@ class ConvertOptions:
     ocr_provider: OCRProvider = OCRProvider.AUTO
     ocr_hub_url: str = DEFAULT_OCR_HUB_URL
     ocr_hub_key: str = ""
-    ocr_hub_model: str = "accurate"
+    ocr_hub_model: str = "fast"
     hf_mode: HeaderFooterMode = HeaderFooterMode.NATIVE
     keep_images: bool = True
     remove_watermarks: bool = True
@@ -305,7 +308,7 @@ class ConvertOptions:
             ),
             ocr_hub_url=hub_url,
             ocr_hub_key=hub_key,
-            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "accurate")),
+            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "fast")),
             hf_mode=_enum_from(
                 HeaderFooterMode, data.get("hf_mode"), HeaderFooterMode.NATIVE
             ),
@@ -622,7 +625,7 @@ class ConvertReport:
             "hyperlinks_restored": int(self.hyperlinks_restored),
             "headings_restored": int(self.headings_restored),
             "elapsed_sec": float(self.elapsed_sec),
-            "peak_rss_mb": float(self.peak_rss_mb),
+            "peak_rss_mb": int(self.peak_rss_mb) if False else float(self.peak_rss_mb),
             "output_size_bytes": int(self.output_size_bytes),
             "warnings": [str(w) for w in self.warnings],
             "sanitized": bool(self.sanitized),
