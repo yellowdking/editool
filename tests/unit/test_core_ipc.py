@@ -42,17 +42,21 @@ from inkflow_pdf.core.models import (
     ConvertOptions,
     ConvertProgress,
     ConvertReport,
+    DEFAULT_OCR_HUB_URL,
     DocKind,
     ErrorCode,
     FilePreflight,
     HeaderFooterMode,
     HistoryRecord,
     OCRMode,
+    OCRProvider,
     PageAnalysis,
     PageType,
     PresetId,
     QueueItemStatus,
+    VALID_OCR_HUB_MODELS,
     error_message_zh,
+    normalize_ocr_hub_model,
 )
 from inkflow_pdf.core.page_range import (
     PageRangeError,
@@ -1170,7 +1174,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.2.0 brand/version constants, lean manifests, icon_gen, and version_info."""
+    """Verify v1.3.0 brand/version constants, lean manifests, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1187,12 +1191,12 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.2.0"
+    assert inkflow_pdf.__version__ == "1.3.0"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.2.0"
+    assert pyproj["project"]["version"] == "1.3.0"
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
@@ -1212,10 +1216,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.2.0"
-    assert version_info.parse_version_quad(ver_str) == (1, 2, 0, 0)
+    assert ver_str == "1.3.0"
+    assert version_info.parse_version_quad(ver_str) == (1, 3, 0, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.2.0.0" in ver_content
+    assert "1.3.0.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1693,7 +1697,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "1.2.0"
+    assert data1["version"] == "1.3.0"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -1715,6 +1719,277 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     data2 = json.loads(report_default.read_text(encoding="utf-8"))
     assert data2["summary"]["skipped_non_body_pages"] == 0
     assert data2["results"][0]["skipped_non_body_pages"] == 0
+
+
+# ===========================================================================
+# 12. V1.3 OCRProvider, OCR Hub Contracts, CLI Flags & Crypto Stub Rthook
+# ===========================================================================
+
+
+def test_v130_ocr_provider_and_convert_options_contracts(tmp_path: Path) -> None:
+    """Verify OCRProvider enum, 'winrt' -> LOCAL alias, model normalization, and key privacy."""
+    assert OCRProvider.AUTO.value == "auto"
+    assert OCRProvider.OCR_HUB.value == "ocr_hub"
+    assert OCRProvider.LOCAL.value == "local"
+    assert OCRProvider("winrt") == OCRProvider.LOCAL
+    assert OCRProvider("WINRT") == OCRProvider.LOCAL
+    assert VALID_OCR_HUB_MODELS == ("accurate", "fast")
+    assert normalize_ocr_hub_model("fast") == "fast"
+    assert normalize_ocr_hub_model("FAST") == "fast"
+    assert normalize_ocr_hub_model("accurate") == "accurate"
+    assert normalize_ocr_hub_model("invalid-tier") == "accurate"
+    assert normalize_ocr_hub_model(None) == "accurate"
+
+    # Defaults
+    d = ConvertOptions()
+    assert d.ocr_provider == OCRProvider.AUTO
+    assert d.ocr_hub_url == DEFAULT_OCR_HUB_URL == "127.0.0.1:18620"
+    assert d.ocr_hub_key == ""
+    assert d.ocr_hub_model == "accurate"
+
+    # Legacy "winrt" and invalid model normalization on construction & from_dict
+    legacy = ConvertOptions(ocr_provider="winrt", ocr_hub_model="turbo")  # type: ignore[arg-type]
+    assert legacy.ocr_provider == OCRProvider.LOCAL
+    assert legacy.ocr_hub_model == "accurate"
+
+    from_legacy_dict = ConvertOptions.from_dict(
+        {"ocr_provider": "winrt", "ocr_hub_model": "unknown"}
+    )
+    assert from_legacy_dict.ocr_provider == OCRProvider.LOCAL
+    assert from_legacy_dict.ocr_hub_url == "127.0.0.1:18620"
+    assert from_legacy_dict.ocr_hub_key == ""
+    assert from_legacy_dict.ocr_hub_model == "accurate"
+
+    # Full IPC roundtrip includes ocr_hub_key, while public/history never leaks it
+    secret_key = "sk-ocrhub-super-secret-token"
+    hub_opts = ConvertOptions(
+        ocr_provider=OCRProvider.OCR_HUB,
+        ocr_hub_url="192.168.1.50:18620",
+        ocr_hub_key=secret_key,
+        ocr_hub_model="fast",
+    )
+    ipc_dict = hub_opts.to_dict()
+    assert ipc_dict["ocr_provider"] == "ocr_hub"
+    assert ipc_dict["ocr_hub_url"] == "192.168.1.50:18620"
+    assert ipc_dict["ocr_hub_key"] == secret_key
+    assert ipc_dict["ocr_hub_model"] == "fast"
+    assert ConvertOptions.from_dict(ipc_dict) == hub_opts
+
+    pub_dict = hub_opts.to_public_dict()
+    assert "ocr_hub_key" not in pub_dict
+    assert secret_key not in json.dumps(pub_dict)
+
+    # Preset application preserves OCR Hub configuration
+    preset_merged = apply_preset(PresetId.SCAN, base=hub_opts)
+    assert preset_merged.ocr_mode == OCRMode.FORCE
+    assert preset_merged.ocr_provider == OCRProvider.OCR_HUB
+    assert preset_merged.ocr_hub_url == "192.168.1.50:18620"
+    assert preset_merged.ocr_hub_key == secret_key
+    assert preset_merged.ocr_hub_model == "fast"
+
+    # HistoryStore & ConvertReport never store ocr_hub_key
+    rep = ConvertReport(
+        task_id="t-sec",
+        source_path="doc.pdf",
+        output_path="doc.docx",
+        status=QueueItemStatus.DONE,
+        error_code=ErrorCode.OK,
+    )
+    assert "ocr_hub_key" not in rep.to_dict()
+    store = HistoryStore(tmp_path / "sec_history.db")
+    store.add_report(rep)
+    rec = store.list_records(limit=1)[0]
+    assert "ocr_hub_key" not in rec.to_dict()
+
+
+def test_v130_app_config_ocr_hub_persistence_and_legacy_migration(tmp_path: Path) -> None:
+    """Verify AppConfig persists OCR Hub fields and migrates legacy config.json smoothly."""
+    cfg_file = tmp_path / "v13_config.json"
+    mgr = ConfigManager(cfg_file)
+
+    cfg = mgr.load()
+    assert cfg.ocr_provider == OCRProvider.AUTO
+    assert cfg.ocr_hub_url == "127.0.0.1:18620"
+    assert cfg.ocr_hub_key == ""
+    assert cfg.ocr_hub_model == "accurate"
+
+    opts = cfg.to_convert_options()
+    opts.ocr_provider = OCRProvider.OCR_HUB
+    opts.ocr_hub_url = "https://ocr.example.com:8443"
+    opts.ocr_hub_key = "hub-secret-123"
+    opts.ocr_hub_model = "fast"
+    cfg.update_from_options(opts)
+    mgr.save(cfg)
+
+    reloaded = ConfigManager(cfg_file).load()
+    assert reloaded.ocr_provider == OCRProvider.OCR_HUB
+    assert reloaded.ocr_hub_url == "https://ocr.example.com:8443"
+    assert reloaded.ocr_hub_key == "hub-secret-123"
+    assert reloaded.ocr_hub_model == "fast"
+    reloaded_opts = reloaded.to_convert_options()
+    assert reloaded_opts.ocr_provider == OCRProvider.OCR_HUB
+    assert reloaded_opts.ocr_hub_url == "https://ocr.example.com:8443"
+    assert reloaded_opts.ocr_hub_key == "hub-secret-123"
+    assert reloaded_opts.ocr_hub_model == "fast"
+
+    # Legacy config.json missing V1.3 fields or using "winrt"
+    raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    raw["ocr_provider"] = "winrt"
+    raw["ocr_hub_model"] = "bogus"
+    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+    winrt_cfg = ConfigManager(cfg_file).load()
+    assert winrt_cfg.ocr_provider == OCRProvider.LOCAL
+    assert winrt_cfg.ocr_hub_model == "accurate"
+
+    for k in ("ocr_provider", "ocr_hub_url", "ocr_hub_key", "ocr_hub_model"):
+        raw.pop(k, None)
+    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+    missing_cfg = ConfigManager(cfg_file).load()
+    assert missing_cfg.ocr_provider == OCRProvider.AUTO
+    assert missing_cfg.ocr_hub_url == "127.0.0.1:18620"
+    assert missing_cfg.ocr_hub_key == ""
+    assert missing_cfg.ocr_hub_model == "accurate"
+
+
+def test_v130_cli_ocr_engine_and_hub_flags(tmp_path: Path) -> None:
+    """Verify CLI --ocr-engine and --ocr-hub-* flags and concise help text."""
+    from inkflow_pdf.cli import _build_parser
+
+    captured: list[ConvertOptions] = []
+
+    class _DummyHubWM:
+        def convert(
+            self,
+            task_id: str,
+            pdf_path: Path,
+            output_path: Path,
+            options: ConvertOptions,
+            **kwargs: object,
+        ) -> ConvertReport:
+            captured.append(options)
+            return ConvertReport(
+                task_id=task_id,
+                source_path=str(pdf_path),
+                output_path=str(output_path),
+                status=QueueItemStatus.DONE,
+                error_code=ErrorCode.OK,
+                mode=options.mode,
+                preset=options.preset,
+                ocr_mode=options.ocr_mode,
+                total_pages=1,
+                converted_pages=1,
+            )
+
+        def shutdown(self) -> None:
+            pass
+
+        def cancel_all(self) -> None:
+            pass
+
+    pdf = tmp_path / "hub_cli.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+
+    code = run_cli(
+        [
+            "convert",
+            str(pdf),
+            "--ocr-engine",
+            "ocr_hub",
+            "--ocr-hub-url",
+            "10.0.0.8:18620",
+            "--ocr-hub-key",
+            "cli-key-99",
+            "--ocr-hub-model",
+            "fast",
+            "--quiet",
+        ],
+        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+    )
+    assert code == EXIT_OK
+    assert len(captured) == 1
+    assert captured[0].ocr_provider == OCRProvider.OCR_HUB
+    assert captured[0].ocr_hub_url == "10.0.0.8:18620"
+    assert captured[0].ocr_hub_key == "cli-key-99"
+    assert captured[0].ocr_hub_model == "fast"
+
+    # Explicit --ocr-hub-url without --ocr-engine keeps AUTO while overriding URL
+    code_auto = run_cli(
+        ["convert", str(pdf), "--ocr-hub-url", "127.0.0.1:19000", "--quiet"],
+        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+    )
+    assert code_auto == EXIT_OK
+    assert captured[1].ocr_provider == OCRProvider.AUTO
+    assert captured[1].ocr_hub_url == "127.0.0.1:19000"
+
+    # Invalid enum choices exit with code 2
+    assert run_cli(["convert", str(pdf), "--ocr-engine", "bad_engine"]) == EXIT_BAD_ARGS
+    assert run_cli(["convert", str(pdf), "--ocr-hub-model", "bad_model"]) == EXIT_BAD_ARGS
+
+    # Minimalist CLI help check
+    parser = _build_parser()
+    help_top = parser.format_help()
+    assert "绝不落盘" not in help_top
+
+
+def test_v130_rthook_stub_crypto_pdfplumber_table_extract() -> None:
+    """Verify packaging/rthook_stub_crypto.py allows pdfplumber table extraction
+    in a clean subprocess where cryptography/cffi are completely blocked."""
+    repo_root = Path(__file__).resolve().parents[2]
+    rthook_path = repo_root / "packaging" / "rthook_stub_crypto.py"
+    assert rthook_path.is_file()
+
+    script = textwrap.dedent(
+        f"""
+        import importlib.abc
+        import io
+        import runpy
+        import sys
+
+        class _CryptoBlocker(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname in ("cryptography", "cffi", "_cffi_backend") or fullname.startswith(
+                    ("cryptography.", "cffi.")
+                ):
+                    raise ImportError(f"Blocked {{fullname}}")
+                return None
+
+        sys.meta_path.insert(0, _CryptoBlocker())
+        runpy.run_path({str(rthook_path)!r}, run_name="__main__")
+
+        import pymupdf
+        import pdfplumber
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=400, height=300)
+        # Draw a 2x2 grid table
+        for x in (50, 180, 310):
+            page.draw_line((x, 60), (x, 140))
+        for y in (60, 100, 140):
+            page.draw_line((50, y), (310, y))
+        page.insert_text((65, 85), "HeaderA", fontsize=11)
+        page.insert_text((195, 85), "HeaderB", fontsize=11)
+        page.insert_text((65, 125), "Val1", fontsize=11)
+        page.insert_text((195, 125), "Val2", fontsize=11)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            tables = pdf.pages[0].extract_tables()
+            assert len(tables) == 1, f"Expected 1 table, got {{tables}}"
+            assert tables[0][0] == ["HeaderA", "HeaderB"]
+            assert tables[0][1] == ["Val1", "Val2"]
+        assert "_cffi_backend" not in sys.modules
+        print("CRYPTO_STUB_TABLE_OK")
+        """
+    )
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "CRYPTO_STUB_TABLE_OK" in proc.stdout
 
 
 

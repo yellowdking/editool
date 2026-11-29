@@ -89,6 +89,11 @@ from inkflow_pdf.engine.ocr.base import (
     OCRPageResult,
 )
 from inkflow_pdf.engine.ocr.layout_rebuilder import deskew_image, rebuild_ocr_page
+from inkflow_pdf.engine.ocr.ocr_hub import (
+    AutoFallbackOCRBackend,
+    OCRHubBackend,
+    resolve_ocr_backend,
+)
 from inkflow_pdf.engine.table_enhancer import (
     MAX_WORD_TABLE_COLS,
     _page_has_table_cues,
@@ -576,7 +581,7 @@ def _render_page_rgb(
     """Render page upright to RGB PIL Image via PyMuPDF (with pypdfium2 fallback)."""
     clamped_dpi = max(140, min(320, int(dpi or 300)))
     # Clamp zoom so gigantic pages don't allocate huge bitmaps or exceed OCR dimension guardrails
-    cap_px = max(1000, min(3600, int(max_px or 3600)))
+    cap_px = max(1000, min(4096, int(max_px or 3600)))
     max_side_pt = max(float(fitz_page.rect.width), float(fitz_page.rect.height), 1.0)
     est_px = max_side_pt * (clamped_dpi / 72.0)
     if est_px > float(cap_px):
@@ -1804,7 +1809,6 @@ def _extract_native_images(
     return blocks
 
 
-
 def _enhanced_to_table_block(et: EnhancedTable) -> TableBlock:
     """Wrap an EnhancedTable into a TableBlock (preserving EnhancedCell spans & metadata)."""
     tb = TableBlock(
@@ -2052,7 +2056,7 @@ def _enhance_scan_image(img_rgb: Any) -> Any:
 
 
 def _ocr_long_edge_guardrail(ocr: OCRBackend | None) -> int:
-    """Return dynamic long-edge pixel cap: min(ocr.max_image_dimension, 3600)."""
+    """Return dynamic long-edge pixel cap from ocr.max_image_dimension (default 3600, up to 4096)."""
     raw_dim = 0
     if ocr is not None:
         raw_dim = int(
@@ -2062,7 +2066,7 @@ def _ocr_long_edge_guardrail(ocr: OCRBackend | None) -> int:
         )
     if raw_dim <= 0:
         return 3600
-    return max(1200, min(raw_dim, 3600))
+    return max(1200, min(raw_dim, 4096))
 
 
 def _make_image_fallback_from_pil(
@@ -2117,19 +2121,26 @@ def _process_ocr_page_to_ir(
     median_w: float = 0.0,
     median_h: float = 0.0,
     toc_titles: Sequence[str] = (),
+    role_page_index: int | None = None,
 ) -> tuple[PageIR, bool]:
     """Run Pass-A blank/cover gate + deskew + enhance + offline OCR -> rebuild_ocr_page.
 
     Returns ``(PageIR, used_ocr)``. Blank scanned pages always return
     ``source_kind="blank_scan"`` with zero embedded blank JPEG (regardless of ``body_only``).
     """
-    dpi = max(180, min(320, int(getattr(options, "dpi_ocr", 300) or 300)))
+    raw_opt_dpi = int(getattr(options, "dpi_ocr", 300) or 300)
+    if raw_opt_dpi == 300 and ocr is not None:
+        eff_ocr_dpi = int(getattr(ocr, "preferred_dpi", 300) or 300)
+    else:
+        eff_ocr_dpi = raw_opt_dpi
+    dpi = max(150, min(320, eff_ocr_dpi))
     max_px = _ocr_long_edge_guardrail(ocr)
+    eff_role_idx = page_index if role_page_index is None else int(role_page_index)
 
     # Zero-cost geometry & bookmark Pass A pre-check (skips giant dust jackets without rendering!)
     if getattr(options, "body_only", False):
         skip_fast, role_fast = should_skip_page_before_ocr(
-            page_index=page_index,
+            page_index=eff_role_idx,
             total_pages=total_pages,
             geom=geom,
             median_w=median_w,
@@ -2178,7 +2189,7 @@ def _process_ocr_page_to_ir(
         # Pass A visual cover / back-cover interception under body_only=True
         if getattr(options, "body_only", False):
             skip_vis, role_vis = should_skip_page_before_ocr(
-                page_index=page_index,
+                page_index=eff_role_idx,
                 total_pages=total_pages,
                 geom=geom,
                 median_w=median_w,
@@ -2210,8 +2221,11 @@ def _process_ocr_page_to_ir(
             return _make_image_fallback_from_pil(pil_img, page_index, geom, warn), False
 
         deskewed_rgb, skew_angle = deskew_image(pil_img, min_angle_deg=0.5, max_angle_deg=15.0)
-        enhanced_rgb = _enhance_scan_image(deskewed_rgb)
-        ocr_result = _invoke_ocr(ocr, enhanced_rgb, options.ocr_lang)
+        if getattr(ocr, "needs_stroke_enhancement", False):
+            ocr_input_rgb = _enhance_scan_image(deskewed_rgb)
+        else:
+            ocr_input_rgb = deskewed_rgb
+        ocr_result = _invoke_ocr(ocr, ocr_input_rgb, options.ocr_lang)
 
         if ocr_result.is_empty:
             warn = f"第 {page_index + 1} 页离线 OCR 未识别到有效文字，已嵌入高清页面图像保留内容。"
@@ -2227,7 +2241,12 @@ def _process_ocr_page_to_ir(
                 False,
             )
 
-        page_ir = rebuild_ocr_page(ocr_result, geom, img_rgb=deskewed_rgb)
+        page_ir = rebuild_ocr_page(
+            ocr_result,
+            geom,
+            img_rgb=deskewed_rgb,
+            known_skew_angle=skew_angle,
+        )
         if abs(skew_angle) >= 0.5:
             page_ir.skew_angle_deg = skew_angle
         if analysis.page_type == PageType.GARBLED:
@@ -3102,6 +3121,8 @@ def convert_flowing(
     ocr: OCRBackend | None = None,
     on_progress: Callable[[ConvertProgress], None] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    ocr_backend: OCRBackend | None = None,
 ) -> tuple[Document, ConvertStats]:
     """Convert a PreprocessedDoc into an editable flowing Word Document.
 
@@ -3111,6 +3132,8 @@ def convert_flowing(
     t0 = time.perf_counter()
     doc = Document()
     stats = ConvertStats(watermarks_removed=pre.meta.watermark_removed_count)
+    eff_ocr: OCRBackend | None = ocr_backend if ocr_backend is not None else ocr
+    owned_ocr: OCRBackend | None = None
 
     def _check_cancel() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -3222,9 +3245,17 @@ def convert_flowing(
                 toc_titles_by_page.setdefault(t_pidx, []).append(t_str)
 
         body_only = bool(getattr(options, "body_only", False))
+        orig_total_pages = max(
+            total_pages, int(getattr(pre.meta, "original_page_count", 0) or 0)
+        )
+        is_subset_doc = orig_total_pages > total_pages
         ocr_candidate_count = sum(
             1 for pno in range(total_pages) if _should_use_ocr(_get_page_analysis(pre, pno), options)
         )
+        if eff_ocr is None and ocr_candidate_count > 0:
+            eff_ocr = resolve_ocr_backend(options, cancel_event=cancel_event)
+            if isinstance(eff_ocr, (OCRHubBackend, AutoFallbackOCRBackend)):
+                owned_ocr = eff_ocr
         # Use lightweight text-only PageIR buffering when body_only=True or multi-page OCR book
         # (pure native docs with body_only=False keep the zero-overhead direct streaming path for T12 RSS)
         use_book_buffer = body_only or (ocr_candidate_count >= 2)
@@ -3248,6 +3279,9 @@ def convert_flowing(
                 _check_cancel()
                 fitz_page = fitz_doc.load_page(pno)
                 geom = _get_page_geometry(pre, pno, fitz_page)
+                role_pno = (
+                    int(getattr(geom, "source_page_index", pno)) if is_subset_doc else pno
+                )
                 analysis = _get_page_analysis(pre, pno)
                 page_tables = tables_by_page.get(pno, [])
                 p_toc_titles = toc_titles_by_page.get(pno, [])
@@ -3275,12 +3309,13 @@ def convert_flowing(
                             geom,
                             analysis,
                             options,
-                            ocr,
+                            eff_ocr,
                             pre.pdf_bytes,
-                            total_pages=total_pages,
+                            total_pages=orig_total_pages,
                             median_w=median_w,
                             median_h=median_h,
                             toc_titles=p_toc_titles,
+                            role_page_index=role_pno,
                         )
                         if page_ir.source_kind == "blank_scan":
                             stats.blank_pages += 1
@@ -3296,8 +3331,8 @@ def convert_flowing(
                     elif _should_image_fallback_directly(analysis, options):
                         if body_only:
                             skip_pre, _ = should_skip_page_before_ocr(
-                                page_index=pno,
-                                total_pages=total_pages,
+                                page_index=role_pno,
+                                total_pages=orig_total_pages,
                                 geom=geom,
                                 median_w=median_w,
                                 median_h=median_h,
@@ -3325,8 +3360,8 @@ def convert_flowing(
                                 continue
                             if body_only:
                                 skip_vis, _ = should_skip_page_before_ocr(
-                                    page_index=pno,
-                                    total_pages=total_pages,
+                                    page_index=role_pno,
+                                    total_pages=orig_total_pages,
                                     geom=geom,
                                     median_w=median_w,
                                     median_h=median_h,
@@ -3345,8 +3380,8 @@ def convert_flowing(
                         # NATIVE (or clean HYBRID_OCR) page under body_only / mixed book mode
                         if body_only:
                             skip_pre, _ = should_skip_page_before_ocr(
-                                page_index=pno,
-                                total_pages=total_pages,
+                                page_index=role_pno,
+                                total_pages=orig_total_pages,
                                 geom=geom,
                                 median_w=median_w,
                                 median_h=median_h,
@@ -3481,18 +3516,22 @@ def convert_flowing(
                         continue
 
                     if _should_use_ocr(analysis, options):
+                        role_pno_s = (
+                            int(getattr(geom, "source_page_index", pno)) if is_subset_doc else pno
+                        )
                         page_ir, used_ocr = _process_ocr_page_to_ir(
                             fitz_page,
                             pno,
                             geom,
                             analysis,
                             options,
-                            ocr,
+                            eff_ocr,
                             pre.pdf_bytes,
-                            total_pages=total_pages,
+                            total_pages=orig_total_pages,
                             median_w=median_w,
                             median_h=median_h,
                             toc_titles=toc_titles_by_page.get(pno, []),
+                            role_page_index=role_pno_s,
                         )
                         if page_ir.source_kind == "blank_scan":
                             stats.blank_pages += 1
@@ -3593,6 +3632,8 @@ def convert_flowing(
         stats.elapsed_sec = round(time.perf_counter() - t0, 3)
         return doc, stats
     finally:
+        if owned_ocr is not None:
+            owned_ocr.close()
         plumber_pool.close()
         try:
             fitz_doc.close()

@@ -73,6 +73,9 @@ _CHAPTER_GLUED_TITLE_RE = re.compile(
     r"^(第[一二三四五六七八九十百千万零〇两0-9]{1,6}[章节篇部卷回编讲课节款目条])\s*([^\s，。、；：？！:;,.\)\]）】》」』”’].*)$"
 )
 _MARGIN_NUM_RE = re.compile(r"^\d{1,4}$")
+_FUSED_RIGHT_MARGIN_NUM_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff。！？；：、，”’）》」』\]])([ \t]*\d{1,3})$"
+)
 _ROMAN_VALS = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
 
@@ -396,19 +399,30 @@ def _detect_closed_grid_tables(
     all_words: list[OCRWord],
     sx: float,
     sy: float,
+    *,
+    gray: np.ndarray | None = None,
 ) -> tuple[list[TableBlock], set[int]]:
     """Detect only high-confidence closed-grid tables (>=2H x >=2V + >=90% word coverage).
 
     Returns ``(table_blocks, consumed_word_indices)``.
     """
-    if img_arr is None or not all_words:
+    if (img_arr is None and gray is None) or not all_words:
         return [], set()
 
-    h, w = img_arr.shape[:2]
+    if gray is not None:
+        gray_u8 = _rgb_to_gray_ndarray(gray)
+        h, w = gray_u8.shape[:2]
+    else:
+        assert img_arr is not None
+        h, w = img_arr.shape[:2]
+        if h < 60 or w < 60:
+            return [], set()
+        gray_u8 = _rgb_to_gray_ndarray(img_arr)
+
     if h < 60 or w < 60:
         return [], set()
 
-    gray = _rgb_to_gray_ndarray(img_arr)
+    gray = gray_u8
     binary = _adaptive_threshold_inv(gray, block_size=15, c_offset=-2)
 
     h_kernel_len = max(25, w // 28) | 1
@@ -1229,6 +1243,7 @@ def _strip_outer_margin_numbers(
     # Compute main text column [body_left, body_right] from non-numeric body segments
     body_x0s: list[float] = []
     body_x1s: list[float] = []
+    pure_body_x1s: list[float] = []
     for row in rows:
         non_num_segs = [
             s for s in row["segments"] if not _MARGIN_NUM_RE.fullmatch(s["text"].strip())
@@ -1240,6 +1255,8 @@ def _strip_outer_margin_numbers(
         if (rx1 - rx0) >= page_w * 0.30:
             body_x0s.append(rx0)
             body_x1s.append(rx1)
+            if not _FUSED_RIGHT_MARGIN_NUM_RE.search(non_num_segs[-1]["text"].strip()):
+                pure_body_x1s.append(rx1)
 
     if len(body_x0s) < 3:
         return rows
@@ -1247,7 +1264,11 @@ def _strip_outer_margin_numbers(
     body_x0s.sort()
     body_x1s.sort()
     body_left = body_x0s[max(0, int(len(body_x0s) * 0.15))]
-    body_right = body_x1s[min(len(body_x1s) - 1, int(len(body_x1s) * 0.85))]
+    if len(pure_body_x1s) >= 3:
+        pure_body_x1s.sort()
+        body_right = pure_body_x1s[min(len(pure_body_x1s) - 1, int(len(pure_body_x1s) * 0.85))]
+    else:
+        body_right = body_x1s[min(len(body_x1s) - 1, int(len(body_x1s) * 0.75))]
     if body_right - body_left < page_w * 0.30:
         return rows
 
@@ -1265,8 +1286,6 @@ def _strip_outer_margin_numbers(
                 and (sx1 <= body_left - med_h * 0.6 or sx0 >= body_right + med_h * 0.5)
             ):
                 continue
-            cleaned.append(row)
-            continue
 
         changed = False
         # Strip leading outer-left margin number (must sit strictly left of body_left)
@@ -1282,6 +1301,32 @@ def _strip_outer_margin_numbers(
             if segs[-1]["bbox"][0] >= body_right + med_h * 0.5 and gap_r >= med_h * 0.80:
                 segs = segs[:-1]
                 changed = True
+
+        # Strip fused trailing outer-right margin number when detector merged line + margin digit into one box
+        if segs:
+            last_seg = segs[-1]
+            lsx0, lsy0, lsx1, lsy1 = last_seg["bbox"]
+            row_x0 = segs[0]["bbox"][0]
+            yc_last = (lsy0 + lsy1) * 0.5
+            if (
+                0.08 * page_h <= yc_last <= 0.90 * page_h
+                and row_x0 <= body_left + med_h * 3.5
+                and (body_right - row_x0) >= (body_right - body_left) * 0.60
+                and lsx0 <= body_right - med_h * 1.5
+                and lsx1 >= body_right + med_h * 0.75
+            ):
+                last_txt = last_seg["text"].strip()
+                m_fused = _FUSED_RIGHT_MARGIN_NUM_RE.search(last_txt)
+                if m_fused:
+                    trimmed_txt = last_txt[: m_fused.start(1)].rstrip()
+                    if trimmed_txt:
+                        clamped_x1 = max(lsx0 + 4.0, min(lsx1, body_right))
+                        segs[-1] = {
+                            **last_seg,
+                            "text": trimmed_txt,
+                            "bbox": (lsx0, lsy0, clamped_x1, lsy1),
+                        }
+                        changed = True
 
         if not segs:
             continue
@@ -1310,6 +1355,7 @@ def rebuild_ocr_page(
     img_rgb: Any = None,
     *,
     gray_arr: np.ndarray | None = None,
+    known_skew_angle: float | None = None,
 ) -> PageIR:
     """Convert raw OCRPageResult (+ optional RGB/grayscale page image) into a structured PageIR."""
     warnings = list(ocr_result.warnings)
@@ -1334,9 +1380,12 @@ def rebuild_ocr_page(
     sx = page_geom.width_pt / float(img_w)
     sy = page_geom.height_pt / float(img_h)
 
-    skew_angle = float(ocr_result.angle_deg or 0.0)
-    if abs(skew_angle) < 0.5 and img_arr is not None:
-        skew_angle = estimate_skew_angle(img_arr, min_angle_deg=0.5, max_angle_deg=15.0)
+    if known_skew_angle is not None:
+        skew_angle = float(known_skew_angle)
+    else:
+        skew_angle = float(ocr_result.angle_deg or 0.0)
+        if abs(skew_angle) < 0.5 and img_arr is not None:
+            skew_angle = estimate_skew_angle(img_arr, min_angle_deg=0.5, max_angle_deg=15.0)
 
     if ocr_result.is_empty:
         return PageIR(
@@ -1363,8 +1412,10 @@ def rebuild_ocr_page(
     # Closed-grid table detection (strict gate + anti-photo texture & 2D density double gate)
     table_blocks: list[TableBlock] = []
     consumed_words: set[int] = set()
-    if img_arr is not None:
-        table_blocks, consumed_words = _detect_closed_grid_tables(img_arr, all_words, sx, sy)
+    if img_arr is not None or logo_gray is not None:
+        table_blocks, consumed_words = _detect_closed_grid_tables(
+            img_arr, all_words, sx, sy, gray=logo_gray
+        )
 
     # Build remaining non-table OCR lines in PDF point coordinates (derotated if OCR reported tilt)
     consumed_line_indices: set[int] = set()

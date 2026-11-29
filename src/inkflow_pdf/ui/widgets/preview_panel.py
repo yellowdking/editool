@@ -15,10 +15,10 @@ Two integrated sub-views switched via a top ``SegmentedControl``:
      unlocked.
 2. **质量体检 (``report``)**:
    - Conversion diagnostics cards (elapsed time, converted pages, extracted
-     characters, tables detected/merged, images extracted, OCR pages & engine).
+     characters, tables detected/merged, images extracted, OCR pages).
    - Clickable per-page warnings list: clicking any page warning jumps directly
      to that source PDF page in the preview canvas!
-   - Prominent ``文字/排版异常？用强制 OCR 重转`` action CTA.
+   - Prominent ``强制 OCR 重转`` action CTA.
 """
 
 from __future__ import annotations
@@ -571,7 +571,7 @@ class PreviewPanel(QWidget):
     Signals:
         page_selection_changed(str, str, list): ``(item_id, canonical_page_range, sorted_pages)``
         unlock_requested(str): User clicked unlock for a locked PDF.
-        force_ocr_requested(str): User clicked ``文字/排版异常？用强制 OCR 重转``.
+        force_ocr_requested(str): User clicked ``强制 OCR 重转``.
         open_output_requested(str): Open generated ``.docx``.
         reveal_output_requested(str): Reveal generated ``.docx`` in Explorer.
     """
@@ -668,8 +668,8 @@ class PreviewPanel(QWidget):
         # State 0: Empty / No selection
         self._empty_preview = EmptyStateWidget(
             "eye",
-            "选择 PDF 查看预览与选页",
-            "点击左侧队列中的任意文档，可逐页浏览并勾选转换页码",
+            "选择文件预览",
+            "",
             theme=self._tokens,
             parent=host,
         )
@@ -678,14 +678,17 @@ class PreviewPanel(QWidget):
         # State 1: Locked PDF prompt
         self._locked_preview = EmptyStateWidget(
             "lock",
-            "文档已加密，解锁后即可预览",
-            "输入打开密码解锁后，将自动渲染缩略图与高清页面",
+            "输入密码解锁",
+            "",
             icon_tone="warn",
             theme=self._tokens,
             parent=host,
         )
+        locked_btn = QPushButton("解锁", self._locked_preview)
+        locked_btn.setProperty("variant", "primary")
+        locked_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_locked_unlock = self._locked_preview.add_action(
-            "输入密码解锁",
+            locked_btn,
             self._on_unlock_clicked,
             variant="primary",
             icon_name="unlock",
@@ -695,8 +698,8 @@ class PreviewPanel(QWidget):
         # State 2: Invalid / Error PDF
         self._invalid_preview = EmptyStateWidget(
             "x-circle",
-            "无法预览此文档",
-            "文件可能已损坏、为空或页数为 0",
+            "无法预览",
+            "",
             icon_tone="err",
             theme=self._tokens,
             parent=host,
@@ -852,8 +855,8 @@ class PreviewPanel(QWidget):
 
         self._empty_report = EmptyStateWidget(
             "check-circle",
-            "转换完成后生成质量体检报告",
-            "将展示耗时、提取统计、OCR 引擎详情与逐页可跳转警告",
+            "暂无报告",
+            "",
             theme=self._tokens,
             parent=host,
         )
@@ -880,7 +883,7 @@ class PreviewPanel(QWidget):
         rh_top = QHBoxLayout()
         rh_top.setContentsMargins(0, 0, 0, 0)
         rh_top.setSpacing(8)
-        self._rep_title_lbl = QLabel("文档质量体检", self._rep_header_card)
+        self._rep_title_lbl = QLabel("质量体检", self._rep_header_card)
         self._rep_title_lbl.setProperty("role", "section")
         self._rep_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         rh_top.addWidget(self._rep_title_lbl, 1)
@@ -921,17 +924,16 @@ class PreviewPanel(QWidget):
         rd_lay.setContentsMargins(0, 2, 0, 0)
         rd_lay.setSpacing(6)
 
-        self._btn_copy_report = QPushButton("复制报告摘要", self._rep_diag_row)
+        self._btn_copy_report = QPushButton("复制摘要", self._rep_diag_row)
         self._btn_copy_report.setObjectName("ReportCopySummaryBtn")
         self._btn_copy_report.setProperty("variant", "outline")
         self._btn_copy_report.setProperty("compact", True)
         self._btn_copy_report.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_copy_report.setIconSize(QSize(13, 13))
-        self._btn_copy_report.setToolTip("复制结构化质量体检摘要与逐页警告到剪贴板")
         self._btn_copy_report.clicked.connect(self.copy_report_summary)
         rd_lay.addWidget(self._btn_copy_report)
 
-        self._btn_apply_preset = QPushButton("一键套用推荐预设", self._rep_diag_row)
+        self._btn_apply_preset = QPushButton("套用推荐预设", self._rep_diag_row)
         self._btn_apply_preset.setObjectName("ReportApplyPresetBtn")
         self._btn_apply_preset.setProperty("variant", "accent")
         self._btn_apply_preset.setProperty("compact", True)
@@ -950,42 +952,28 @@ class PreviewPanel(QWidget):
         self._book_recommend_card.setObjectName("BookRecommendBanner")
         self._book_recommend_card.setProperty("banner", True)
         self._book_recommend_card.setProperty("tone", "info")
-        br_lay = QVBoxLayout(self._book_recommend_card)
-        br_lay.setContentsMargins(11, 9, 11, 9)
-        br_lay.setSpacing(7)
+        br_lay = QHBoxLayout(self._book_recommend_card)
+        br_lay.setContentsMargins(11, 8, 10, 8)
+        br_lay.setSpacing(8)
 
-        br_top = QHBoxLayout()
-        br_top.setContentsMargins(0, 0, 0, 0)
-        br_top.setSpacing(7)
         self._book_rec_icon = QLabel(self._book_recommend_card)
         self._book_rec_icon.setFixedSize(16, 16)
         self._book_rec_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        br_top.addWidget(self._book_rec_icon, 0, Qt.AlignmentFlag.AlignTop)
+        br_lay.addWidget(self._book_rec_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._book_rec_lbl = QLabel(
-            "检测到疑似扫描书籍，建议开启「专注正文」自动过滤封面、版权页、扉页与致谢页。",
-            self._book_recommend_card,
-        )
+        self._book_rec_lbl = QLabel("检测到书籍版式", self._book_recommend_card)
         self._book_rec_lbl.setWordWrap(True)
-        br_top.addWidget(self._book_rec_lbl, 1)
-        br_lay.addLayout(br_top)
+        br_lay.addWidget(self._book_rec_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        br_act = QHBoxLayout()
-        br_act.setContentsMargins(23, 0, 0, 0)
-        br_act.setSpacing(6)
-        self._btn_enable_body_only = QPushButton("一键开启专注正文", self._book_recommend_card)
+        self._btn_enable_body_only = QPushButton("开启专注正文", self._book_recommend_card)
         self._btn_enable_body_only.setObjectName("ReportEnableBodyOnlyBtn")
         self._btn_enable_body_only.setProperty("variant", "accent")
         self._btn_enable_body_only.setProperty("compact", True)
+        self._btn_enable_body_only.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._btn_enable_body_only.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_enable_body_only.setIconSize(QSize(13, 13))
-        self._btn_enable_body_only.setToolTip(
-            "开启转换配置中的「专注正文」，自动跳过封面、版权页、致谢与纯空白页"
-        )
         self._btn_enable_body_only.clicked.connect(self._on_enable_body_only_clicked)
-        br_act.addWidget(self._btn_enable_body_only, 0)
-        br_act.addStretch(1)
-        br_lay.addLayout(br_act)
+        br_lay.addWidget(self._btn_enable_body_only, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._book_recommend_card.setVisible(False)
         body.addWidget(self._book_recommend_card)
@@ -1001,7 +989,7 @@ class PreviewPanel(QWidget):
         self._tile_chars = _MetricTile("提取字数", "—", theme=self._tokens, parent=body_w)
         self._tile_tables = _MetricTile("识别表格", "—", theme=self._tokens, parent=body_w)
         self._tile_images = _MetricTile("提取图片", "—", theme=self._tokens, parent=body_w)
-        self._tile_ocr = _MetricTile("OCR 页数 / 引擎", "—", theme=self._tokens, parent=body_w)
+        self._tile_ocr = _MetricTile("OCR 页数", "—", theme=self._tokens, parent=body_w)
         self._tile_skipped_non_body = _MetricTile(
             "已过滤非正文页", "—", theme=self._tokens, parent=body_w
         )
@@ -1032,11 +1020,11 @@ class PreviewPanel(QWidget):
 
         w_head = QHBoxLayout()
         w_head.setContentsMargins(0, 0, 0, 0)
-        self._warnings_title_lbl = QLabel("逐页质量提示", self._warnings_card)
+        self._warnings_title_lbl = QLabel("逐页提示", self._warnings_card)
         self._warnings_title_lbl.setProperty("role", "section")
         w_head.addWidget(self._warnings_title_lbl)
         w_head.addStretch(1)
-        self._warnings_hint_lbl = QLabel("点击跳转原 PDF 页", self._warnings_card)
+        self._warnings_hint_lbl = QLabel("点击跳页", self._warnings_card)
         self._warnings_hint_lbl.setProperty("role", "muted")
         w_head.addWidget(self._warnings_hint_lbl)
         wc_lay.addLayout(w_head)
@@ -1049,7 +1037,7 @@ class PreviewPanel(QWidget):
         body.addWidget(self._warnings_card)
 
         # Prominent Force-OCR Recovery CTA
-        self._btn_force_ocr = QPushButton("文字/排版异常？用强制 OCR 重转", body_w)
+        self._btn_force_ocr = QPushButton("强制 OCR 重转", body_w)
         self._btn_force_ocr.setObjectName("ReportForceOcrBtn")
         self._btn_force_ocr.setProperty("variant", "outline")
         self._btn_force_ocr.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1255,15 +1243,20 @@ class PreviewPanel(QWidget):
             self._pages_state_stack.setCurrentIndex(1)
             return
         if item.status_key == "INVALID" or item.page_count <= 0:
-            msg = item.error_message or (
-                "正在分析 PDF 页面结构..." if item.status_key == "PREFLIGHTING" else "文件已损坏或不包含可预览页面"
-            )
-            self._invalid_preview.set_content(
-                title="正在预检文档..." if item.status_key == "PREFLIGHTING" else "无法预览此文档",
-                subtitle=msg,
-                icon_name="scan" if item.status_key == "PREFLIGHTING" else "x-circle",
-                icon_tone="info" if item.status_key == "PREFLIGHTING" else "err",
-            )
+            if item.status_key == "PREFLIGHTING":
+                self._invalid_preview.set_content(
+                    title="预检中",
+                    subtitle="",
+                    icon_name="scan",
+                    icon_tone="info",
+                )
+            else:
+                self._invalid_preview.set_content(
+                    title="无法预览",
+                    subtitle=item.error_message or "",
+                    icon_name="x-circle",
+                    icon_tone="err",
+                )
             self._pages_state_stack.setCurrentIndex(2)
             return
 
@@ -1652,7 +1645,7 @@ class PreviewPanel(QWidget):
             st_lbl, st_tone = status_map.get(item.status_key, ("已完成", "ok"))
             self._rep_status_badge.set_badge(st_lbl, st_tone)
 
-            mode_zh = "可编辑流式" if rep.mode == ConvertMode.FLOWING else "精准版面"
+            mode_zh = "流式文档" if rep.mode == ConvertMode.FLOWING else "精准版面"
             preset_zh = PRESETS[rep.preset].name_zh if rep.preset in PRESETS else rep.preset.value
             size_str = format_file_size(rep.output_size_bytes) if rep.output_size_bytes > 0 else "—"
             skipped_non_body = int(getattr(rep, "skipped_non_body_pages", 0) or 0)
@@ -1661,8 +1654,6 @@ class PreviewPanel(QWidget):
                 meta_parts.append(f"去水印 {rep.watermarks_removed} 处")
             if skipped_non_body > 0:
                 meta_parts.append(f"已过滤非正文页：{skipped_non_body} 页")
-            if rep.sanitized:
-                meta_parts.append("安检通过")
             self._rep_meta_lbl.setText(" · ".join(meta_parts))
 
             has_output = bool(rep.output_path or item.output_path) and item.status_key in ("DONE", "PARTIAL")
@@ -1682,13 +1673,7 @@ class PreviewPanel(QWidget):
                 tbl_str += f" (合{rep.tables_merged})"
             self._tile_tables.set_value(tbl_str)
             self._tile_images.set_value(f"{rep.images_extracted} 张")
-
-            if rep.ocr_pages > 0:
-                self._tile_ocr.set_value(f"{rep.ocr_pages} 页 · WinRT")
-            elif rep.ocr_mode == OCRMode.OFF:
-                self._tile_ocr.set_value("0 页 · 已关闭")
-            else:
-                self._tile_ocr.set_value("0 页 · 原生")
+            self._tile_ocr.set_value(f"{rep.ocr_pages} 页")
 
             if skipped_non_body > 0:
                 self._tile_skipped_non_body.set_value(f"{skipped_non_body} 页")
@@ -1709,15 +1694,13 @@ class PreviewPanel(QWidget):
         else:
             # Preflight-only summary before conversion
             assert pf is not None
-            self._rep_status_badge.set_badge("待转换 · 预检摘要", "info")
+            self._rep_status_badge.set_badge("待转换", "info")
             self._rep_actions_row.setVisible(False)
             self._rep_diag_row.setVisible(True)
             self._tile_skipped_non_body.setVisible(False)
             self._recommended_preset = pf.recommended_preset
             preset_zh = PRESETS[pf.recommended_preset].name_zh
-            self._rep_meta_lbl.setText(
-                f"入队智能预检已完成 · 推荐预设「{preset_zh}」"
-            )
+            self._rep_meta_lbl.setText(f"推荐预设：{preset_zh}")
             self._sync_apply_preset_button()
             self._sync_book_recommend_banner()
             self._tile_elapsed.set_value("待转换")
@@ -1726,7 +1709,7 @@ class PreviewPanel(QWidget):
             self._tile_tables.set_value("—")
             self._tile_images.set_value("—")
             need_ocr = pf.scanned_pages + pf.garbled_pages + pf.hybrid_ocr_pages
-            self._tile_ocr.set_value(f"预计 {need_ocr} 页 · WinRT" if need_ocr > 0 else "无需 OCR")
+            self._tile_ocr.set_value(f"预计 {need_ocr} 页" if need_ocr > 0 else "0 页")
 
             pf_warnings = list(pf.warnings)
             for pa in pf.page_analyses:
@@ -1752,8 +1735,8 @@ class PreviewPanel(QWidget):
             self._btn_apply_preset.setVisible(False)
             return
         preset_zh = PRESETS[rec].name_zh
-        self._btn_apply_preset.setText("一键套用推荐预设")
-        self._btn_apply_preset.setToolTip(f"将全局转换预设切换为「{preset_zh}」")
+        self._btn_apply_preset.setText("套用推荐预设")
+        self._btn_apply_preset.setToolTip(f"切换为「{preset_zh}」")
         self._btn_apply_preset.setVisible(True)
 
     def _sync_book_recommend_banner(self) -> None:
@@ -1837,7 +1820,7 @@ class PreviewPanel(QWidget):
             if preset_zh:
                 pf_metrics.append(f"推荐预设「{preset_zh}」")
             if bool(getattr(pf, "looks_like_book", False)):
-                pf_metrics.append("疑似扫描书籍（建议开启专注正文）")
+                pf_metrics.append("检测到书籍版式")
             lines.append("预检指标：" + " · ".join(pf_metrics))
         else:
             lines.append(f"状态：{item.status_key}")
@@ -1845,11 +1828,11 @@ class PreviewPanel(QWidget):
                 lines.append(f"提示：{item.error_message}")
 
         if self._current_warnings:
-            lines.append(f"逐页质量提示（共 {len(self._current_warnings)} 条）：")
+            lines.append(f"逐页提示（共 {len(self._current_warnings)} 条）：")
             for warn in self._current_warnings:
                 lines.append(f"- {warn}")
         else:
-            lines.append("逐页质量提示：未检出异常告警")
+            lines.append("逐页提示：无异常告警")
 
         return "\n".join(lines)
 
@@ -1861,7 +1844,7 @@ class PreviewPanel(QWidget):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(summary)
-        self.toast_requested.emit("已复制质量体检摘要到剪贴板", "ok")
+        self.toast_requested.emit("已复制质量体检摘要", "ok")
         return summary
 
     def _on_apply_preset_clicked(self) -> None:
@@ -1869,17 +1852,17 @@ class PreviewPanel(QWidget):
             return
         preset_zh = PRESETS[self._recommended_preset].name_zh
         self.apply_preset_requested.emit(self._recommended_preset)
-        self.toast_requested.emit(f"已套用推荐预设「{preset_zh}」", "ok")
+        self.toast_requested.emit(f"已套用「{preset_zh}」", "ok")
 
     def _on_enable_body_only_clicked(self) -> None:
         self.enable_body_only_requested.emit()
-        self.toast_requested.emit("已开启「专注正文」，将自动过滤封面/版权/致谢等非正文页", "ok")
+        self.toast_requested.emit("已开启专注正文", "ok")
 
     def _populate_warnings(self, warnings: Sequence[str]) -> None:
         t = self._tokens
         cleaned = [str(w).strip() for w in warnings if str(w).strip()]
         if not cleaned:
-            ok_lbl = QLabel("未检出异常告警，文档结构与文本编码状态良好。", self._warnings_card)
+            ok_lbl = QLabel("无异常告警", self._warnings_card)
             ok_lbl.setWordWrap(True)
             ok_lbl.setStyleSheet(
                 f"color: {t.badge_ok_fg}; background-color: {t.badge_ok_bg};"

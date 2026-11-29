@@ -1,12 +1,15 @@
-"""Preferences & environment diagnostics page backed by ``ConfigManager``."""
+"""Preferences & OCR configuration page backed by ``ConfigManager``."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import sys
-from typing import Optional
+import threading
+from typing import Any, Optional
+import uuid
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
@@ -25,19 +28,20 @@ from PySide6.QtWidgets import (
 )
 
 from inkflow_pdf import __version__
+from inkflow_pdf.core import models as core_models
 from inkflow_pdf.core.config import (
     VALID_AFTER_CONVERT_ACTIONS,
     AppConfig,
     ConfigManager,
 )
 from inkflow_pdf.core.fs_utils import (
-    can_enable_portable_mode,
     get_app_data_dir,
     is_portable_mode,
+    safe_remove,
     set_portable_mode,
 )
 from inkflow_pdf.core.models import ConflictPolicy, ConvertMode, PresetId
-from inkflow_pdf.core.presets import get_preset, list_presets
+from inkflow_pdf.core.presets import list_presets
 from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
 from inkflow_pdf.ui.icons import get_brand_pixmap, get_icon
 from inkflow_pdf.ui.theme import get_theme_manager, resolve_theme_tokens
@@ -51,28 +55,50 @@ from inkflow_pdf.ui.widgets.common import (
 )
 
 APP_NAME = "EdiTool"
-APP_SUBTITLE = "本地离线 PDF 转 Word 工作台"
+APP_SUBTITLE = "PDF 转 Word"
+DEFAULT_OCR_HUB_URL = "127.0.0.1:18620"
 
 _LANG_FRIENDLY_NAMES: dict[str, str] = {
-    "zh-hans-cn": "简体中文 (zh-Hans-CN)",
-    "zh-hans": "简体中文 (zh-Hans)",
-    "zh-hant-tw": "繁体中文 (zh-Hant-TW)",
-    "zh-hant-hk": "繁体中文 (zh-Hant-HK)",
-    "en-us": "英语 · 美国 (en-US)",
-    "en-gb": "英语 · 英国 (en-GB)",
-    "ja": "日语 (ja)",
-    "ko": "韩语 (ko)",
+    "zh-hans-cn": "简体中文",
+    "zh-hans": "简体中文",
+    "zh-cn": "简体中文",
+    "zh-sg": "简体中文",
+    "zh-hant-tw": "繁体中文",
+    "zh-hant-hk": "繁体中文",
+    "zh-hant": "繁体中文",
+    "zh-tw": "繁体中文",
+    "zh-hk": "繁体中文",
+    "en-us": "英语",
+    "en-gb": "英语",
+    "en": "英语",
+    "ja": "日语",
+    "ja-jp": "日语",
+    "ko": "韩语",
+    "ko-kr": "韩语",
+    "system-profile": "系统默认",
 }
 
-_OCR_INSTALL_GUIDE = (
-    "如需离线识别中文扫描件或乱码 PDF，请打开 Windows「设置 → 时间和语言 → 语言和区域」，"
-    "添加或展开「中文(简体，中国)」→「语言选项」，安装光学字符识别（OCR）组件后点击「重新检测」。"
+_OCR_MISSING_CN_HINT = "未安装中文识别语言包"
+_OCR_UNAVAILABLE_HINT = "未检测到本地识别语言包"
+
+_ALLOWED_HUB_ERRORS = frozenset(
+    {
+        "未连接",
+        "连接超时",
+        "请求超时",
+        "认证失败",
+        "密钥错误",
+        "禁止访问",
+        "请求受限",
+        "地址无效",
+        "服务异常",
+    }
 )
 
 
 @dataclass
 class OcrStatusInfo:
-    """Snapshot of local Windows native WinRT OCR availability."""
+    """Snapshot of local offline OCR availability."""
 
     available: bool = False
     has_chinese: bool = False
@@ -80,18 +106,24 @@ class OcrStatusInfo:
     reason: str = ""
 
 
-def probe_winrt_ocr_status() -> OcrStatusInfo:
-    """Lightweight read-only probe of Windows native WinRT OCR language packs.
+@dataclass
+class _FallbackHubProbeResult:
+    """Fallback probe payload when ``engine.ocr.probe_ocr_hub`` is unavailable."""
 
-    Reads ``OcrEngine.available_recognizer_languages`` without creating an
-    ``asyncio.Runner`` or holding long-lived WinRT engines on the GUI thread.
-    """
+    ok: bool = False
+    latency_ms: int = 0
+    message: str = ""
+    version: str = ""
+
+
+def probe_winrt_ocr_status() -> OcrStatusInfo:
+    """Lightweight read-only probe of local offline OCR language packs."""
     if sys.platform != "win32":
         return OcrStatusInfo(
             available=False,
             has_chinese=False,
             languages=[],
-            reason="WinRT 离线 OCR 仅在 Windows 10/11 环境可用。",
+            reason="仅支持 Windows 10/11",
         )
     try:
         from winrt.windows.media.ocr import OcrEngine
@@ -113,17 +145,16 @@ def probe_winrt_ocr_status() -> OcrStatusInfo:
                 available=True,
                 has_chinese=has_cn,
                 languages=langs,
-                reason="" if has_cn else _OCR_INSTALL_GUIDE,
+                reason="" if has_cn else _OCR_MISSING_CN_HINT,
             )
 
-        # Fallback: check user profile recognizer
         try:
             if OcrEngine.try_create_from_user_profile_languages() is not None:
                 return OcrStatusInfo(
                     available=True,
                     has_chinese=False,
                     languages=["system-profile"],
-                    reason=_OCR_INSTALL_GUIDE,
+                    reason=_OCR_MISSING_CN_HINT,
                 )
         except Exception:
             pass
@@ -132,15 +163,72 @@ def probe_winrt_ocr_status() -> OcrStatusInfo:
             available=False,
             has_chinese=False,
             languages=[],
-            reason=_OCR_INSTALL_GUIDE,
+            reason=_OCR_UNAVAILABLE_HINT,
         )
-    except Exception as exc:
+    except Exception:
         return OcrStatusInfo(
             available=False,
             has_chinese=False,
             languages=[],
-            reason=f"无法检测 Windows WinRT OCR 组件（{exc}）。{_OCR_INSTALL_GUIDE}",
+            reason=_OCR_UNAVAILABLE_HINT,
         )
+
+
+def probe_ocr_hub(url: str, api_key: str = "", timeout: float = 5.0) -> Any:
+    """Invoke ``inkflow_pdf.engine.ocr.probe_ocr_hub`` with graceful fallback."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="地址无效")
+
+    try:
+        from inkflow_pdf.engine import ocr as ocr_mod
+
+        fn = getattr(ocr_mod, "probe_ocr_hub", None)
+        if fn is None:
+            try:
+                from inkflow_pdf.engine.ocr import ocr_hub as hub_mod  # type: ignore[import-not-found]
+
+                fn = getattr(hub_mod, "probe_ocr_hub", None)
+            except Exception:
+                fn = None
+        if callable(fn):
+            return fn(cleaned, api_key=api_key, timeout=timeout)
+    except Exception:
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+    if "://" in cleaned:
+        scheme, _, rest = cleaned.partition("://")
+        if scheme.lower() not in ("http", "https", "ocrhub", "ocrhubs") or not rest.strip("/"):
+            return _FallbackHubProbeResult(ok=False, latency_ms=0, message="地址无效")
+    elif cleaned.startswith(":"):
+        return _FallbackHubProbeResult(ok=False, latency_ms=0, message="地址无效")
+
+    return _FallbackHubProbeResult(ok=False, latency_ms=0, message="未连接")
+
+
+def _format_hub_probe_text(ok: bool, latency_ms: int, raw_message: str) -> str:
+    """Normalize OCR Hub probe results to concise minimalist status text."""
+    if ok:
+        return f"已连通 {max(0, int(latency_ms))}ms"
+
+    msg = str(raw_message or "").strip()
+    if msg in _ALLOWED_HUB_ERRORS:
+        return msg
+
+    lower = msg.lower()
+    if "超时" in msg or "timeout" in lower or "timed out" in lower:
+        return "连接超时"
+    if "认证" in msg or "密钥" in msg or "401" in lower or "auth" in lower or "signature" in lower:
+        return "认证失败"
+    if "禁止" in msg or "403" in lower or "forbidden" in lower:
+        return "禁止访问"
+    if "受限" in msg or "频繁" in msg or "429" in lower or "rate" in lower:
+        return "请求受限"
+    if "地址" in msg or "无效" in msg or "invalid" in lower or "url" in lower:
+        return "地址无效"
+    if "异常" in msg or "500" in lower or "502" in lower or "503" in lower:
+        return "服务异常"
+    return "未连接"
 
 
 def _current_tokens(theme: Optional[ThemeTokens | ThemeMode | str] = None) -> ThemeTokens:
@@ -153,7 +241,43 @@ def _current_tokens(theme: Optional[ThemeTokens | ThemeMode | str] = None) -> Th
 
 
 def _format_lang_tag(tag: str) -> str:
-    return _LANG_FRIENDLY_NAMES.get(tag.lower(), tag)
+    norm = str(tag or "").strip().lower()
+    if not norm:
+        return ""
+    if norm in _LANG_FRIENDLY_NAMES:
+        return _LANG_FRIENDLY_NAMES[norm]
+    if norm.startswith(("zh-hant", "zh-tw", "zh-hk", "zh-mo")):
+        return "繁体中文"
+    if norm.startswith("zh"):
+        return "简体中文"
+    if norm.startswith("en"):
+        return "英语"
+    if norm.startswith("ja"):
+        return "日语"
+    if norm.startswith("ko"):
+        return "韩语"
+    if norm.startswith("fr"):
+        return "法语"
+    if norm.startswith("de"):
+        return "德语"
+    if norm.startswith("es"):
+        return "西班牙语"
+    if norm.startswith("ru"):
+        return "俄语"
+    return "其他语言"
+
+
+def _normalize_provider_key(raw: Any) -> str:
+    val = getattr(raw, "value", raw)
+    s = str(val or "auto").strip().lower()
+    if s == "winrt":
+        return "local"
+    return s if s in ("auto", "ocr_hub", "local") else "auto"
+
+
+def _normalize_hub_model(raw: Any) -> str:
+    s = str(raw or "accurate").strip().lower()
+    return s if s in ("accurate", "fast") else "accurate"
 
 
 class SettingsPage(QWidget):
@@ -166,6 +290,8 @@ class SettingsPage(QWidget):
     portable_mode_changed = Signal(bool, str)
     toast_requested = Signal(str, str)
     open_data_dir_requested = Signal(str)
+    ocr_hub_probed = Signal(bool, str)
+    _hub_probe_finished = Signal(int, bool, int, str)
 
     def __init__(
         self,
@@ -180,6 +306,10 @@ class SettingsPage(QWidget):
         self._tokens = _current_tokens(theme)
         self._loading = False
         self._ocr_status = OcrStatusInfo()
+        self._ocr_status_checked = False
+        self._hub_probe_seq = 0
+
+        self._hub_probe_finished.connect(self._on_hub_probe_finished)
 
         self._build_ui()
         self.load_from_config(self._config_manager.config)
@@ -201,8 +331,8 @@ class SettingsPage(QWidget):
         root.setSpacing(0)
 
         self._header = PageHeaderBar(
-            "偏好设置",
-            subtitle="外观主题、默认转换策略、离线 OCR 与本地数据管理",
+            "设置",
+            subtitle="",
             parent=self,
         )
         root.addWidget(self._header)
@@ -248,20 +378,16 @@ class SettingsPage(QWidget):
         root.addWidget(self._scroll, 1)
 
     # ------------------------------------------------------------------
-    # Card Builders
+    # Card Builders (strict parent=card, zero WA_NativeWindow)
     # ------------------------------------------------------------------
 
     def _build_appearance_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
-        card = CardFrame(
-            "外观与主题",
-            "在 Paper Monochrome 浅色与 Obsidian Graphite 深色之间自由切换，并同步 Windows 原生标题栏。",
-            parent=parent,
-        )
+        card = CardFrame("外观", "", parent=parent)
         self._theme_segment = SegmentedControl(
             [
                 (ThemeMode.SYSTEM.value, "跟随系统", "monitor"),
-                (ThemeMode.LIGHT.value, "浅色 · Paper", "sun"),
-                (ThemeMode.DARK.value, "深色 · Obsidian", "moon"),
+                (ThemeMode.LIGHT.value, "浅色", "sun"),
+                (ThemeMode.DARK.value, "深色", "moon"),
             ],
             current=ThemeMode.SYSTEM.value,
             theme=self._tokens,
@@ -273,11 +399,7 @@ class SettingsPage(QWidget):
         return card
 
     def _build_defaults_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
-        card = CardFrame(
-            "默认输出与转换策略",
-            "新导入工作台的任务默认沿用此处配置（单个文件的页码范围与密码仅在工作台内存独立管理）。",
-            parent=parent,
-        )
+        card = CardFrame("默认策略", "", parent=parent)
         grid = QGridLayout()
         grid.setContentsMargins(0, 2, 0, 0)
         grid.setHorizontalSpacing(14)
@@ -286,10 +408,10 @@ class SettingsPage(QWidget):
         grid.setColumnStretch(1, 1)
 
         # Row 0: output dir strategy
-        lbl_out = QLabel("默认输出位置", card)
+        lbl_out = QLabel("输出位置", card)
         lbl_out.setProperty("role", "subtitle")
         self._out_mode_segment = SegmentedControl(
-            [("source", "保存到原文件同目录"), ("custom", "保存到指定文件夹")],
+            [("source", "原文件目录"), ("custom", "指定目录")],
             current="source",
             theme=self._tokens,
             parent=card,
@@ -299,13 +421,13 @@ class SettingsPage(QWidget):
         grid.addWidget(self._out_mode_segment, 0, 1)
 
         # Row 1: custom output directory picker
-        lbl_dir = QLabel("自定义输出目录", card)
+        lbl_dir = QLabel("输出目录", card)
         lbl_dir.setProperty("role", "subtitle")
         dir_row = QHBoxLayout()
         dir_row.setContentsMargins(0, 0, 0, 0)
         dir_row.setSpacing(8)
         self._out_dir_edit = QLineEdit(card)
-        self._out_dir_edit.setPlaceholderText("未指定时自动输出至源 PDF 同目录")
+        self._out_dir_edit.setPlaceholderText("默认与源文件同目录")
         self._out_dir_edit.editingFinished.connect(self._save_from_controls)
         dir_row.addWidget(self._out_dir_edit, 1)
 
@@ -322,23 +444,23 @@ class SettingsPage(QWidget):
         grid.addLayout(dir_row, 1, 1)
 
         # Row 2: conflict policy
-        lbl_conflict = QLabel("同名文件策略", card)
+        lbl_conflict = QLabel("同名文件", card)
         lbl_conflict.setProperty("role", "subtitle")
         self._conflict_combo = QComboBox(card)
-        self._conflict_combo.addItem("自动追加序号（推荐，永不覆盖）", ConflictPolicy.AUTO_RENAME.value)
-        self._conflict_combo.addItem("覆盖已有同名文件", ConflictPolicy.OVERWRITE.value)
-        self._conflict_combo.addItem("跳过已存在的输出文件", ConflictPolicy.SKIP.value)
+        self._conflict_combo.addItem("自动重命名", ConflictPolicy.AUTO_RENAME.value)
+        self._conflict_combo.addItem("覆盖已有文件", ConflictPolicy.OVERWRITE.value)
+        self._conflict_combo.addItem("跳过已有文件", ConflictPolicy.SKIP.value)
         self._conflict_combo.currentIndexChanged.connect(self._save_from_controls)
         grid.addWidget(lbl_conflict, 2, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self._conflict_combo, 2, 1)
 
         # Row 3: default convert mode
-        lbl_mode = QLabel("默认转换模式", card)
+        lbl_mode = QLabel("转换模式", card)
         lbl_mode.setProperty("role", "subtitle")
         self._mode_segment = SegmentedControl(
             [
-                (ConvertMode.FLOWING.value, "可编辑流式文档（推荐）"),
-                (ConvertMode.EXACT.value, "精准保留版面"),
+                (ConvertMode.FLOWING.value, "流式文档"),
+                (ConvertMode.EXACT.value, "精准版面"),
             ],
             current=ConvertMode.FLOWING.value,
             theme=self._tokens,
@@ -349,32 +471,22 @@ class SettingsPage(QWidget):
         grid.addWidget(self._mode_segment, 3, 1)
 
         # Row 4: default preset
-        lbl_preset = QLabel("默认场景预设", card)
+        lbl_preset = QLabel("场景预设", card)
         lbl_preset.setProperty("role", "subtitle")
-        preset_col = QVBoxLayout()
-        preset_col.setContentsMargins(0, 0, 0, 0)
-        preset_col.setSpacing(4)
         self._preset_combo = QComboBox(card)
         for spec in list_presets():
-            self._preset_combo.addItem(f"{spec.name_zh}（{spec.name_en}）", spec.id.value)
+            self._preset_combo.addItem(spec.name_zh, spec.id.value)
         self._preset_combo.currentIndexChanged.connect(self._on_preset_changed)
-        preset_col.addWidget(self._preset_combo)
-
-        self._preset_desc_lbl = QLabel("", card)
-        self._preset_desc_lbl.setProperty("role", "muted")
-        self._preset_desc_lbl.setWordWrap(True)
-        preset_col.addWidget(self._preset_desc_lbl)
-
-        grid.addWidget(lbl_preset, 4, 0, Qt.AlignmentFlag.AlignTop)
-        grid.addLayout(preset_col, 4, 1)
+        grid.addWidget(lbl_preset, 4, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._preset_combo, 4, 1)
 
         # Row 5: three-state post-conversion action
-        lbl_after = QLabel("转换完成后动作", card)
+        lbl_after = QLabel("完成后", card)
         lbl_after.setProperty("role", "subtitle")
         self._after_action_combo = QComboBox(card)
-        self._after_action_combo.addItem("不自动打开", "none")
-        self._after_action_combo.addItem("单文件自动打开 Word（批量打开目录）", "open_word_single")
-        self._after_action_combo.addItem("自动打开输出目录", "open_dir")
+        self._after_action_combo.addItem("无", "none")
+        self._after_action_combo.addItem("打开文档", "open_word_single")
+        self._after_action_combo.addItem("打开目录", "open_dir")
         self._after_action_combo.currentIndexChanged.connect(self._on_after_action_changed)
         grid.addWidget(lbl_after, 5, 0, Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self._after_action_combo, 5, 1)
@@ -384,24 +496,20 @@ class SettingsPage(QWidget):
         return card
 
     def _build_performance_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
-        card = CardFrame(
-            "性能与进程并发",
-            "每个转换任务均运行在独立无头子进程中，单文件异常绝不拖垮主界面。",
-            parent=parent,
-        )
+        card = CardFrame("并发", "", parent=parent)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(14)
 
-        lbl = QLabel("Worker 并发进程数", card)
+        lbl = QLabel("并发数", card)
         lbl.setProperty("role", "subtitle")
         lbl.setMinimumWidth(118)
         row.addWidget(lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._workers_segment = SegmentedControl(
             [
-                ("1", "1 个进程（默认 · 稳健低内存）"),
-                ("2", "2 个进程（批量并行加速）"),
+                ("1", "1"),
+                ("2", "2"),
             ],
             current="1",
             theme=self._tokens,
@@ -411,41 +519,115 @@ class SettingsPage(QWidget):
         row.addWidget(self._workers_segment, 1)
         card.add_layout(row)
 
-        self._worker_mem_banner = BannerWidget(
-            "单进程隔离转换：常规峰值内存约 150–350 MB，处理百页长文档更稳妥。",
-            tone="info",
-            theme=self._tokens,
-            parent=card,
-        )
-        card.add_widget(self._worker_mem_banner)
         parent_layout.addWidget(card)
         return card
 
     def _build_ocr_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
-        card = CardFrame(
-            "离线 OCR 状态",
-            "直接调用 Windows 原生 WinRT OCR 引擎识别扫描件与乱码页，零额外模型体积、完全离线。",
-            parent=parent,
-        )
+        card = CardFrame("OCR", "", parent=parent)
 
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        grid.setColumnMinimumWidth(0, 118)
+        grid.setColumnStretch(1, 1)
+
+        # Row 0: OCR provider selector
+        self._lbl_ocr_provider = QLabel("识别引擎", card)
+        self._lbl_ocr_provider.setProperty("role", "subtitle")
+        self._ocr_provider_segment = SegmentedControl(
+            [
+                ("auto", "自动"),
+                ("ocr_hub", "OCR Hub"),
+                ("local", "本地离线"),
+            ],
+            current="auto",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._ocr_provider_segment.current_changed.connect(self._on_ocr_provider_changed)
+        grid.addWidget(self._lbl_ocr_provider, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_provider_segment, 0, 1)
+
+        # Row 1: OCR Hub endpoint + async connectivity test
+        self._lbl_ocr_hub_url = QLabel("服务地址", card)
+        self._lbl_ocr_hub_url.setProperty("role", "subtitle")
+        hub_url_row = QHBoxLayout()
+        hub_url_row.setContentsMargins(0, 0, 0, 0)
+        hub_url_row.setSpacing(8)
+
+        self._ocr_hub_url_edit = QLineEdit(card)
+        self._ocr_hub_url_edit.setPlaceholderText(DEFAULT_OCR_HUB_URL)
+        self._ocr_hub_url_edit.editingFinished.connect(self._save_from_controls)
+        hub_url_row.addWidget(self._ocr_hub_url_edit, 1)
+
+        self._ocr_hub_test_btn = QPushButton("测试", card)
+        self._ocr_hub_test_btn.setProperty("size", "sm")
+        self._ocr_hub_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ocr_hub_test_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._ocr_hub_test_btn.clicked.connect(self.test_ocr_hub)
+        hub_url_row.addWidget(self._ocr_hub_test_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ocr_hub_status_badge = StatusBadge("", tone="neutral", parent=card)
+        self._ocr_hub_status_badge.setVisible(False)
+        hub_url_row.addWidget(self._ocr_hub_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        grid.addWidget(self._lbl_ocr_hub_url, 1, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addLayout(hub_url_row, 1, 1)
+
+        # Row 2: OCR Hub access key
+        self._lbl_ocr_hub_key = QLabel("访问密钥", card)
+        self._lbl_ocr_hub_key.setProperty("role", "subtitle")
+        self._ocr_hub_key_edit = QLineEdit(card)
+        self._ocr_hub_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ocr_hub_key_edit.setPlaceholderText("选填")
+        self._ocr_hub_key_edit.editingFinished.connect(self._save_from_controls)
+        grid.addWidget(self._lbl_ocr_hub_key, 2, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_hub_key_edit, 2, 1)
+
+        # Row 3: OCR Hub model precision
+        self._lbl_ocr_hub_model = QLabel("识别精度", card)
+        self._lbl_ocr_hub_model.setProperty("role", "subtitle")
+        self._ocr_hub_model_segment = SegmentedControl(
+            [
+                ("accurate", "高精度"),
+                ("fast", "标准"),
+            ],
+            current="accurate",
+            theme=self._tokens,
+            parent=card,
+        )
+        self._ocr_hub_model_segment.current_changed.connect(self._on_ocr_hub_model_changed)
+        grid.addWidget(self._lbl_ocr_hub_model, 3, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_hub_model_segment, 3, 1)
+
+        # Row 4: Preferred local language selector
+        self._lbl_ocr_lang = QLabel("识别语种", card)
+        self._lbl_ocr_lang.setProperty("role", "subtitle")
+        self._ocr_lang_combo = QComboBox(card)
+        self._ocr_lang_combo.addItem("简体中文", "zh-Hans")
+        self._ocr_lang_combo.addItem("繁体中文", "zh-Hant")
+        self._ocr_lang_combo.addItem("英语", "en-US")
+        self._ocr_lang_combo.currentIndexChanged.connect(self._save_from_controls)
+        grid.addWidget(self._lbl_ocr_lang, 4, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._ocr_lang_combo, 4, 1)
+
+        # Row 5: Local status badge + recheck button
+        self._lbl_ocr_local = QLabel("本地状态", card)
+        self._lbl_ocr_local.setProperty("role", "subtitle")
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(8)
-
-        lbl_engine = QLabel("本机识别语言包：", card)
-        lbl_engine.setProperty("role", "subtitle")
-        status_row.addWidget(lbl_engine, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._ocr_badge = StatusBadge("检测中...", tone="neutral", parent=card)
         status_row.addWidget(self._ocr_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._ocr_langs_lbl = QLabel("", card)
         self._ocr_langs_lbl.setProperty("role", "muted")
-        self._ocr_langs_lbl.setProperty("mono", True)
         self._ocr_langs_lbl.setWordWrap(True)
         status_row.addWidget(self._ocr_langs_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self._ocr_recheck_btn = QPushButton("重新检测", card)
+        self._ocr_recheck_btn = QPushButton("检测", card)
         self._ocr_recheck_btn.setProperty("size", "sm")
         self._ocr_recheck_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ocr_recheck_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -453,33 +635,21 @@ class SettingsPage(QWidget):
         self._ocr_recheck_btn.setIconSize(QSize(13, 13))
         self._ocr_recheck_btn.clicked.connect(self.refresh_ocr_status)
         status_row.addWidget(self._ocr_recheck_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        card.add_layout(status_row)
 
-        # Preferred OCR language selector
-        lang_row = QHBoxLayout()
-        lang_row.setContentsMargins(0, 2, 0, 0)
-        lang_row.setSpacing(14)
-        lbl_lang = QLabel("首选 OCR 语种", card)
-        lbl_lang.setProperty("role", "subtitle")
-        lbl_lang.setMinimumWidth(118)
-        lang_row.addWidget(lbl_lang, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._lbl_ocr_local, 5, 0, Qt.AlignmentFlag.AlignVCenter)
+        grid.addLayout(status_row, 5, 1)
 
-        self._ocr_lang_combo = QComboBox(card)
-        self._ocr_lang_combo.addItem("简体中文优先 (zh-Hans)", "zh-Hans")
-        self._ocr_lang_combo.addItem("繁体中文优先 (zh-Hant)", "zh-Hant")
-        self._ocr_lang_combo.addItem("英语优先 (en-US)", "en-US")
-        self._ocr_lang_combo.currentIndexChanged.connect(self._save_from_controls)
-        lang_row.addWidget(self._ocr_lang_combo, 1)
-        card.add_layout(lang_row)
+        card.add_layout(grid)
 
-        # Status / install guidance banner
+        # Concise missing-language-pack banner (strictly hidden when ready!)
         self._ocr_banner = BannerWidget(
-            "正在检测本机 Windows 离线 OCR 语言包...",
-            tone="info",
-            action_text="打开语言设置",
+            "",
+            tone="warn",
+            action_text="语言设置",
             theme=self._tokens,
             parent=card,
         )
+        self._ocr_banner.setVisible(False)
         self._ocr_banner.action_clicked.connect(self._on_open_windows_lang_settings)
         card.add_widget(self._ocr_banner)
 
@@ -487,30 +657,20 @@ class SettingsPage(QWidget):
         return card
 
     def _build_storage_about_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
-        card = CardFrame(
-            "数据目录与关于",
-            "支持标准系统本地目录与随身便携模式（portable.flag），单文件 EXE 亦可放进 U 盘随身携带配置。",
-            parent=parent,
-        )
+        card = CardFrame("数据与关于", "", parent=parent)
 
-        # Running mode status badge & one-click portable toggle
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(10)
 
-        lbl_mode = QLabel("当前运行模式", card)
+        lbl_mode = QLabel("运行模式", card)
         lbl_mode.setProperty("role", "subtitle")
         lbl_mode.setMinimumWidth(118)
         mode_row.addWidget(lbl_mode, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._portable_badge = StatusBadge("标准本地模式", tone="neutral", parent=card)
+        self._portable_badge = StatusBadge("本地模式", tone="neutral", parent=card)
         mode_row.addWidget(self._portable_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._portable_desc_lbl = QLabel("", card)
-        self._portable_desc_lbl.setProperty("role", "muted")
-        self._portable_desc_lbl.setWordWrap(True)
-        self._portable_desc_lbl.setMinimumWidth(80)
-        mode_row.addWidget(self._portable_desc_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        mode_row.addStretch(1)
 
         self._portable_toggle_btn = QPushButton("开启便携模式", card)
         self._portable_toggle_btn.setProperty("size", "sm")
@@ -534,7 +694,7 @@ class SettingsPage(QWidget):
         dir_row.setContentsMargins(0, 0, 0, 0)
         dir_row.setSpacing(10)
 
-        lbl_data = QLabel("本地数据路径", card)
+        lbl_data = QLabel("数据目录", card)
         lbl_data.setProperty("role", "subtitle")
         lbl_data.setMinimumWidth(118)
         dir_row.addWidget(lbl_data, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -567,42 +727,22 @@ class SettingsPage(QWidget):
         card.add_layout(dir_row)
         card.add_widget(Divider(Qt.Orientation.Horizontal, card))
 
-        # Brand & Open Source info
+        # Minimalist brand + version only
         about_row = QHBoxLayout()
         about_row.setContentsMargins(0, 2, 0, 0)
-        about_row.setSpacing(12)
+        about_row.setSpacing(10)
 
         self._brand_lbl = QLabel(card)
-        self._brand_lbl.setFixedSize(32, 32)
+        self._brand_lbl.setFixedSize(30, 30)
         self._brand_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._brand_lbl.setPixmap(get_brand_pixmap(30, theme=self._tokens))
-        about_row.addWidget(self._brand_lbl, 0, Qt.AlignmentFlag.AlignTop)
+        self._brand_lbl.setPixmap(get_brand_pixmap(28, theme=self._tokens))
+        about_row.addWidget(self._brand_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        about_col = QVBoxLayout()
-        about_col.setContentsMargins(0, 0, 0, 0)
-        about_col.setSpacing(3)
+        self._about_title_lbl = QLabel(f"{APP_NAME} v{__version__}", card)
+        self._about_title_lbl.setProperty("role", "section")
+        about_row.addWidget(self._about_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        about_row.addStretch(1)
 
-        title_lbl = QLabel(f"{APP_NAME} v{__version__}", card)
-        title_lbl.setProperty("role", "section")
-        about_col.addWidget(title_lbl)
-
-        privacy_lbl = QLabel(
-            f"{APP_SUBTITLE} · 100% 本地离线高保真转换，绝不上传文档内容或将打开密码落盘。",
-            card,
-        )
-        privacy_lbl.setProperty("role", "subtitle")
-        privacy_lbl.setWordWrap(True)
-        about_col.addWidget(privacy_lbl)
-
-        stack_lbl = QLabel(
-            "开源技术栈：PySide6 · PyMuPDF · pypdfium2 · pdfplumber · python-docx · Pillow · NumPy · lxml · Windows WinRT OCR",
-            card,
-        )
-        stack_lbl.setProperty("role", "muted")
-        stack_lbl.setWordWrap(True)
-        about_col.addWidget(stack_lbl)
-
-        about_row.addLayout(about_col, 1)
         card.add_layout(about_row)
 
         parent_layout.addWidget(card)
@@ -612,7 +752,57 @@ class SettingsPage(QWidget):
     # State Sync & Persistence
     # ------------------------------------------------------------------
 
+    def _hydrate_ocr_fields_fallback(self, cfg: AppConfig) -> None:
+        """Compat shim when ``AppConfig`` has not yet defined ``ocr_provider``."""
+        if hasattr(cfg, "ocr_provider"):
+            return
+        raw_disk: dict[str, Any] = {}
+        try:
+            if self._config_manager.path.is_file():
+                loaded = json.loads(self._config_manager.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_disk = loaded
+        except (OSError, ValueError, json.JSONDecodeError):
+            raw_disk = {}
+
+        setattr(cfg, "ocr_provider", _normalize_provider_key(raw_disk.get("ocr_provider", "auto")))
+        setattr(cfg, "ocr_hub_url", str(raw_disk.get("ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL))
+        setattr(cfg, "ocr_hub_key", str(raw_disk.get("ocr_hub_key", "") or ""))
+        setattr(cfg, "ocr_hub_model", _normalize_hub_model(raw_disk.get("ocr_hub_model", "accurate")))
+
+    def _persist_ocr_fields_fallback(self, cfg: AppConfig) -> None:
+        """Persist OCR Hub keys into ``config.json`` even before ``AppConfig.to_dict`` upgrade."""
+        try:
+            serialized = cfg.to_dict()
+        except Exception:
+            return
+        if "ocr_provider" in serialized:
+            return
+        try:
+            path = self._config_manager.path
+            data: dict[str, Any] = dict(serialized)
+            if path.is_file():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            data["ocr_provider"] = _normalize_provider_key(getattr(cfg, "ocr_provider", "auto"))
+            data["ocr_hub_url"] = str(getattr(cfg, "ocr_hub_url", DEFAULT_OCR_HUB_URL) or DEFAULT_OCR_HUB_URL)
+            data["ocr_hub_key"] = str(getattr(cfg, "ocr_hub_key", "") or "")
+            data["ocr_hub_model"] = _normalize_hub_model(getattr(cfg, "ocr_hub_model", "accurate"))
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.parent / f"~inkflow_cfg_{uuid.uuid4().hex[:8]}.tmp"
+            payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, path)
+            except Exception:
+                safe_remove(tmp)
+        except (OSError, ValueError):
+            pass
+
     def load_from_config(self, cfg: AppConfig) -> None:
+        self._hydrate_ocr_fields_fallback(cfg)
         self._loading = True
         try:
             self._theme_segment.set_current_key(cfg.theme, emit=False)
@@ -624,13 +814,21 @@ class SettingsPage(QWidget):
             self._set_combo_by_data(self._conflict_combo, cfg.conflict_policy.value)
             self._mode_segment.set_current_key(cfg.last_mode.value, emit=False)
             self._set_combo_by_data(self._preset_combo, cfg.last_preset.value)
-            self._update_preset_desc(cfg.last_preset)
             self._set_combo_by_data(self._after_action_combo, cfg.after_convert_action)
 
             self._workers_segment.set_current_key(str(cfg.max_workers), emit=False)
-            self._update_worker_banner(cfg.max_workers)
+
+            provider_key = _normalize_provider_key(getattr(cfg, "ocr_provider", "auto"))
+            self._ocr_provider_segment.set_current_key(provider_key, emit=False)
+
+            hub_url = str(getattr(cfg, "ocr_hub_url", DEFAULT_OCR_HUB_URL) or "")
+            self._ocr_hub_url_edit.setText(hub_url)
+            self._ocr_hub_key_edit.setText(str(getattr(cfg, "ocr_hub_key", "") or ""))
+            hub_model = _normalize_hub_model(getattr(cfg, "ocr_hub_model", "accurate"))
+            self._ocr_hub_model_segment.set_current_key(hub_model, emit=False)
 
             self._set_combo_by_data(self._ocr_lang_combo, cfg.ocr_lang)
+            self._sync_ocr_provider_visibility(provider_key)
         finally:
             self._loading = False
 
@@ -649,74 +847,168 @@ class SettingsPage(QWidget):
     def refresh_portable_status(self) -> bool:
         """Refresh the running mode badge, button text, and effective data path."""
         portable = is_portable_mode()
-        writable = can_enable_portable_mode()
         self._data_dir_path = str(get_app_data_dir())
         self._data_path_lbl.setText(self._data_dir_path)
 
         if portable:
-            self._portable_badge.set_badge("随身便携模式 (portable.flag)", tone="ok")
-            self._portable_desc_lbl.setText("已启用同级 portable.flag，配置与历史保存在 EdiTool_Data")
+            self._portable_badge.set_badge("便携模式", tone="ok")
             self._portable_toggle_btn.setText("切回本地模式")
-            self._portable_toggle_btn.setToolTip("移除 portable.flag 并切回标准系统用户目录")
+            self._portable_toggle_btn.setToolTip("切回本地目录")
         else:
-            self._portable_badge.set_badge("标准本地模式", tone="neutral")
-            if writable:
-                self._portable_desc_lbl.setText("配置与历史保存在系统本地目录，替换更新单文件 EXE 不丢设置")
-            else:
-                self._portable_desc_lbl.setText("当前程序目录为只读，自动使用系统本地目录保障稳定运行")
+            self._portable_badge.set_badge("本地模式", tone="neutral")
             self._portable_toggle_btn.setText("开启便携模式")
-            self._portable_toggle_btn.setToolTip("在程序同级目录创建 portable.flag 并使用 EdiTool_Data")
+            self._portable_toggle_btn.setToolTip("配置与历史保存到程序目录")
         return portable
 
     def apply_portable_mode(self, enabled: bool) -> tuple[bool, Path, str]:
-        """Switch portable mode on/off with write-permission guard and friendly feedback."""
+        """Switch portable mode on/off with write-permission guard and concise feedback."""
         ok, target_dir, msg = set_portable_mode(
             enabled,
             current_config_path=self._config_manager.path,
         )
+        clean_msg = msg.replace("portable.flag ", "").replace("portable.flag", "便携")
         self.refresh_portable_status()
         tone = "ok" if ok else "warn"
-        self._portable_banner.set_banner(msg, tone=tone, action_text="")
+        self._portable_banner.set_banner(clean_msg, tone=tone, action_text="")
         self._portable_banner.setVisible(True)
-        self.toast_requested.emit(msg, tone)
+        self.toast_requested.emit(clean_msg, tone)
         if ok:
             self.portable_mode_changed.emit(bool(enabled), str(target_dir))
-        return ok, target_dir, msg
+        return ok, target_dir, clean_msg
 
     def toggle_portable_mode(self) -> tuple[bool, Path, str]:
-        """Toggle between standard local mode and portable.flag mode."""
+        """Toggle between standard local mode and portable mode."""
         return self.apply_portable_mode(not is_portable_mode())
+
+    def _is_hub_rows_visible(self) -> bool:
+        return self._ocr_provider_segment.current_key() in ("auto", "ocr_hub")
+
+    def _is_local_rows_visible(self) -> bool:
+        return self._ocr_provider_segment.current_key() in ("auto", "local")
+
+    def _sync_ocr_provider_visibility(self, provider_key: str) -> None:
+        key = _normalize_provider_key(provider_key)
+        show_hub = key in ("auto", "ocr_hub")
+        show_local = key in ("auto", "local")
+
+        for w in (
+            self._lbl_ocr_hub_url,
+            self._ocr_hub_url_edit,
+            self._ocr_hub_test_btn,
+            self._lbl_ocr_hub_key,
+            self._ocr_hub_key_edit,
+            self._lbl_ocr_hub_model,
+            self._ocr_hub_model_segment,
+        ):
+            w.setVisible(show_hub)
+
+        self._ocr_hub_status_badge.setVisible(show_hub and bool(self._ocr_hub_status_badge.text()))
+
+        for w in (
+            self._lbl_ocr_lang,
+            self._ocr_lang_combo,
+            self._lbl_ocr_local,
+            self._ocr_badge,
+            self._ocr_langs_lbl,
+            self._ocr_recheck_btn,
+        ):
+            w.setVisible(show_local)
+
+        show_missing_banner = (
+            show_local
+            and self._ocr_status_checked
+            and not (self._ocr_status.available and self._ocr_status.has_chinese)
+        )
+        self._ocr_banner.setVisible(show_missing_banner)
+
+    def test_ocr_hub(self) -> None:
+        """Run asynchronous OCR Hub connectivity & auth probe off the GUI thread."""
+        if not self._loading:
+            self._save_from_controls()
+
+        raw_input = self._ocr_hub_url_edit.text().strip()
+        target_url = raw_input if raw_input else DEFAULT_OCR_HUB_URL
+        api_key = self._ocr_hub_key_edit.text()
+
+        self._hub_probe_seq += 1
+        req_id = self._hub_probe_seq
+
+        self._ocr_hub_test_btn.setEnabled(False)
+        self._ocr_hub_status_badge.set_badge("测试中...", tone="neutral")
+        self._ocr_hub_status_badge.setVisible(self._is_hub_rows_visible())
+
+        def _worker() -> None:
+            try:
+                res = probe_ocr_hub(target_url, api_key=api_key, timeout=5.0)
+                ok = bool(getattr(res, "ok", False))
+                ms = max(0, int(getattr(res, "latency_ms", 0) or 0))
+                raw_msg = str(getattr(res, "message", "") or "")
+            except Exception:
+                ok = False
+                ms = 0
+                raw_msg = "未连接"
+            display = _format_hub_probe_text(ok, ms, raw_msg)
+            try:
+                self._hub_probe_finished.emit(req_id, ok, ms, display)
+            except RuntimeError:
+                pass
+
+        thread = threading.Thread(
+            target=_worker,
+            name="editool-ocr-hub-probe",
+            daemon=True,
+        )
+        thread.start()
+
+    def _on_hub_probe_finished(
+        self,
+        req_id: int,
+        ok: bool,
+        _latency_ms: int,
+        display_text: str,
+    ) -> None:
+        if req_id != self._hub_probe_seq:
+            return
+        self._ocr_hub_test_btn.setEnabled(True)
+        self._ocr_hub_status_badge.set_badge(display_text, tone="ok" if ok else "err")
+        self._ocr_hub_status_badge.setVisible(self._is_hub_rows_visible())
+        self.ocr_hub_probed.emit(ok, display_text)
 
     def refresh_ocr_status(self, status: Optional[OcrStatusInfo] = None) -> OcrStatusInfo:
         info = status if status is not None else probe_winrt_ocr_status()
         self._ocr_status = info
+        self._ocr_status_checked = True
+
+        dedup_langs = list(
+            dict.fromkeys(
+                label for label in (_format_lang_tag(t) for t in info.languages) if label
+            )
+        )
+        formatted = "、".join(dedup_langs)
+        show_local = self._is_local_rows_visible()
 
         if info.available and info.has_chinese:
             self._ocr_badge.set_badge("已就绪", tone="ok")
-            formatted = "、".join(_format_lang_tag(t) for t in info.languages)
+            self._ocr_langs_lbl.setText(formatted)
+            self._ocr_banner.setVisible(False)
+        elif info.available:
+            self._ocr_badge.set_badge("缺少中文包", tone="warn")
             self._ocr_langs_lbl.setText(formatted)
             self._ocr_banner.set_banner(
-                "Windows 原生 WinRT 离线 OCR 已就绪，扫描件与缺字映射 PDF 将自动在本地识别重建可编辑文本。",
-                tone="ok",
-                action_text="",
-            )
-        elif info.available:
-            self._ocr_badge.set_badge("缺少中文语言包", tone="warn")
-            formatted = "、".join(_format_lang_tag(t) for t in info.languages)
-            self._ocr_langs_lbl.setText(formatted or "仅系统默认语言")
-            self._ocr_banner.set_banner(
-                info.reason or _OCR_INSTALL_GUIDE,
+                _OCR_MISSING_CN_HINT,
                 tone="warn",
-                action_text="打开语言设置" if sys.platform == "win32" else "",
+                action_text="语言设置" if sys.platform == "win32" else "",
             )
+            self._ocr_banner.setVisible(show_local)
         else:
-            self._ocr_badge.set_badge("未检测到语言包", tone="warn")
-            self._ocr_langs_lbl.setText("无可用离线识别语言")
+            self._ocr_badge.set_badge("不可用", tone="warn")
+            self._ocr_langs_lbl.setText("")
             self._ocr_banner.set_banner(
-                info.reason or _OCR_INSTALL_GUIDE,
+                _OCR_UNAVAILABLE_HINT,
                 tone="warn",
-                action_text="打开语言设置" if sys.platform == "win32" else "",
+                action_text="语言设置" if sys.platform == "win32" else "",
             )
+            self._ocr_banner.setVisible(show_local)
         return info
 
     def apply_theme(self, tokens: ThemeTokens | ThemeMode | str) -> None:
@@ -725,7 +1017,9 @@ class SettingsPage(QWidget):
         self._out_mode_segment.apply_theme(self._tokens)
         self._mode_segment.apply_theme(self._tokens)
         self._workers_segment.apply_theme(self._tokens)
-        self._worker_mem_banner.apply_theme(self._tokens)
+        self._ocr_provider_segment.apply_theme(self._tokens)
+        self._ocr_hub_model_segment.apply_theme(self._tokens)
+        self._ocr_hub_status_badge.apply_theme(self._tokens)
         self._ocr_badge.apply_theme(self._tokens)
         self._ocr_banner.apply_theme(self._tokens)
         self._portable_badge.apply_theme(self._tokens)
@@ -733,7 +1027,7 @@ class SettingsPage(QWidget):
         self._browse_dir_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
         self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
         self._open_data_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
-        self._brand_lbl.setPixmap(get_brand_pixmap(30, theme=self._tokens))
+        self._brand_lbl.setPixmap(get_brand_pixmap(28, theme=self._tokens))
 
     # ------------------------------------------------------------------
     # Internal Handlers
@@ -749,26 +1043,6 @@ class SettingsPage(QWidget):
         self._out_dir_edit.setEnabled(custom_enabled)
         self._browse_dir_btn.setEnabled(custom_enabled)
 
-    def _update_preset_desc(self, preset_id: PresetId) -> None:
-        try:
-            spec = get_preset(preset_id)
-            self._preset_desc_lbl.setText(spec.description_zh)
-        except KeyError:
-            self._preset_desc_lbl.setText("")
-
-    def _update_worker_banner(self, workers: int) -> None:
-        if workers >= 2:
-            self._worker_mem_banner.set_banner(
-                "内存提示：开启 2 个并发 Worker 将同时驻留两份转换引擎，峰值内存可能升至 700–1100 MB；"
-                "若处理 100 页以上或高分辨率扫描件，建议切回 1 个进程。",
-                tone="warn",
-            )
-        else:
-            self._worker_mem_banner.set_banner(
-                "单进程隔离转换：常规峰值内存约 150–350 MB，崩溃自动重启，稳定性与资源占用最均衡。",
-                tone="info",
-            )
-
     def _on_theme_selected(self, key: str) -> None:
         if self._loading:
             return
@@ -783,7 +1057,7 @@ class SettingsPage(QWidget):
 
     def _on_browse_output_dir(self) -> None:
         start_dir = self._out_dir_edit.text().strip() or str(Path.home())
-        chosen = QFileDialog.getExistingDirectory(self, "选择默认输出文件夹", start_dir)
+        chosen = QFileDialog.getExistingDirectory(self, "选择输出目录", start_dir)
         if chosen:
             self._out_dir_edit.setText(chosen)
             self._out_mode_segment.set_current_key("custom", emit=False)
@@ -791,12 +1065,6 @@ class SettingsPage(QWidget):
             self._save_from_controls()
 
     def _on_preset_changed(self) -> None:
-        preset_val = str(self._preset_combo.currentData() or PresetId.GENERAL.value)
-        try:
-            preset = PresetId(preset_val)
-        except ValueError:
-            preset = PresetId.GENERAL
-        self._update_preset_desc(preset)
         if not self._loading:
             self._save_from_controls()
 
@@ -811,10 +1079,18 @@ class SettingsPage(QWidget):
 
     def _on_workers_changed(self, key: str) -> None:
         workers = 2 if key == "2" else 1
-        self._update_worker_banner(workers)
         if not self._loading:
             self._save_from_controls()
             self.max_workers_changed.emit(workers)
+
+    def _on_ocr_provider_changed(self, key: str) -> None:
+        self._sync_ocr_provider_visibility(key)
+        if not self._loading:
+            self._save_from_controls()
+
+    def _on_ocr_hub_model_changed(self, _key: str) -> None:
+        if not self._loading:
+            self._save_from_controls()
 
     def _save_from_controls(self) -> AppConfig:
         if self._loading:
@@ -836,7 +1112,30 @@ class SettingsPage(QWidget):
         cfg.max_workers = 2 if self._workers_segment.current_key() == "2" else 1
         cfg.ocr_lang = str(self._ocr_lang_combo.currentData() or "zh-Hans")
 
+        provider_key = _normalize_provider_key(self._ocr_provider_segment.current_key())
+        ocr_provider_cls = getattr(core_models, "OCRProvider", None)
+        if ocr_provider_cls is not None:
+            try:
+                setattr(cfg, "ocr_provider", ocr_provider_cls(provider_key))
+            except ValueError:
+                setattr(cfg, "ocr_provider", ocr_provider_cls("auto"))
+        else:
+            setattr(cfg, "ocr_provider", provider_key)
+
+        setattr(
+            cfg,
+            "ocr_hub_url",
+            self._ocr_hub_url_edit.text().strip() or DEFAULT_OCR_HUB_URL,
+        )
+        setattr(cfg, "ocr_hub_key", self._ocr_hub_key_edit.text())
+        setattr(
+            cfg,
+            "ocr_hub_model",
+            _normalize_hub_model(self._ocr_hub_model_segment.current_key()),
+        )
+
         self._config_manager.save(cfg)
+        self._persist_ocr_fields_fallback(cfg)
         self.config_changed.emit(cfg)
         return cfg
 
@@ -862,4 +1161,10 @@ class SettingsPage(QWidget):
                 pass
 
 
-__all__ = ["OcrStatusInfo", "SettingsPage", "probe_winrt_ocr_status"]
+__all__ = [
+    "DEFAULT_OCR_HUB_URL",
+    "OcrStatusInfo",
+    "SettingsPage",
+    "probe_ocr_hub",
+    "probe_winrt_ocr_status",
+]

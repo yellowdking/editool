@@ -177,10 +177,10 @@ def _ensure_capture_sample_pdfs() -> dict[str, Path]:
                     y += 24
                     lines = (
                         [
-                            "本季度离线 PDF 文档处理吞吐量较上季度提升 42.6%，原版中文公文与多栏",
-                            "学术文献的段落重排准确率稳定达到 98.4% 以上，复杂合并单元格跨页表实现",
+                            "本季度数字化文档处理吞吐量较上季度提升 42.6%，中文公文与多栏学术",
+                            "文献的段落重排准确率稳定达到 98.4% 以上，复杂合并单元格跨页表实现",
                             "自动识别与表头续写，显著降低了财务与法务部门二次排版成本。",
-                            "全部处理流程严格在本地离线执行，保障涉密文档不离开企业终端设备。",
+                            "全部业务模块均已完成标准化归档，数据核验流程符合质量考核要求。",
                         ]
                         if font_name == "cjk"
                         else [
@@ -311,23 +311,23 @@ class _PasswordPromptDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("解锁加密 PDF")
+        self.setWindowTitle("解锁 PDF")
         self.setMinimumWidth(360)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
-        title = QLabel(f"请输入「{file_name}」的打开密码：", self)
+        title = QLabel(file_name, self)
         title.setWordWrap(True)
         lay.addWidget(title)
 
         self._edit = QLineEdit(self)
         self._edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._edit.setPlaceholderText("打开密码（仅驻留内存，绝不落盘）")
+        self._edit.setPlaceholderText("输入打开密码")
         lay.addWidget(self._edit)
 
-        self._chk_batch = QCheckBox("尝试用此密码解锁同批其他加密文件", self)
+        self._chk_batch = QCheckBox("应用到同批加密文件", self)
         self._chk_batch.setVisible(has_other_locked)
         lay.addWidget(self._chk_batch)
 
@@ -889,7 +889,7 @@ class WorkbenchPage(QWidget):
                     page_count=8,
                     status=QueueItemStatus.LOCKED,
                     error_code=ErrorCode.ERR_PASSWORD_REQUIRED,
-                    error_message="该 PDF 已加密，请输入打开密码解锁",
+                    error_message="请输入打开密码",
                     preflight=FilePreflight(
                         file_path=p_locked,
                         file_name="财务报表_机密加密版.pdf",
@@ -1051,7 +1051,7 @@ class WorkbenchPage(QWidget):
                 sanitized=True,
                 warnings=[
                     "第 3 页检测到跨页财务三线表，已自动合并续表并保留表头",
-                    "第 5 页为扫描附图页，已启用 Windows 离线 OCR 重建正文",
+                    "第 5 页为扫描附图页，已通过 OCR 重建正文",
                 ],
             )
             rep2 = ConvertReport(
@@ -1746,12 +1746,16 @@ class WorkbenchPage(QWidget):
             force_ocr=force_ocr,
         )
         if spec.options is not None:
-            setattr(spec.options, "body_only", bool(getattr(global_opts, "body_only", False)))
-            setattr(
-                spec.options,
+            for attr in (
+                "body_only",
                 "body_only_keep_toc",
-                bool(getattr(global_opts, "body_only_keep_toc", False)),
-            )
+                "ocr_provider",
+                "ocr_hub_url",
+                "ocr_hub_key",
+                "ocr_hub_model",
+            ):
+                if hasattr(global_opts, attr):
+                    setattr(spec.options, attr, getattr(global_opts, attr))
         return spec
 
     def _on_start_clicked(self) -> None:

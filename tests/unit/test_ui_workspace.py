@@ -441,7 +441,7 @@ def test_bidirectional_page_range_sync_and_scoping(qapp: QApplication, tmp_path:
             ConvertProgress(task_id=ids[0], current_page=2, total_pages=4, elapsed_sec=1.5),
         )
         _pump()
-        assert "安全停止" in wb.config_panel.cta_button.text()
+        assert wb.config_panel.cta_button.text() == "停止"
         wb.config_panel.cta_button.click()
         assert cancels == [""]
 
@@ -978,6 +978,8 @@ def test_after_convert_sync_report_copy_apply_preset_and_preview_ux(
         for card in wb.config_panel._mode_cards.values():
             assert "11.5px" not in card._sub_lbl.styleSheet()
             assert "12px" in card._sub_lbl.styleSheet()
+            assert card._sub_lbl.isHidden() is True
+            assert card._badge is None
 
         after_events: list[str] = []
         wb.after_convert_action_changed.connect(after_events.append)
@@ -1252,9 +1254,8 @@ def test_v12_body_only_toggle_book_recommendation_and_skipped_summary(
         assert cfg_panel.body_only_checkbox.isChecked() is False
         assert cfg_panel.body_only_sub_row.isVisible() is False
         assert cfg_panel.body_only_keep_toc_checkbox.isEnabled() is False
-        assert "专注正文" in cfg_panel.body_only_checkbox.text()
-        assert "保留目录页" in cfg_panel.body_only_keep_toc_checkbox.text()
-        assert cfg_panel.body_only_checkbox.toolTip() != ""
+        assert cfg_panel.body_only_checkbox.text() == "专注正文"
+        assert cfg_panel.body_only_keep_toc_checkbox.text() == "保留目录页"
 
         # 2. Bidirectional set_options / get_options & linked sub-switch visibility
         emitted_opts: list[ConvertOptions] = []
@@ -1332,7 +1333,8 @@ def test_v12_body_only_toggle_book_recommendation_and_skipped_summary(
         _pump()
         assert prev_panel.book_recommend_banner.isVisible() is True
         assert prev_panel.enable_body_only_button.isVisible() is True
-        assert "一键开启专注正文" in prev_panel.enable_body_only_button.text()
+        assert prev_panel._book_rec_lbl.text() == "检测到书籍版式"
+        assert prev_panel.enable_body_only_button.text() == "开启专注正文"
 
         # Click "一键开启专注正文" -> enables ConfigPanel, persists to ConfigManager, hides banner
         toasts: list[tuple[str, str]] = []
@@ -1479,3 +1481,224 @@ def test_v12_body_only_toggle_book_recommendation_and_skipped_summary(
     finally:
         win.close()
         win.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 10. V1.3 Minimalist UI Copy Audit, Zero WA_NativeWindow & OCR Hub Passthrough
+# ---------------------------------------------------------------------------
+
+
+def _collect_visible_ui_strings(root: QWidget) -> list[str]:
+    """Collect text, placeholderText, and combo item texts across child widgets."""
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+
+    texts: list[str] = []
+    for w in [root, *root.findChildren(QWidget)]:
+        if isinstance(w, (QLabel, QAbstractButton)):
+            txt = w.text()
+            if txt:
+                texts.append(txt)
+        elif isinstance(w, QLineEdit):
+            for s in (w.text(), w.placeholderText()):
+                if s:
+                    texts.append(s)
+        elif isinstance(w, QComboBox):
+            for i in range(w.count()):
+                it_txt = w.itemText(i)
+                if it_txt:
+                    texts.append(it_txt)
+        tip = w.toolTip()
+        if tip:
+            texts.append(tip)
+    return texts
+
+
+def test_v13_minimal_copy_compliance_and_ocr_hub_options_passthrough(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    import inkflow_pdf.core.models as models_mod
+    from inkflow_pdf.ui.pages.workbench_page import _PasswordPromptDialog
+
+    pdf = _create_pdf(tmp_path / "v13_sample.pdf", num_pages=5)
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+    _pump()
+
+    banned_tokens = (
+        "WinRT",
+        "OHP-v1",
+        "PP-OCR",
+        "ONNX",
+        "不离本机",
+        "绝不落盘",
+        "驻留内存",
+        "安全停止",
+        "一键开启",
+        "默认推荐",
+    )
+
+    try:
+        # 1. DropZone minimal copy & zero feature propaganda pills
+        dz = wb.drop_zone
+        assert dz._title_label.text() == "拖入 PDF 或文件夹"
+        assert dz.select_files_button.text() == "选择文件"
+        assert dz.select_folder_button.text() == "选择文件夹"
+        assert not hasattr(dz, "_subtitle_label")
+        assert dz.findChildren(QWidget, "DropFeaturePill") == []
+
+        # 2. ConfigPanel minimal labels, CTA states, and hidden mode subtitles/badges
+        cp = wb.config_panel
+        assert cp._mode_cards[ConvertMode.FLOWING]._title_lbl.text() == "流式文档"
+        assert cp._mode_cards[ConvertMode.EXACT]._title_lbl.text() == "精准版面"
+        for card in cp._mode_cards.values():
+            assert card._sub_lbl.isHidden() is True
+            assert card._badge is None
+        assert not hasattr(cp, "_preset_desc_lbl")
+        assert cp.body_only_checkbox.text() == "专注正文"
+        assert cp.body_only_keep_toc_checkbox.text() == "保留目录页"
+        assert [cp._ocr_combo.itemText(i) for i in range(cp._ocr_combo.count())] == [
+            "自动",
+            "强制",
+            "关闭",
+        ]
+        assert [
+            cp._chk_keep_images.text(),
+            cp._chk_remove_watermarks.text(),
+            cp._chk_enhance_tables.text(),
+            cp._chk_merge_tables.text(),
+            cp._chk_multi_column.text(),
+        ] == ["保留图片", "去除水印", "表格增强", "跨页表合并", "多栏顺序"]
+        assert cp.cta_button.text() == "开始转换"
+
+        # 3. PreviewPanel empty states, OCR tile without engine name, and Force OCR button
+        pp = wb.preview_panel
+        assert pp._empty_preview._title_label.text() == "选择文件预览"
+        assert pp._empty_preview._subtitle_label.isHidden() is True
+        assert pp._locked_preview._title_label.text() == "输入密码解锁"
+        assert pp._locked_preview._subtitle_label.isHidden() is True
+        assert pp._empty_report._title_label.text() == "暂无报告"
+        assert pp._empty_report._subtitle_label.isHidden() is True
+        assert pp._tile_ocr._name_lbl.text() == "OCR 页数"
+        assert pp._btn_force_ocr.text() == "强制 OCR 重转"
+
+        # 4. QuickBar & fallback PasswordPromptDialog minimal placeholders
+        qb = wb.quick_bar
+        assert qb.page_range_edit.placeholderText() == "如 1-5, 8"
+        assert qb.password_edit.placeholderText() == "输入打开密码"
+
+        dlg = _PasswordPromptDialog("secret.pdf", has_other_locked=True, parent=wb)
+        try:
+            assert dlg._edit.placeholderText() == "输入打开密码"
+            assert dlg._chk_batch.text() == "应用到同批加密文件"
+            for s in _collect_visible_ui_strings(dlg):
+                for banned in banned_tokens:
+                    assert banned.lower() not in s.lower(), f"Banned {banned!r} found in dialog: {s!r}"
+        finally:
+            dlg.close()
+
+        # 5. OCR Hub fields lossless passthrough across set_options / options() / presets / modes / specs
+        ocr_provider_cls = getattr(models_mod, "OCRProvider", None)
+        hub_provider_val = ocr_provider_cls.OCR_HUB if ocr_provider_cls is not None else "ocr_hub"
+
+        hub_opts = ConvertOptions()
+        setattr(hub_opts, "ocr_provider", hub_provider_val)
+        setattr(hub_opts, "ocr_hub_url", "10.0.0.88:18620")
+        setattr(hub_opts, "ocr_hub_key", "sk-hub-secret-99")
+        setattr(hub_opts, "ocr_hub_model", "fast")
+
+        wb.set_global_options(hub_opts)
+        for pid in (PresetId.GENERAL, PresetId.ACADEMIC, PresetId.TABLE, PresetId.SCAN):
+            cp.select_preset(pid, emit=True)
+            for got in (cp.options(), cp.get_options(), wb.get_global_options()):
+                assert getattr(got, "ocr_provider", None) == hub_provider_val
+                assert getattr(got, "ocr_hub_url", None) == "10.0.0.88:18620"
+                assert getattr(got, "ocr_hub_key", None) == "sk-hub-secret-99"
+                assert getattr(got, "ocr_hub_model", None) == "fast"
+
+        cp._on_mode_selected(ConvertMode.EXACT)
+        cp.set_body_only(True, keep_toc=True, emit=True)
+        got_after_mode = cp.options()
+        assert got_after_mode.mode == ConvertMode.EXACT
+        assert getattr(got_after_mode, "ocr_provider", None) == hub_provider_val
+        assert getattr(got_after_mode, "ocr_hub_url", None) == "10.0.0.88:18620"
+        assert getattr(got_after_mode, "ocr_hub_key", None) == "sk-hub-secret-99"
+        assert getattr(got_after_mode, "ocr_hub_model", None) == "fast"
+
+        # Verify task specs emitted on start_requested & retry_ocr_requested preserve ocr_hub_*
+        ids = wb.add_files([str(pdf)])
+        wb.update_item_preflight(
+            ids[0],
+            FilePreflight(
+                file_path=str(pdf),
+                page_count=5,
+                doc_kind=DocKind.SCANNED,
+                scanned_pages=5,
+                recommended_preset=PresetId.SCAN,
+            ),
+        )
+        _pump()
+        assert cp.cta_button.text() == "开始转换 (1)"
+        assert pp._tile_ocr._val_lbl.text() == "预计 5 页"
+        assert "WinRT" not in pp._tile_ocr._val_lbl.text()
+
+        started: list[list[QueueTaskSpec]] = []
+        retries: list[QueueTaskSpec] = []
+        wb.start_requested.connect(started.append)
+        wb.retry_ocr_requested.connect(retries.append)
+
+        cp.cta_button.click()
+        assert len(started) == 1
+        start_opts = started[0][0].options
+        assert start_opts is not None
+        assert getattr(start_opts, "ocr_provider", None) == hub_provider_val
+        assert getattr(start_opts, "ocr_hub_url", None) == "10.0.0.88:18620"
+        assert getattr(start_opts, "ocr_hub_key", None) == "sk-hub-secret-99"
+        assert getattr(start_opts, "ocr_hub_model", None) == "fast"
+
+        wb.update_item_done(
+            ids[0],
+            ConvertReport(
+                task_id=ids[0],
+                source_path=str(pdf),
+                output_path=str(tmp_path / "v13_sample.docx"),
+                status=QueueItemStatus.DONE,
+                total_pages=5,
+                converted_pages=5,
+                ocr_pages=5,
+                elapsed_sec=1.9,
+            ),
+        )
+        _pump()
+        assert pp._tile_ocr._val_lbl.text() == "5 页"
+        assert "WinRT" not in pp._tile_ocr._val_lbl.text()
+
+        wb._emit_force_ocr(ids[0])
+        assert len(retries) == 1
+        retry_opts = retries[0].options
+        assert retry_opts is not None
+        assert retry_opts.ocr_mode == OCRMode.FORCE
+        assert getattr(retry_opts, "ocr_provider", None) == hub_provider_val
+        assert getattr(retry_opts, "ocr_hub_url", None) == "10.0.0.88:18620"
+        assert getattr(retry_opts, "ocr_hub_key", None) == "sk-hub-secret-99"
+        assert getattr(retry_opts, "ocr_hub_model", None) == "fast"
+
+        # 6. Sweep all workbench capture scenes for banned copy & WA_NativeWindow == False
+        for scene_id in ("01_empty", "02_queue_preflight", "03_converting", "04_completed_report", "05_preview_select"):
+            wb.apply_capture_state(scene_id)
+            _pump(25)
+            for s in _collect_visible_ui_strings(wb):
+                for banned in banned_tokens:
+                    assert banned.lower() not in s.lower(), (
+                        f"[{scene_id}] Banned token {banned!r} found in workbench UI text: {s!r}"
+                    )
+            native_kids = [
+                f"{type(w).__name__}({w.objectName()})"
+                for w in wb.findChildren(QWidget)
+                if w.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+            ]
+            assert native_kids == [], f"[{scene_id}] Unexpected WA_NativeWindow children: {native_kids}"
+    finally:
+        wb.close()
+        svc.shutdown()

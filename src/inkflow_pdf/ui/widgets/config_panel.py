@@ -1,14 +1,14 @@
-"""Right-pane Tab A conversion configuration sidebar for InkFlow PDF (墨转 PDF).
+"""Right-pane Tab A conversion configuration sidebar for EdiTool.
 
 Design highlights:
 - Scrollable content inside ``QScrollArea`` so compact viewports never clip controls
-- Dual conversion mode cards (可编辑流式文档 vs 精准保留版面) with vector icons
+- Dual conversion mode cards (流式文档 vs 精准版面) with vector icons
 - 4 scenario preset capsules linked directly to ``inkflow_pdf.core.presets``
 - Output directory toggle (原文件同目录 / 自定义目录) + conflict policy dropdown
 - Collapsed-by-default ``CollapsibleSection`` for advanced options
 - Strictly NO global ``page_range`` input (enforcing per-file task scoping)
 - Pinned bottom action bar with global progress bar, elapsed timer, and
-  high-contrast primary CTA (``开始转换 (N 个文件)`` <-> ``安全停止``)
+  high-contrast primary CTA (``开始转换`` / ``开始转换 (N)`` <-> ``停止``)
 """
 
 from __future__ import annotations
@@ -69,6 +69,23 @@ def _format_clock(seconds: float) -> str:
     total = max(0, int(round(seconds or 0.0)))
     mins, secs = divmod(total, 60)
     return f"{mins:02d}:{secs:02d}"
+
+
+_PASSTHROUGH_OPTION_ATTRS: tuple[str, ...] = (
+    "body_only",
+    "body_only_keep_toc",
+    "ocr_provider",
+    "ocr_hub_url",
+    "ocr_hub_key",
+    "ocr_hub_model",
+)
+
+
+def _copy_passthrough_attrs(src: object, dst: object) -> None:
+    """Preserve OCR Hub & book-mode fields across ``copy()`` / ``apply_preset()``."""
+    for attr in _PASSTHROUGH_OPTION_ATTRS:
+        if hasattr(src, attr):
+            setattr(dst, attr, getattr(src, attr))
 
 
 class _ModeOptionCard(QFrame):
@@ -134,7 +151,10 @@ class _ModeOptionCard(QFrame):
         self._sub_lbl = QLabel(subtitle, self)
         self._sub_lbl.setWordWrap(True)
         self._sub_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        text_col.addWidget(self._sub_lbl)
+        if subtitle:
+            text_col.addWidget(self._sub_lbl)
+        else:
+            self._sub_lbl.hide()
         row.addLayout(text_col, 1)
 
         self._check_lbl = QLabel(self)
@@ -251,13 +271,13 @@ def normalize_after_convert_action(action: object) -> str:
     return "none"
 
 _OCR_ITEMS: tuple[tuple[OCRMode, str], ...] = (
-    (OCRMode.AUTO, "自动按需（推荐）"),
-    (OCRMode.FORCE, "强制 OCR"),
-    (OCRMode.OFF, "关闭 OCR"),
+    (OCRMode.AUTO, "自动"),
+    (OCRMode.FORCE, "强制"),
+    (OCRMode.OFF, "关闭"),
 )
 
 _HF_ITEMS: tuple[tuple[HeaderFooterMode, str], ...] = (
-    (HeaderFooterMode.NATIVE, "转原生页眉页脚"),
+    (HeaderFooterMode.NATIVE, "原生页眉页脚"),
     (HeaderFooterMode.IGNORE, "忽略页眉页脚"),
     (HeaderFooterMode.KEEP_BODY, "保留为正文"),
 )
@@ -269,7 +289,7 @@ class ConfigPanel(QWidget):
     Signals:
         options_changed(ConvertOptions): Emitted whenever user edits global options.
         start_clicked(): Emitted when the primary "开始转换" CTA is clicked.
-        stop_clicked(): Emitted when the active "安全停止" CTA is clicked.
+        stop_clicked(): Emitted when the active "停止" CTA is clicked.
     """
 
     options_changed = Signal(object)
@@ -300,6 +320,8 @@ class ConfigPanel(QWidget):
             bool(getattr(options, "body_only_keep_toc", False)) if options is not None else False
         )
         self._options = (options.copy() if options is not None else ConvertOptions())
+        if options is not None:
+            _copy_passthrough_attrs(options, self._options)
         setattr(self._options, "body_only", self._body_only)
         setattr(self._options, "body_only_keep_toc", self._body_only_keep_toc)
         # Enforce scope isolation: ConfigPanel never carries per-file page ranges
@@ -334,17 +356,16 @@ class ConfigPanel(QWidget):
             ConvertMode.FLOWING: _ModeOptionCard(
                 ConvertMode.FLOWING,
                 icon_name="file-word",
-                title="可编辑流式文档",
-                subtitle="智能重排段落与表格，方便 Word 二次编辑",
-                badge_text="默认推荐",
+                title="流式文档",
+                subtitle="",
                 theme=self._tokens,
                 parent=self._content,
             ),
             ConvertMode.EXACT: _ModeOptionCard(
                 ConvertMode.EXACT,
                 icon_name="layers",
-                title="精准保留版面",
-                subtitle="按原坐标还原视觉排版，适合海报与定版表单",
+                title="精准版面",
+                subtitle="",
                 theme=self._tokens,
                 parent=self._content,
             ),
@@ -357,7 +378,7 @@ class ConfigPanel(QWidget):
         # 2. Scenario Quick Presets (4 capsules in 2x2 grid)
         preset_header = QHBoxLayout()
         preset_header.setContentsMargins(0, 0, 0, 0)
-        preset_header.addWidget(self._make_section_label("场景快捷预设"))
+        preset_header.addWidget(self._make_section_label("场景预设", parent=self._content))
         preset_header.addStretch(1)
         body.addLayout(preset_header)
 
@@ -376,20 +397,14 @@ class ConfigPanel(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setMinimumHeight(34)
             btn.setIconSize(QSize(14, 14))
-            btn.setToolTip(PRESETS[pid].description_zh)
             btn.clicked.connect(lambda _checked=False, p=pid: self.select_preset(p, emit=True))
             self._preset_group.addButton(btn)
             self._preset_buttons[pid] = btn
             preset_grid.addWidget(btn, idx // 2, idx % 2)
         body.addLayout(preset_grid)
 
-        self._preset_desc_lbl = QLabel("", self._content)
-        self._preset_desc_lbl.setProperty("role", "muted")
-        self._preset_desc_lbl.setWordWrap(True)
-        body.addWidget(self._preset_desc_lbl)
-
         # 2.5 Book Scan Optimization (Body-Only Filter + Linked Keep-TOC Sub-switch)
-        body.addWidget(self._make_section_label("书籍扫描优化", parent=self._content))
+        body.addWidget(self._make_section_label("书籍优化", parent=self._content))
         self._book_filter_card = QFrame(self._content)
         self._book_filter_card.setObjectName("BookFilterCard")
         self._book_filter_card.setProperty("card", True)
@@ -398,14 +413,11 @@ class ConfigPanel(QWidget):
         bf_lay.setSpacing(6)
 
         self._chk_body_only = QCheckBox(
-            "专注正文（过滤封面/版权/致谢等非正文页）",
+            "专注正文",
             self._book_filter_card,
         )
         self._chk_body_only.setObjectName("BodyOnlyCheckBox")
         self._chk_body_only.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._chk_body_only.setToolTip(
-            "开启后自动跳过扫描书籍的封面、封底、书脊护封、版权页、扉页、致谢/前言及纯空白页，仅保留正文内容"
-        )
         self._chk_body_only.toggled.connect(self._on_body_only_toggled)
         bf_lay.addWidget(self._chk_body_only)
 
@@ -416,14 +428,11 @@ class ConfigPanel(QWidget):
         sub_lay.setSpacing(6)
 
         self._chk_body_only_keep_toc = QCheckBox(
-            "保留目录页（制表位排版）",
+            "保留目录页",
             self._body_only_sub_row,
         )
         self._chk_body_only_keep_toc.setObjectName("BodyOnlyKeepTocCheckBox")
         self._chk_body_only_keep_toc.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._chk_body_only_keep_toc.setToolTip(
-            "开启专注正文时一并保留书籍目录页，并按 Word 右对齐前导点制表位重建排版"
-        )
         self._chk_body_only_keep_toc.toggled.connect(self._on_control_edited)
         sub_lay.addWidget(self._chk_body_only_keep_toc)
         sub_lay.addStretch(1)
@@ -456,7 +465,7 @@ class ConfigPanel(QWidget):
         dir_row_lay.setSpacing(6)
         self._output_dir_edit = QLineEdit(self._custom_dir_row)
         self._output_dir_edit.setObjectName("OutputDirEdit")
-        self._output_dir_edit.setPlaceholderText("选择或输入输出文件夹路径...")
+        self._output_dir_edit.setPlaceholderText("输出文件夹路径")
         self._output_dir_edit.textChanged.connect(self._on_control_edited)
         dir_row_lay.addWidget(self._output_dir_edit, 1)
 
@@ -489,14 +498,10 @@ class ConfigPanel(QWidget):
         after_row.setSpacing(8)
         after_lbl = QLabel("转后动作", self._output_card)
         after_lbl.setProperty("role", "subtitle")
-        after_lbl.setToolTip("转换完成后自动操作")
         after_row.addWidget(after_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._after_convert_combo = QComboBox(self._output_card)
         self._after_convert_combo.setObjectName("AfterConvertActionCombo")
-        self._after_convert_combo.setToolTip(
-            "转换后自动操作（批量转换多个文件时将自动打开输出目录）"
-        )
         for act_key, act_label in _AFTER_CONVERT_ITEMS:
             self._after_convert_combo.addItem(act_label, act_key)
         self._select_combo_data(self._after_convert_combo, self._after_convert_action)
@@ -510,10 +515,11 @@ class ConfigPanel(QWidget):
         self._advanced_section = CollapsibleSection(
             "高级选项",
             expanded=False,
-            summary="自动按需 · 原生页眉",
+            summary="自动 · 原生页眉",
             theme=self._tokens,
             parent=self._content,
         )
+        adv_host = self._advanced_section.content_widget
         adv_lay = self._advanced_section.content_layout
         adv_lay.setSpacing(9)
 
@@ -521,11 +527,11 @@ class ConfigPanel(QWidget):
         ocr_row = QHBoxLayout()
         ocr_row.setContentsMargins(0, 0, 0, 0)
         ocr_row.setSpacing(8)
-        ocr_lbl = QLabel("OCR 策略", self._advanced_section)
+        ocr_lbl = QLabel("OCR 策略", adv_host)
         ocr_lbl.setProperty("role", "subtitle")
         ocr_lbl.setMinimumWidth(62)
         ocr_row.addWidget(ocr_lbl)
-        self._ocr_combo = QComboBox(self._advanced_section)
+        self._ocr_combo = QComboBox(adv_host)
         self._ocr_combo.setObjectName("OcrModeCombo")
         for ocr_val, label in _OCR_ITEMS:
             self._ocr_combo.addItem(label, ocr_val)
@@ -537,11 +543,11 @@ class ConfigPanel(QWidget):
         hf_row = QHBoxLayout()
         hf_row.setContentsMargins(0, 0, 0, 0)
         hf_row.setSpacing(8)
-        hf_lbl = QLabel("页眉页脚", self._advanced_section)
+        hf_lbl = QLabel("页眉页脚", adv_host)
         hf_lbl.setProperty("role", "subtitle")
         hf_lbl.setMinimumWidth(62)
         hf_row.addWidget(hf_lbl)
-        self._hf_combo = QComboBox(self._advanced_section)
+        self._hf_combo = QComboBox(adv_host)
         self._hf_combo.setObjectName("HeaderFooterCombo")
         for hf_val, label in _HF_ITEMS:
             self._hf_combo.addItem(label, hf_val)
@@ -550,11 +556,11 @@ class ConfigPanel(QWidget):
         adv_lay.addLayout(hf_row)
 
         # Checkboxes
-        self._chk_keep_images = QCheckBox("保留文档图片", self._advanced_section)
-        self._chk_remove_watermarks = QCheckBox("过滤背景与斜向水印", self._advanced_section)
-        self._chk_enhance_tables = QCheckBox("复杂表格增强识别", self._advanced_section)
-        self._chk_merge_tables = QCheckBox("跨页表格自动合并", self._advanced_section)
-        self._chk_multi_column = QCheckBox("严格多栏阅读顺序", self._advanced_section)
+        self._chk_keep_images = QCheckBox("保留图片", adv_host)
+        self._chk_remove_watermarks = QCheckBox("去除水印", adv_host)
+        self._chk_enhance_tables = QCheckBox("表格增强", adv_host)
+        self._chk_merge_tables = QCheckBox("跨页表合并", adv_host)
+        self._chk_multi_column = QCheckBox("多栏顺序", adv_host)
 
         for chk in (
             self._chk_keep_images,
@@ -610,7 +616,7 @@ class ConfigPanel(QWidget):
         bar_lay.addWidget(self._progress_box)
 
         # Full-width high-contrast CTA button
-        self._cta_btn = QPushButton("开始转换 (0 个文件)", self._action_bar)
+        self._cta_btn = QPushButton("开始转换", self._action_bar)
         self._cta_btn.setObjectName("PrimaryConvertCtaBtn")
         self._cta_btn.setProperty("variant", "primary")
         self._cta_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -690,6 +696,7 @@ class ConfigPanel(QWidget):
         keep_toc = bool(getattr(options, "body_only_keep_toc", False))
 
         opts = options.copy()
+        _copy_passthrough_attrs(options, opts)
         opts.page_range = ""
         opts.selected_pages = None
         setattr(opts, "body_only", body_only)
@@ -705,7 +712,6 @@ class ConfigPanel(QWidget):
 
             for pid, btn in self._preset_buttons.items():
                 btn.setChecked(pid == opts.preset)
-            self._preset_desc_lbl.setText(PRESETS[opts.preset].description_zh)
 
             self._chk_body_only.setChecked(body_only)
             self._chk_body_only_keep_toc.setChecked(keep_toc)
@@ -736,9 +742,16 @@ class ConfigPanel(QWidget):
     def get_options(self) -> ConvertOptions:
         """Return current global ``ConvertOptions`` (always empty ``page_range``)."""
         copied = self._options.copy(page_range="", selected_pages=None)
+        _copy_passthrough_attrs(self._options, copied)
+        copied.page_range = ""
+        copied.selected_pages = None
         setattr(copied, "body_only", bool(self._body_only))
         setattr(copied, "body_only_keep_toc", bool(self._body_only_keep_toc))
         return copied
+
+    def options(self) -> ConvertOptions:
+        """Alias for ``get_options()``."""
+        return self.get_options()
 
     def set_body_only(
         self,
@@ -760,6 +773,7 @@ class ConfigPanel(QWidget):
         body_only = self._body_only
         keep_toc = self._body_only_keep_toc
         updated = apply_preset(preset_id, base=self._options)
+        _copy_passthrough_attrs(self._options, updated)
         updated.page_range = ""
         updated.selected_pages = None
         setattr(updated, "body_only", body_only)
@@ -797,7 +811,7 @@ class ConfigPanel(QWidget):
         elapsed_sec: Optional[float] = None,
         show_progress_bar: Optional[bool] = None,
     ) -> None:
-        """Switch CTA between ``开始转换`` and ``安全停止`` and update global progress."""
+        """Switch CTA between ``开始转换`` and ``停止`` and update global progress."""
         self._is_converting = bool(is_converting)
         if progress_pct is not None:
             pct = max(0, min(100, int(round(progress_pct))))
@@ -924,10 +938,10 @@ class ConfigPanel(QWidget):
 
     def _refresh_advanced_summary(self) -> None:
         ocr_short = {
-            OCRMode.AUTO: "自动OCR",
-            OCRMode.FORCE: "强制OCR",
-            OCRMode.OFF: "关闭OCR",
-        }.get(self._options.ocr_mode, "自动OCR")
+            OCRMode.AUTO: "自动",
+            OCRMode.FORCE: "强制",
+            OCRMode.OFF: "关闭",
+        }.get(self._options.ocr_mode, "自动")
         hf_short = {
             HeaderFooterMode.NATIVE: "原生页眉",
             HeaderFooterMode.IGNORE: "忽略页眉",
@@ -944,28 +958,28 @@ class ConfigPanel(QWidget):
     def _refresh_cta(self) -> None:
         t = self._tokens
         if self._is_converting:
-            self._cta_btn.setText("安全停止")
-            self._cta_btn.setToolTip("安全停止当前转换任务 (Esc)")
+            self._cta_btn.setText("停止")
+            self._cta_btn.setToolTip("停止 (Esc)")
             self._cta_btn.setProperty("variant", "danger")
             self._cta_btn.setEnabled(True)
             self._cta_btn.setIcon(get_icon("stop", 14, t.danger_fg, theme=t))
         else:
             n = self._convertible_count
             if n > 0:
-                self._cta_btn.setText(f"开始转换 ({n} 个文件)")
-                self._cta_btn.setToolTip("开始转换队列中的就绪文件 (Ctrl+Enter)")
+                self._cta_btn.setText(f"开始转换 ({n})")
+                self._cta_btn.setToolTip("开始转换 (Ctrl+Enter)")
                 self._cta_btn.setEnabled(True)
             elif self._empty_pages_count > 0:
                 self._cta_btn.setText("请至少勾选 1 页")
-                self._cta_btn.setToolTip("存在已清空页码的文件，请至少勾选 1 页后再转换")
+                self._cta_btn.setToolTip("请至少勾选 1 页")
                 self._cta_btn.setEnabled(False)
             elif self._locked_count > 0:
-                self._cta_btn.setText(f"请先解锁加密文件 ({self._locked_count})")
-                self._cta_btn.setToolTip("请先输入打开密码解锁加密 PDF")
+                self._cta_btn.setText(f"请先解锁 ({self._locked_count})")
+                self._cta_btn.setToolTip("请先输入打开密码")
                 self._cta_btn.setEnabled(False)
             else:
-                self._cta_btn.setText("开始转换 (0 个文件)")
-                self._cta_btn.setToolTip("请先添加要转换的 PDF 文件 (Ctrl+O)")
+                self._cta_btn.setText("开始转换")
+                self._cta_btn.setToolTip("")
                 self._cta_btn.setEnabled(False)
             self._cta_btn.setProperty("variant", "primary")
             ic_col = t.cta_fg if self._cta_btn.isEnabled() else t.btn_disabled_fg

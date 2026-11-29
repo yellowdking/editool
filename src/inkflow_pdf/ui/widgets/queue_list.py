@@ -766,13 +766,13 @@ class QueueItemDelegate(QStyledItemDelegate):
         extra_text = ""
         extra_color = QColor(t.text_muted)
         if status == "LOCKED":
-            extra_text = item.error_message or "已加密，需输入打开密码"
+            extra_text = item.error_message or "请输入打开密码"
             extra_color = QColor(t.badge_warn_fg)
         elif status in ("INVALID", "FAILED"):
             extra_text = item.error_message or error_message_zh(item.error_code)
             extra_color = QColor(t.badge_err_fg)
         elif status == "QUEUED":
-            extra_text = "排队等待转换"
+            extra_text = "排队中"
             extra_color = QColor(t.text_secondary)
         elif status == "CANCELLED":
             extra_text = "已取消"
@@ -869,23 +869,14 @@ class QueueItemDelegate(QStyledItemDelegate):
     def _ready_hint_text(self, item: QueueItemState) -> str:
         status = item.status_key
         if status == "PREFLIGHTING":
-            return "正在分析页数与文本层..."
+            return "预检中"
         if status == "INVALID":
-            return "该文件无法参与转换，可移除或检查源文件"
+            return "文件异常"
         if status == "QUEUED":
-            return "已加入转换队列，将自动开始处理"
+            return "排队中"
         if item.is_empty_page_selection:
-            return "未选择页面 · 请至少勾选 1 页"
-        pf = item.preflight
-        if pf is None:
-            return "就绪 · 可点击卡片预览或设置单文件页码"
-        if pf.doc_kind == DocKind.SCANNED:
-            return "检测到扫描图像页，转换时将自动启用离线 OCR"
-        if pf.doc_kind == DocKind.GARBLED:
-            return "检测到字体编码异常，建议自动/强制 OCR 重建文字"
-        if pf.doc_kind == DocKind.HYBRID:
-            return "含原生文本与扫描混合页，将按页智能路由"
-        return "可编辑原生 PDF · 支持精准重排与表格增强"
+            return "请至少勾选 1 页"
+        return "就绪"
 
     def _paint_thumbnail(
         self,
@@ -1426,7 +1417,7 @@ class SelectedItemQuickBar(QFrame):
         self.setProperty("card", True)
         self._tokens = _current_tokens(theme)
         self._current_item: Optional[QueueItemState] = None
-        self._raw_name_text: str = "选择文件以配置页码"
+        self._raw_name_text: str = "未选择文件"
         self._syncing = False
         self._range_valid = True
         self._range_focused = False
@@ -1449,7 +1440,7 @@ class SelectedItemQuickBar(QFrame):
         self._name_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._row_layout.addWidget(self._name_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._range_label = QLabel("单文件页码:", self)
+        self._range_label = QLabel("页码:", self)
         self._range_label.setProperty("role", "muted")
         self._range_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._row_layout.addWidget(self._range_label, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1467,7 +1458,7 @@ class SelectedItemQuickBar(QFrame):
         self._range_edit = QLineEdit(self._range_box)
         self._range_edit.setObjectName("PerFilePageRangeEdit")
         self._range_edit.setProperty("mono", True)
-        self._range_edit.setPlaceholderText("全部（如 1-5, 8）")
+        self._range_edit.setPlaceholderText("如 1-5, 8")
         self._range_edit.setClearButtonEnabled(False)
         self._range_edit.setFrame(False)
         self._range_edit.setMinimumWidth(0)
@@ -1479,7 +1470,7 @@ class SelectedItemQuickBar(QFrame):
 
         self._btn_clear_range = IconButton(
             "x",
-            tooltip="清除页码范围（恢复转换全部页）",
+            tooltip="清除页码范围",
             icon_size=11,
             button_size=20,
             variant="ghost",
@@ -1502,7 +1493,7 @@ class SelectedItemQuickBar(QFrame):
         self._pw_edit = QLineEdit(self)
         self._pw_edit.setObjectName("InlinePasswordEdit")
         self._pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._pw_edit.setPlaceholderText("输入打开密码...")
+        self._pw_edit.setPlaceholderText("输入打开密码")
         self._pw_edit.setMinimumWidth(84)
         self._pw_edit.setMaximumWidth(160)
         self._pw_edit.returnPressed.connect(self._on_unlock_clicked)
@@ -1553,7 +1544,7 @@ class SelectedItemQuickBar(QFrame):
         try:
             self._pw_edit.clear()
             if item is None:
-                self._raw_name_text = "选择文件以配置页码"
+                self._raw_name_text = "未选择文件"
                 self._name_label.setToolTip("")
                 self._range_edit.clear()
                 self._range_edit.setEnabled(False)
@@ -1574,9 +1565,9 @@ class SelectedItemQuickBar(QFrame):
             locked = item.is_locked
             invalid = item.status_key == "INVALID"
             if item.error_code == ErrorCode.ERR_WRONG_PASSWORD:
-                self._pw_edit.setPlaceholderText("密码错误，请重试...")
+                self._pw_edit.setPlaceholderText("密码错误，请重试")
             else:
-                self._pw_edit.setPlaceholderText("输入打开密码...")
+                self._pw_edit.setPlaceholderText("输入打开密码")
             self._pw_edit.setVisible(locked)
             self._btn_unlock.setVisible(locked)
 
@@ -1608,12 +1599,11 @@ class SelectedItemQuickBar(QFrame):
             self._row_layout.setContentsMargins(10, 7, 10, 7)
             self._row_layout.setSpacing(6)
             pad_x, spacing = 20, 6
-            self._range_edit.setPlaceholderText("全部 (1-5)")
         else:
             self._row_layout.setContentsMargins(12, 8, 12, 8)
             self._row_layout.setSpacing(8)
             pad_x, spacing = 24, 8
-            self._range_edit.setPlaceholderText("全部（如 1-5, 8）")
+        self._range_edit.setPlaceholderText("如 1-5, 8")
 
         show_range_lbl = (not locked) and (not compact)
         self._range_label.setVisible(show_range_lbl)

@@ -597,20 +597,20 @@ def _is_chapter_divider_page(page: PageIR, toc_titles: list[str]) -> bool:
     if any(b.block_type == "table" for b in page.blocks):
         return False
     paras = _page_paragraphs(page)
-    if not (1 <= len(paras) <= 4):
+    if not (1 <= len(paras) <= 6):
         return False
     # Exclude publisher/title pages and TOC pages
     full_compact = _normalize_compact(" ".join(p.text for p in paras))
-    if len(full_compact) > 90:
+    if len(full_compact) > 110:
         return False
-    if max(len(p.text.strip()) for p in paras) > 50:
+    if max(len(p.text.strip()) for p in paras) > 55:
         return False
     if _PUBLISHER_CUE_RE.search(full_compact) or _copyright_keyword_score(full_compact, " ".join(p.text for p in paras)) >= 2:
         return False
-    if any(_TOC_HEADING_RE.match(_normalize_compact(p.text)) for p in paras[:2]):
+    if any(_TOC_HEADING_RE.match(_normalize_compact(p.text)) for p in paras[:3]):
         return False
 
-    for p in paras[:2]:
+    for p in paras[:5]:
         txt = p.text.strip()
         if _CHAPTER_HEADING_RE.match(txt) or _CHAPTER_PREFIX_ONLY_RE.match(_normalize_compact(txt)):
             return True
@@ -621,46 +621,67 @@ def _is_chapter_divider_page(page: PageIR, toc_titles: list[str]) -> bool:
 
 
 def _normalize_chapter_divider_page(page: PageIR) -> None:
-    """Normalize a chapter divider page's headings cleanly into Heading 1."""
+    """Normalize a chapter divider page's chapter heading into Heading 1 and demote decorative text."""
     paras = _page_paragraphs(page)
     if not paras:
         return
 
-    # If line 0 is pure chapter prefix (e.g. "第一章") and line 1 is short chapter title, merge cleanly
+    # Reset decorative running/display lines first so only the true chapter heading gets Heading 1
+    for p in paras:
+        p.heading_level = 0
+        p.bold = False
+        for sp in p.spans or ():
+            sp.bold = False
+
+    match_idx = -1
+    is_prefix_only = False
+    for idx, p in enumerate(paras):
+        txt = p.text.strip()
+        if _CHAPTER_PREFIX_ONLY_RE.match(_normalize_compact(txt)):
+            match_idx = idx
+            is_prefix_only = True
+            break
+        if _CHAPTER_HEADING_RE.match(txt):
+            match_idx = idx
+            break
+
     if (
-        len(paras) >= 2
-        and _CHAPTER_PREFIX_ONLY_RE.match(_normalize_compact(paras[0].text))
-        and len(paras[1].text.strip()) <= 45
-        and not _CHAPTER_HEADING_RE.match(paras[1].text.strip())
+        match_idx >= 0
+        and is_prefix_only
+        and (match_idx + 1) < len(paras)
+        and len(paras[match_idx + 1].text.strip()) <= 45
+        and not _CHAPTER_HEADING_RE.match(paras[match_idx + 1].text.strip())
     ):
-        p0, p1 = paras[0], paras[1]
-        merged_txt = f"{p0.text.strip()} {p1.text.strip()}"
-        p0.text = merged_txt
-        p0.heading_level = 1
-        p0.bold = True
-        p0.first_line_indent_pt = 0.0
-        p0.spans = [
+        p_chap = paras[match_idx]
+        p_title = paras[match_idx + 1]
+        merged_txt = f"{p_chap.text.strip()} {p_title.text.strip()}"
+        p_chap.text = merged_txt
+        p_chap.heading_level = 1
+        p_chap.bold = True
+        p_chap.first_line_indent_pt = 0.0
+        p_chap.spans = [
             TextSpan(
                 text=merged_txt,
-                font_name=p0.spans[0].font_name if p0.spans else "",
-                font_size_pt=max(p0.font_size_pt, p1.font_size_pt, 15.0),
+                font_name=p_chap.spans[0].font_name if p_chap.spans else "",
+                font_size_pt=max(p_chap.font_size_pt, p_title.font_size_pt, 15.0),
                 bold=True,
-                color_hex=p0.color_hex,
+                color_hex=p_chap.color_hex,
             )
         ]
-        # Remove p1 from page.blocks
-        page.blocks = [b for b in page.blocks if b is not p1]
+        page.blocks = [b for b in page.blocks if b is not p_title]
+    elif match_idx >= 0:
+        target = paras[match_idx]
+        target.heading_level = 1
+        target.bold = True
+        target.first_line_indent_pt = 0.0
+        for sp in target.spans or ():
+            sp.bold = True
     else:
-        for p in paras:
-            if _CHAPTER_HEADING_RE.match(p.text.strip()) or _CHAPTER_PREFIX_ONLY_RE.match(_normalize_compact(p.text)):
-                p.heading_level = 1
-                p.bold = True
-                p.first_line_indent_pt = 0.0
-                break
-        else:
-            paras[0].heading_level = 1
-            paras[0].bold = True
-            paras[0].first_line_indent_pt = 0.0
+        paras[0].heading_level = 1
+        paras[0].bold = True
+        paras[0].first_line_indent_pt = 0.0
+        for sp in paras[0].spans or ():
+            sp.bold = True
 
 
 def _is_title_page(page: PageIR, toc_titles: list[str], total_pages: int = 10) -> bool:
@@ -725,14 +746,21 @@ def _classify_pages_pass_b(
     in_back_matter = False
     prev_was_toc = False
 
-    front_cap = max(15, int(total * 0.22))
-    back_zone_start = int(total * 0.85) if total >= 8 else max(1, total - 2)
-    copyright_front_limit = min(12, max(4, int(total * 0.12))) if total > 20 else total
-    copyright_back_start = max(0, total - max(12, int(total * 0.12))) if total > 20 else 0
-    title_front_limit = min(10, max(4, int(total * 0.15)))
+    orig_total = max(total, int(getattr(meta, "original_page_count", 0) or 0))
+    is_subset = orig_total > total
+    eff_total = orig_total if is_subset else total
+
+    front_cap = max(15, int(eff_total * 0.22))
+    back_zone_start = int(eff_total * 0.85) if eff_total >= 8 else max(1, eff_total - 2)
+    copyright_front_limit = min(12, max(4, int(eff_total * 0.12))) if eff_total > 20 else eff_total
+    copyright_back_start = max(0, eff_total - max(12, int(eff_total * 0.12))) if eff_total > 20 else 0
+    title_front_limit = min(10, max(4, int(eff_total * 0.15)))
 
     for pos, page in enumerate(pages):
         pidx = page.page_index
+        eff_idx = (
+            int(getattr(page.geometry, "source_page_index", pidx)) if is_subset else pos
+        )
         existing_role = str(getattr(page, "page_role", "") or getattr(page, "book_role", "") or "").lower()
         if existing_role in (
             BookPageRole.COVER.value,
@@ -759,16 +787,16 @@ def _classify_pages_pass_b(
         edge_kind, edge_val = edge_nums[pos]
 
         # 1. Explicit Cover / Back-Cover / Spine bookmark check
-        if pos < 5 or pos >= total - 5:
+        if eff_idx < 5 or eff_idx >= eff_total - 5:
             for t in toc_titles:
                 tc = _normalize_compact(t)
                 if _SPINE_JACKET_TOC_RE.search(t):
                     roles[pos] = BookPageRole.SPINE_JACKET
                     break
-                if pos >= total - 5 and _BACK_COVER_TOC_RE.match(tc):
+                if eff_idx >= eff_total - 5 and _BACK_COVER_TOC_RE.match(tc):
                     roles[pos] = BookPageRole.BACK_COVER
                     break
-                if pos < 5 and _COVER_TOC_RE.match(tc):
+                if eff_idx < 5 and _COVER_TOC_RE.match(tc):
                     roles[pos] = BookPageRole.COVER
                     break
             if pos in roles:
@@ -776,7 +804,7 @@ def _classify_pages_pass_b(
                 continue
 
         # 2. COPYRIGHT page (front/back edges, or anywhere in small <=20p docs)
-        in_copyright_zone = (pos < copyright_front_limit) or (pos >= copyright_back_start)
+        in_copyright_zone = (eff_idx < copyright_front_limit) or (eff_idx >= copyright_back_start)
         if in_copyright_zone:
             c_score = _copyright_keyword_score(compact_text, raw_text)
             bm_copyright = any(_COPYRIGHT_TOC_RE.search(t) for t in toc_titles)
@@ -786,7 +814,7 @@ def _classify_pages_pass_b(
                 continue
 
         # 3. TOC page
-        if _is_toc_page(page, toc_titles, prev_was_toc, pos, total):
+        if _is_toc_page(page, toc_titles, prev_was_toc, eff_idx, eff_total):
             roles[pos] = BookPageRole.TOC
             prev_was_toc = True
             in_front_matter = False
@@ -821,20 +849,20 @@ def _classify_pages_pass_b(
                 continue
 
             # Front matter entry (heading match or Roman numeral page footer)
-            if has_front_heading or (edge_kind == "roman" and pos < front_cap):
+            if has_front_heading or (edge_kind == "roman" and eff_idx < front_cap):
                 roles[pos] = BookPageRole.FRONT_MATTER
                 in_front_matter = True
                 front_matter_pages += 1
                 continue
 
             # Front matter continuation (e.g. page 2 of Acknowledgments)
-            if in_front_matter and front_matter_pages < front_cap and pos < front_cap:
+            if in_front_matter and front_matter_pages < front_cap and eff_idx < front_cap:
                 roles[pos] = BookPageRole.FRONT_MATTER
                 front_matter_pages += 1
                 continue
 
             # Title / half-title page in front pages before body begins
-            if pos < title_front_limit and _is_title_page(page, toc_titles, total_pages=total):
+            if eff_idx < title_front_limit and _is_title_page(page, toc_titles, total_pages=eff_total):
                 roles[pos] = BookPageRole.TITLE_PAGE
                 continue
 
@@ -843,7 +871,7 @@ def _classify_pages_pass_b(
             in_front_matter = False
 
         # 6. Post-body zone: BACK_MATTER (last 15%), NOTES_REFS (second half), or BODY
-        in_back_zone = pos >= back_zone_start
+        in_back_zone = eff_idx >= back_zone_start
         has_back_heading = any(
             _BACK_MATTER_HEADING_RE.match(c) for c in top_compacts
         ) or any(_BACK_MATTER_HEADING_RE.match(_normalize_compact(t)) for t in toc_titles)
@@ -865,7 +893,7 @@ def _classify_pages_pass_b(
         has_notes_heading = any(
             _NOTES_REFS_HEADING_RE.match(c) for c in top_compacts
         ) or any(_NOTES_REFS_HEADING_RE.match(_normalize_compact(t)) for t in toc_titles)
-        if has_notes_heading and (pos >= int(total * 0.35) or total <= 6):
+        if has_notes_heading and (eff_idx >= int(eff_total * 0.35) or eff_total <= 6):
             roles[pos] = BookPageRole.NOTES_REFS
             in_notes_refs = True
             continue
@@ -989,9 +1017,22 @@ def _strip_ocr_headers_footers(
         num_pages = {c["page"].page_index for c in band_cands if c["num_kind"] is not None}
         composite_cands = [c for c in band_cands if c["num_kind"] is not None and c["label"]]
 
+        is_subset_hf = (
+            meta is not None
+            and int(getattr(meta, "original_page_count", 0) or 0) > len(pages)
+        )
         # Check monotonic page number progression across pages in this band
         ordered_nums = sorted(
-            [(c["page"].page_index, c["num_val"]) for c in band_cands if c["num_kind"] == "arabic" and c["num_val"] is not None],
+            [
+                (
+                    int(getattr(c["page"].geometry, "source_page_index", c["page"].page_index))
+                    if is_subset_hf
+                    else c["page"].page_index,
+                    c["num_val"],
+                )
+                for c in band_cands
+                if c["num_kind"] == "arabic" and c["num_val"] is not None
+            ],
             key=lambda x: x[0],
         )
         monotonic_pairs = 0
@@ -1265,6 +1306,10 @@ def _merge_ocr_cross_page_continuations(pages: list[PageIR]) -> int:
         ):
             continue
         if curr_page.page_index - prev_page.page_index > 1:
+            continue
+        prev_src = int(getattr(prev_page.geometry, "source_page_index", prev_page.page_index))
+        curr_src = int(getattr(curr_page.geometry, "source_page_index", curr_page.page_index))
+        if curr_src - prev_src > 1:
             continue
         if not prev_page.blocks or not curr_page.blocks:
             continue

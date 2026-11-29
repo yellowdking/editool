@@ -1,6 +1,6 @@
 """Main application shell (``MainWindow``) orchestrating navigation, themes,
 isolated ``WorkerManager`` preflight/conversion, password unlock, history,
-and zombie-free shutdown for EdiTool (本地离线 PDF 转 Word 工作台).
+and zombie-free shutdown for EdiTool.
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ from inkflow_pdf.ui.widgets.drop_zone import collect_pdf_paths
 from inkflow_pdf.ui.win32_style import apply_win32_window_theme
 
 APP_NAME = "EdiTool"
-APP_SUBTITLE = "本地离线 PDF 转 Word 工作台"
+APP_SUBTITLE = "PDF 转 Word"
 
 DEFAULT_WINDOW_WIDTH = 1200
 DEFAULT_WINDOW_HEIGHT = 760
@@ -145,23 +145,19 @@ class PasswordUnlockDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._tokens = resolve_theme_tokens(theme or ThemeMode.LIGHT)
-        self.setWindowTitle("解锁加密 PDF")
+        self.setWindowTitle("解锁 PDF")
         self.setModal(True)
-        self.setMinimumWidth(420)
-        self.setMaximumWidth(500)
+        self.setMinimumWidth(380)
+        self.setMaximumWidth(460)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
 
-        title = QLabel("输入 PDF 打开密码", self)
+        title = QLabel(f"解锁「{file_name}」", self)
         title.setProperty("role", "page-title")
+        title.setWordWrap(True)
         root.addWidget(title)
-
-        sub = QLabel(f"文件「{file_name}」已加密。密码仅在本次运行驻留内存，绝不写入磁盘。", self)
-        sub.setProperty("role", "subtitle")
-        sub.setWordWrap(True)
-        root.addWidget(sub)
 
         if error_hint:
             err_banner = BannerWidget(error_hint, tone="err", theme=self._tokens, parent=self)
@@ -173,7 +169,7 @@ class PasswordUnlockDialog(QDialog):
 
         self._pw_edit = QLineEdit(self)
         self._pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._pw_edit.setPlaceholderText("请输入打开密码...")
+        self._pw_edit.setPlaceholderText("输入打开密码")
         self._pw_edit.returnPressed.connect(self._on_accept)
         pw_row.addWidget(self._pw_edit, 1)
 
@@ -191,7 +187,7 @@ class PasswordUnlockDialog(QDialog):
         pw_row.addWidget(self._eye_btn, 0)
         root.addLayout(pw_row)
 
-        self._batch_chk = QCheckBox("尝试用此密码解锁同批其他加密文件", self)
+        self._batch_chk = QCheckBox("应用到同批加密文件", self)
         self._batch_chk.setChecked(True)
         self._batch_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         root.addWidget(self._batch_chk)
@@ -206,7 +202,7 @@ class PasswordUnlockDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        self._ok_btn = QPushButton("解锁文档", self)
+        self._ok_btn = QPushButton("解锁", self)
         self._ok_btn.setProperty("variant", "primary")
         self._ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ok_btn.setDefault(True)
@@ -359,7 +355,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _setup_window(self, cfg: AppConfig) -> None:
-        self.setWindowTitle(f"{APP_NAME} — {APP_SUBTITLE}")
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
 
         w = DEFAULT_WINDOW_WIDTH
@@ -415,7 +411,7 @@ class MainWindow(QMainWindow):
         self._brand_lbl = QLabel(self._nav_rail)
         self._brand_lbl.setFixedSize(36, 36)
         self._brand_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._brand_lbl.setToolTip(f"{APP_NAME} v{__version__} · {APP_SUBTITLE}")
+        self._brand_lbl.setToolTip(f"{APP_NAME} v{__version__}")
         rail_lay.addWidget(self._brand_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
         rail_div = Divider(Qt.Orientation.Horizontal, self._nav_rail)
@@ -427,9 +423,9 @@ class MainWindow(QMainWindow):
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         nav_defs = [
-            ("workbench", "workbench", "转换工作台 (Ctrl+1)"),
+            ("workbench", "workbench", "工作台 (Ctrl+1)"),
             ("history", "history", "历史记录 (Ctrl+2)"),
-            ("settings", "settings", "偏好设置 (Ctrl+3)"),
+            ("settings", "settings", "设置 (Ctrl+3)"),
         ]
         for key, icon_name, tooltip in nav_defs:
             btn = QToolButton(self._nav_rail)
@@ -497,10 +493,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         # Push initial global options & after-convert action from saved preferences into workbench
-        try:
-            self.workbench_page.set_global_options(self.config_manager.config.to_convert_options())
-        except Exception:
-            pass
+        self._push_config_options_to_workbench(self.config_manager.config)
         self._sync_workbench_after_convert_action(self.config_manager.config.after_convert_action)
 
         # Non-blocking floating toast
@@ -784,12 +777,20 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _push_config_options_to_workbench(self, cfg: AppConfig) -> None:
+        if not hasattr(self.workbench_page, "set_global_options"):
+            return
+        try:
+            opts = cfg.to_convert_options()
+            for attr in ("ocr_provider", "ocr_hub_url", "ocr_hub_key", "ocr_hub_model"):
+                if hasattr(cfg, attr) and not hasattr(opts, attr):
+                    setattr(opts, attr, getattr(cfg, attr))
+            self.workbench_page.set_global_options(opts)
+        except Exception:
+            pass
+
     def _on_settings_config_changed(self, cfg: AppConfig) -> None:
-        if hasattr(self.workbench_page, "set_global_options"):
-            try:
-                self.workbench_page.set_global_options(cfg.to_convert_options())
-            except Exception:
-                pass
+        self._push_config_options_to_workbench(cfg)
         self._sync_workbench_after_convert_action(cfg.after_convert_action)
 
     def _on_settings_after_action_changed(self, action: str) -> None:
@@ -836,7 +837,7 @@ class MainWindow(QMainWindow):
             return
         if self._is_converting:
             self.toast.show_message(
-                f"并发数已设为 {clamped}，将在下一次批量转换时生效", tone="info"
+                f"并发数已设为 {clamped}，下次转换生效", tone="info"
             )
             return
         if self._owns_worker_manager:
@@ -851,7 +852,7 @@ class MainWindow(QMainWindow):
             self._wm_swap_threads = [t for t in self._wm_swap_threads if t.is_alive()]
             self._wm_swap_threads.append(swap_thread)
             swap_thread.start()
-            self.toast.show_message(f"Worker 并发进程数已更新为 {clamped}", tone="ok")
+            self.toast.show_message(f"并发数已设为 {clamped}", tone="ok")
 
     # ------------------------------------------------------------------
     # Preflight & Memory-Only Password Unlock Flow
@@ -1071,7 +1072,7 @@ class MainWindow(QMainWindow):
             force_ocr=True,
         )
         self.toast.show_message(
-            f"正在使用强制离线 OCR 重新转换「{Path(spec.file_path).name}」（自动保留原文件）",
+            f"正在强制 OCR 重转「{Path(spec.file_path).name}」",
             tone="info",
         )
         if hasattr(self.workbench_page, "mark_item_queued"):
@@ -1262,11 +1263,11 @@ class MainWindow(QMainWindow):
         if not item_id:
             self._batch_cancel_flag.set()
             self.worker_manager.cancel_all()
-            self.toast.show_message("正在安全停止当前转换任务...", tone="warn")
+            self.toast.show_message("正在停止...", tone="warn")
         else:
             self._cancelled_items.add(item_id)
             self.worker_manager.cancel(item_id)
-            self.toast.show_message("已发送取消请求...", tone="warn")
+            self.toast.show_message("已取消", tone="warn")
 
     def _on_progress_ready(self, item_id: str, progress: ConvertProgress) -> None:
         if self._cleaned_up:
@@ -1304,9 +1305,9 @@ class MainWindow(QMainWindow):
             return
 
         if cancel_count > 0 and ok_count == 0 and fail_count == 0:
-            self.toast.show_message("已安全停止转换", tone="warn")
+            self.toast.show_message("已停止", tone="warn")
         elif fail_count == 0 and cancel_count == 0:
-            self.toast.show_message(f"转换完成：共 {ok_count} 个文件全部成功", tone="ok")
+            self.toast.show_message(f"已完成 {ok_count} 个文件", tone="ok")
         else:
             parts = []
             if ok_count:
@@ -1316,7 +1317,7 @@ class MainWindow(QMainWindow):
             if cancel_count:
                 parts.append(f"{cancel_count} 已取消")
             tone = "warn" if ok_count > 0 else "err"
-            self.toast.show_message("批量任务结束：" + "，".join(parts), tone=tone)
+            self.toast.show_message("转换结束：" + "，".join(parts), tone=tone)
 
         if ok_count > 0 and first_out:
             action = self.config_manager.config.after_convert_action

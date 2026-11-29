@@ -67,6 +67,11 @@ from inkflow_pdf.engine.ir import (
     WORD_MIN_PAGE_TWIPS,
 )
 from inkflow_pdf.engine.ocr.base import OCRBackend, OCRPageResult
+from inkflow_pdf.engine.ocr.ocr_hub import (
+    AutoFallbackOCRBackend,
+    OCRHubBackend,
+    resolve_ocr_backend,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1630,13 +1635,38 @@ def _should_use_ocr(
     return False, False
 
 
-def _render_page_rgb(page: pymupdf.Page, dpi: int) -> Image.Image:
-    safe_dpi = max(120, min(300, int(dpi)))
+def _is_blank_scan_image(img_rgb: Any) -> bool:
+    """Fast <2ms check for effectively blank scanned page images."""
+    if img_rgb is None:
+        return False
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import is_effectively_blank_image
+
+        return bool(is_effectively_blank_image(img_rgb))
+    except Exception:
+        return False
+
+
+def _enhance_scan_image(img_rgb: Any) -> Any:
+    """Apply thin-stroke scan enhancement only when required by the OCR backend."""
+    if img_rgb is None:
+        return img_rgb
+    try:
+        from inkflow_pdf.engine.ocr.image_enhance import enhance_scan_for_ocr
+
+        return enhance_scan_for_ocr(img_rgb)
+    except Exception:
+        return img_rgb
+
+
+def _render_page_rgb(page: pymupdf.Page, dpi: int, max_px: int = 3600) -> Image.Image:
+    safe_dpi = max(120, min(320, int(dpi or 300)))
+    cap_px = max(1000, min(4096, int(max_px or 3600)))
     rect = page.rect
     max_side_pt = max(rect.width, rect.height, 1.0)
     est_px = max_side_pt * (safe_dpi / 72.0)
-    if est_px > 3200.0:
-        safe_dpi = max(72, int(round(3200.0 * 72.0 / max_side_pt)))
+    if est_px > float(cap_px):
+        safe_dpi = max(72, int(round(float(cap_px) * 72.0 / max_side_pt)))
     pix = page.get_pixmap(dpi=safe_dpi, alpha=False, colorspace=pymupdf.csRGB)
     return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
@@ -1651,14 +1681,17 @@ def _embed_page_image_fallback(
     eff_h_pt: float,
     docpr_counter: _DocPrCounter,
     page_idx: int,
+    pre_rendered: Image.Image | None = None,
 ) -> bool:
-    img = _render_page_rgb(page, dpi=dpi)
+    img = pre_rendered if pre_rendered is not None else _render_page_rgb(page, dpi=dpi)
     encoded = _encode_smart_image(
         img,
         disp_w_pt=eff_w_pt,
         disp_h_pt=eff_h_pt,
         force_jpeg=True,
     )
+    if pre_rendered is None:
+        img.close()
     if encoded is None:
         return False
     img_bytes, _, _ = encoded
@@ -1685,9 +1718,11 @@ def _embed_page_image_fallback(
 def convert_exact(
     pre: PreprocessedDoc,
     options: ConvertOptions,
-    ocr: OCRBackend | None,
+    ocr: OCRBackend | None = None,
     on_progress: Callable[..., Any] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    ocr_backend: OCRBackend | None = None,
 ) -> tuple[DocxDocument, ConvertStats]:
     """Convert a ``PreprocessedDoc`` to a 1:1 visual-fidelity Word ``Document``."""
     t0 = time.perf_counter()
@@ -1695,6 +1730,8 @@ def convert_exact(
     stats = ConvertStats()
     docpr_counter = _DocPrCounter(start=1)
     ocr_unavailable_warned = False
+    eff_ocr: OCRBackend | None = ocr_backend if ocr_backend is not None else ocr
+    owned_ocr: OCRBackend | None = None
 
     pdf_doc = pymupdf.open(stream=pre.pdf_bytes, filetype="pdf")
     plumber_pool = _LazyExactPlumberPool(pre.pdf_bytes, recycle_every=12)
@@ -1708,6 +1745,13 @@ def convert_exact(
         analyses_by_idx: dict[int, PageAnalysis] = {}
         for pos, pa in enumerate(pre.page_analyses or []):
             analyses_by_idx[pos] = pa
+
+        if eff_ocr is None and any(
+            _should_use_ocr(analyses_by_idx.get(i), options)[0] for i in range(total_pages)
+        ):
+            eff_ocr = resolve_ocr_backend(options, cancel_event=cancel_event)
+            if isinstance(eff_ocr, (OCRHubBackend, AutoFallbackOCRBackend)):
+                owned_ocr = eff_ocr
 
         geom_list = pre.meta.page_geometries or []
         hf_spec = pre.meta.header_footer
@@ -1781,8 +1825,28 @@ def convert_exact(
                     and pa is not None
                     and pa.page_type in (PageType.SCANNED, PageType.GARBLED, PageType.VECTOR_TEXT)
                 ):
-                    if use_ocr and ocr is not None and ocr.is_available():
-                        rgb_img = _render_page_rgb(page, dpi=options.dpi_ocr)
+                    if use_ocr and eff_ocr is not None and eff_ocr.is_available():
+                        raw_opt_dpi = int(getattr(options, "dpi_ocr", 300) or 300)
+                        eff_ocr_dpi = (
+                            int(getattr(eff_ocr, "preferred_dpi", 300) or 300)
+                            if raw_opt_dpi == 300
+                            else raw_opt_dpi
+                        )
+                        max_px = int(getattr(eff_ocr, "max_image_dimension", 3600) or 3600)
+                        rgb_img = _render_page_rgb(page, dpi=eff_ocr_dpi, max_px=max_px)
+                        if _is_blank_scan_image(rgb_img):
+                            rgb_img.close()
+                            stats.blank_pages += 1
+                            stats.converted_pages += 1
+                            _emit_progress(
+                                on_progress,
+                                page_idx + 1,
+                                total_pages,
+                                "exact",
+                                f"已处理第 {page_idx + 1}/{total_pages} 页（空白扫描页）",
+                            )
+                            continue
+
                         work_img = rgb_img
                         try:
                             from inkflow_pdf.engine.ocr.layout_rebuilder import (
@@ -1798,7 +1862,12 @@ def convert_exact(
                             _canonical_body_font_size = lambda x: x  # noqa: E731
                             _snap_body_font_size = lambda r, m, c: r  # noqa: E731
 
-                        ocr_res = _invoke_ocr_backend(ocr, work_img, options.ocr_lang)
+                        if getattr(eff_ocr, "needs_stroke_enhancement", False):
+                            ocr_input_img = _enhance_scan_image(work_img)
+                        else:
+                            ocr_input_img = work_img
+
+                        ocr_res = _invoke_ocr_backend(eff_ocr, ocr_input_img, options.ocr_lang)
                         if ocr_res.warnings:
                             stats.warnings.extend(ocr_res.warnings)
 
@@ -1875,6 +1944,7 @@ def convert_exact(
                                 eff_h_pt=eff_h_pt,
                                 docpr_counter=docpr_counter,
                                 page_idx=page_idx,
+                                pre_rendered=rgb_img,
                             ):
                                 stats.images_embedded += 1
                             stats.fallback_pages += 1
@@ -1882,12 +1952,16 @@ def convert_exact(
                             stats.warnings.append(
                                 f"第 {page_idx + 1} 页 OCR 未检出文字，已保留高清页面图像。"
                             )
-                        del rgb_img, work_img
+                        if ocr_input_img is not work_img and hasattr(ocr_input_img, "close"):
+                            ocr_input_img.close()
+                        if work_img is not rgb_img:
+                            work_img.close()
+                        rgb_img.close()
                     else:
                         if use_ocr and not ocr_unavailable_warned:
                             reason = (
-                                ocr.unavailable_reason()
-                                if ocr is not None
+                                eff_ocr.unavailable_reason()
+                                if eff_ocr is not None
                                 else "离线 OCR 不可用，已降级保留页面图像。"
                             )
                             if reason:
@@ -2314,6 +2388,8 @@ def convert_exact(
             )
 
     finally:
+        if owned_ocr is not None:
+            owned_ocr.close()
         plumber_pool.close()
         pdf_doc.close()
 
