@@ -1,0 +1,939 @@
+"""Comprehensive unit tests for core models, presets, page ranges, config,
+history, filesystem utilities, IPC protocol, WorkerManager, worker_entry, and CLI.
+"""
+
+from __future__ import annotations
+
+import ast
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from inkflow_pdf.cli import EXIT_BAD_ARGS, EXIT_OK, EXIT_PARTIAL_OR_FAIL, run_cli
+from inkflow_pdf.core.config import AppConfig, ConfigManager
+from inkflow_pdf.core.fs_utils import (
+    FileLockedError,
+    RollingFileWriter,
+    SingleInstanceLock,
+    atomic_replace,
+    cleanup_stale_temps,
+    get_app_data_dir,
+    get_process_rss_mb,
+    make_temp_output_path,
+    needs_ascii_staging,
+    normalize_long_path,
+    read_pdf_bytes_safe,
+    resolve_output_path,
+    staged_ascii_pdf,
+)
+from inkflow_pdf.core.history import MAX_HISTORY_RECORDS, HistoryStore
+from inkflow_pdf.core.models import (
+    ConflictPolicy,
+    ConvertMode,
+    ConvertOptions,
+    ConvertProgress,
+    ConvertReport,
+    DEFAULT_OCR_HUB_URL,
+    DocKind,
+    ErrorCode,
+    FilePreflight,
+    HeaderFooterMode,
+    HistoryRecord,
+    OCRMode,
+    OCRProvider,
+    PageAnalysis,
+    PageType,
+    PresetId,
+    QueueItemStatus,
+    VALID_OCR_HUB_MODELS,
+    error_message_zh,
+    normalize_ocr_hub_model,
+)
+from inkflow_pdf.core.page_range import (
+    PageRangeError,
+    format_page_range,
+    parse_page_range,
+    parse_page_range_zero_based,
+    validate_page_range,
+)
+from inkflow_pdf.core.presets import PRESETS, apply_preset, get_preset, list_presets
+from inkflow_pdf.ipc.protocol import (
+    IPC_PREFIX,
+    IPCMessage,
+    IPCProtocolError,
+    MessageType,
+    decode_line,
+    encode_message,
+    make_convert_request,
+    make_preflight_request,
+    make_progress_event,
+)
+from inkflow_pdf.ipc.worker_manager import WorkerManager, build_worker_command
+
+
+# ===========================================================================
+# 1. core/models.py
+# ===========================================================================
+
+
+def test_models_roundtrip_all_dataclasses() -> None:
+    opts = ConvertOptions(
+        mode=ConvertMode.EXACT,
+        preset=PresetId.ACADEMIC,
+        ocr_mode=OCRMode.FORCE,
+        ocr_lang="zh-Hans",
+        hf_mode=HeaderFooterMode.IGNORE,
+        keep_images=True,
+        remove_watermarks=False,
+        enhance_tables=True,
+        merge_cross_page_tables=False,
+        multi_column_strict=True,
+        conflict_policy=ConflictPolicy.OVERWRITE,
+        output_dir=r"C:\测试 目录\导出_🚀",
+        page_range="1-3, 5",
+        selected_pages=[1, 2, 3, 5],
+    )
+    opts_rt = ConvertOptions.from_dict(opts.to_dict())
+    assert opts_rt == opts
+
+    opts_copy = opts.copy(mode=ConvertMode.FLOWING, page_range="2")
+    assert opts_copy.mode == ConvertMode.FLOWING
+    assert opts_copy.page_range == "2"
+    assert opts.mode == ConvertMode.EXACT
+
+    pa = PageAnalysis(
+        page_index=0,
+        page_type=PageType.GARBLED,
+        width_pt=612.0,
+        height_pt=792.0,
+        rotation=90,
+        has_crop_diff=True,
+        is_oversized=True,
+        scale_factor=0.69,
+        visible_chars=120,
+        garbled_ratio=0.15,
+        has_missing_tounicode_fonts=True,
+        missing_tounicode_char_ratio=0.42,
+        is_dense_vector=True,
+        drawing_count=5100,
+        notes=["缺ToUnicode"],
+    )
+    assert PageAnalysis.from_dict(pa.to_dict()) == pa
+
+    pf = FilePreflight(
+        file_path=r"D:\文档\中文 路径(测试)_🚀.pdf",
+        file_size=123456,
+        page_count=3,
+        doc_kind=DocKind.HYBRID,
+        error_code=ErrorCode.OK,
+        garbled_pages=1,
+        scanned_pages=1,
+        native_pages=1,
+        recommended_preset=PresetId.SCAN,
+        warnings=["检测到乱码页 𠮷𠀀"],
+        page_analyses=[pa],
+    )
+    assert pf.file_name == "中文 路径(测试)_🚀.pdf"
+    assert pf.is_ok
+    assert FilePreflight.from_dict(pf.to_dict()) == pf
+
+    prog = ConvertProgress(
+        task_id="t1",
+        current_page=4,
+        total_pages=10,
+        percent=40.0,
+        stage="ocr",
+        message="正在 OCR 第 4 页",
+        elapsed_sec=1.23,
+        rss_mb=185.5,
+    )
+    assert ConvertProgress.from_dict(prog.to_dict()) == prog
+
+    rep = ConvertReport(
+        task_id="t1",
+        source_path=pf.file_path,
+        output_path=r"D:\文档\中文 路径(测试)_🚀.docx",
+        status=QueueItemStatus.DONE,
+        error_code=ErrorCode.OK,
+        mode=ConvertMode.FLOWING,
+        preset=PresetId.GENERAL,
+        total_pages=3,
+        converted_pages=3,
+        ocr_pages=1,
+        tables_detected=2,
+        tables_merged=1,
+        elapsed_sec=2.5,
+        peak_rss_mb=210.0,
+        output_size_bytes=45678,
+        sanitized=True,
+    )
+    assert rep.is_success
+    assert ConvertReport.from_dict(rep.to_dict()) == rep
+
+    rec = HistoryRecord.from_report(rep, page_range="1-3")
+    assert rec.source_name == "中文 路径(测试)_🚀.pdf"
+    assert HistoryRecord.from_dict(rec.to_dict()) == rec
+
+    # All error codes have non-empty Chinese messages
+    for code in ErrorCode:
+        assert error_message_zh(code)
+
+
+# ===========================================================================
+# 2. core/presets.py
+# ===========================================================================
+
+
+def test_presets_frozen_matrix() -> None:
+    assert len(PRESETS) == 4
+    assert [p.id for p in list_presets()] == [
+        PresetId.GENERAL,
+        PresetId.ACADEMIC,
+        PresetId.TABLE,
+        PresetId.SCAN,
+    ]
+
+    gen = apply_preset(PresetId.GENERAL)
+    assert gen.mode == ConvertMode.FLOWING
+    assert gen.ocr_mode == OCRMode.AUTO
+    assert gen.hf_mode == HeaderFooterMode.NATIVE
+    assert gen.keep_images is True
+    assert gen.remove_watermarks is True
+    assert gen.enhance_tables is True
+    assert gen.merge_cross_page_tables is True
+    assert gen.multi_column_strict is False
+
+    acad = apply_preset("academic")
+    assert acad.multi_column_strict is True
+    assert acad.hf_mode == HeaderFooterMode.NATIVE
+    assert acad.enhance_tables is True
+
+    tbl = apply_preset(PresetId.TABLE)
+    assert tbl.hf_mode == HeaderFooterMode.IGNORE
+    assert tbl.enhance_tables is True
+    assert tbl.merge_cross_page_tables is True
+
+    scan = apply_preset(PresetId.SCAN)
+    assert scan.mode == ConvertMode.FLOWING
+    assert scan.ocr_mode == OCRMode.FORCE
+    assert scan.hf_mode == HeaderFooterMode.IGNORE
+    assert scan.keep_images is True
+    assert scan.remove_watermarks is False
+    assert scan.enhance_tables is False
+    assert scan.merge_cross_page_tables is False
+    assert scan.multi_column_strict is False
+
+    # Base options non-preset fields preserved
+    base = ConvertOptions(output_dir="C:/out", page_range="2-4", conflict_policy=ConflictPolicy.SKIP)
+    merged = apply_preset(PresetId.SCAN, base=base)
+    assert merged.output_dir == "C:/out"
+    assert merged.page_range == "2-4"
+    assert merged.conflict_policy == ConflictPolicy.SKIP
+    assert merged.ocr_mode == OCRMode.FORCE
+
+    with pytest.raises(KeyError):
+        get_preset("nonexistent")
+
+
+# ===========================================================================
+# 3. core/page_range.py
+# ===========================================================================
+
+
+def test_page_range_bidirectional_and_validation() -> None:
+    pages = parse_page_range("1-5, 8, 12-15", total_pages=20)
+    assert pages == [1, 2, 3, 4, 5, 8, 12, 13, 14, 15]
+    assert parse_page_range_zero_based("1-3, 5", total_pages=10) == [0, 1, 2, 4]
+    assert format_page_range(pages) == "1-5, 8, 12-15"
+
+    # Dedup + sort + Chinese punctuation
+    assert parse_page_range("8，3～5、4-6；1", total_pages=10) == [1, 3, 4, 5, 6, 8]
+    assert format_page_range([8, 3, 4, 5, 6, 1, 4]) == "1, 3-6, 8"
+
+    # Empty / all
+    assert parse_page_range("", total_pages=4) == [1, 2, 3, 4]
+    assert parse_page_range("all", total_pages=4) == [1, 2, 3, 4]
+    assert parse_page_range("全部", total_pages=4) == [1, 2, 3, 4]
+    assert format_page_range([1, 2, 3, 4], total_pages=4, collapse_all=True) == ""
+    assert format_page_range([1, 2, 3, 4], total_pages=4, collapse_all=False) == "1-4"
+
+    # Invalid cases
+    for bad in ("0", "0-3", "5-2", "1-11", "11", "abc", "1-", "-3", "1--3", ", ,"):
+        ok, err = validate_page_range(bad, total_pages=10)
+        assert not ok, f"Expected failure for {bad!r}"
+        assert err
+        with pytest.raises(PageRangeError):
+            parse_page_range(bad, total_pages=10)
+
+
+# ===========================================================================
+# 4. core/config.py
+# ===========================================================================
+
+
+def test_config_persistence_clamping_and_corruption(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.json"
+    mgr = ConfigManager(cfg_file)
+
+    default_cfg = mgr.load()
+    assert default_cfg.max_workers == 1
+    assert default_cfg.theme == "system"
+    assert default_cfg.conflict_policy == ConflictPolicy.AUTO_RENAME
+
+    updated = mgr.update(
+        theme="dark",
+        max_workers=99,  # must clamp to 2
+        default_output_dir=str(tmp_path / "exports"),
+        use_source_dir=False,
+        conflict_policy=ConflictPolicy.OVERWRITE.value,
+    )
+    assert updated.max_workers == 2
+    assert updated.theme == "dark"
+    assert cfg_file.exists()
+
+    reloaded = ConfigManager(cfg_file).load()
+    assert reloaded.max_workers == 2
+    assert reloaded.theme == "dark"
+    assert reloaded.conflict_policy == ConflictPolicy.OVERWRITE
+    assert reloaded.to_convert_options().output_dir == str(tmp_path / "exports")
+
+    # Corrupted JSON recovers cleanly
+    cfg_file.write_text("{corrupt json", encoding="utf-8")
+    recovered = ConfigManager(cfg_file).load()
+    assert recovered == AppConfig()
+    assert cfg_file.with_suffix(".json.bak").exists()
+
+
+# ===========================================================================
+# 5. core/history.py
+# ===========================================================================
+
+
+def test_history_rolling_500_cap_search_and_privacy(tmp_path: Path) -> None:
+    db_file = tmp_path / "history.db"
+    store = HistoryStore(db_file)
+    assert store.max_records == MAX_HISTORY_RECORDS == 500
+
+    # Verify schema never has password or full_text columns
+    with sqlite3.connect(db_file) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(history)").fetchall()}
+    assert "password" not in cols
+    assert "full_text" not in cols
+    assert "content" not in cols
+
+    # Insert 525 records -> cap strictly enforces 500 newest
+    for i in range(1, 526):
+        status = QueueItemStatus.FAILED if i % 10 == 0 else QueueItemStatus.DONE
+        mode = ConvertMode.EXACT if i % 2 == 0 else ConvertMode.FLOWING
+        store.add(
+            HistoryRecord(
+                task_id=f"task-{i}",
+                source_path=f"C:/docs/report_{i}.pdf",
+                output_path=f"C:/docs/report_{i}.docx",
+                status=status,
+                error_code=ErrorCode.ERR_INVALID_PDF if status == QueueItemStatus.FAILED else ErrorCode.OK,
+                mode=mode,
+                preset=PresetId.GENERAL,
+                total_pages=5,
+                converted_pages=5 if status == QueueItemStatus.DONE else 0,
+            )
+        )
+
+    assert store.count() == 500
+    newest = store.list_records(limit=3)
+    assert newest[0].task_id == "task-525"
+    assert newest[1].task_id == "task-524"
+    # Oldest 25 were pruned
+    all_rows = store.list_records(limit=600)
+    assert len(all_rows) == 500
+    assert all_rows[-1].task_id == "task-26"
+
+    # Search & filter
+    found = store.list_records(search="report_520", status=QueueItemStatus.FAILED)
+    assert len(found) == 1
+    assert found[0].task_id == "task-520"
+
+    assert store.delete(found[0].id or -1) is True
+    assert store.count() == 499
+
+    cleared = store.clear()
+    assert cleared == 499
+    assert store.count() == 0
+
+
+# ===========================================================================
+# 6. core/fs_utils.py
+# ===========================================================================
+
+
+def test_fs_utils_atomic_write_lock_emoji_and_rss(
+    tmp_path: Path, isolated_app_data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert get_app_data_dir() == isolated_app_data
+
+    # Default app data directory uses %LOCALAPPDATA%\EdiTool when overrides are unset
+    fake_local_appdata = tmp_path / "local_appdata"
+    monkeypatch.delenv("EDITOOL_DATA_DIR", raising=False)
+    monkeypatch.delenv("INKFLOW_DATA_DIR", raising=False)
+    if sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(fake_local_appdata))
+        assert get_app_data_dir() == fake_local_appdata / "EdiTool"
+    editool_override = tmp_path / "editool_override"
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(editool_override))
+    assert get_app_data_dir() == editool_override
+    monkeypatch.delenv("EDITOOL_DATA_DIR", raising=False)
+    monkeypatch.setenv("INKFLOW_DATA_DIR", str(isolated_app_data))
+    assert get_app_data_dir() == isolated_app_data
+
+    # SingleInstanceLock mutual exclusion
+    lock_name = f"Local\\EdiTool_TestLock_{os.getpid()}_{time.time_ns()}"
+    lock1 = SingleInstanceLock(name=lock_name)
+    lock2 = SingleInstanceLock(name=lock_name)
+    assert lock1.acquire() is True
+    assert lock2.acquire() is False
+    lock1.release()
+    assert lock2.acquire() is True
+    lock2.release()
+
+    # Conflict policies
+    src_pdf = tmp_path / "中文 路径(测试)_🚀.pdf"
+    src_pdf.write_bytes(b"%PDF-1.4\n%fake\n")
+
+    out1, skipped1 = resolve_output_path(src_pdf, conflict_policy=ConflictPolicy.AUTO_RENAME)
+    assert not skipped1
+    assert out1.name == "中文 路径(测试)_🚀.docx"
+    out1.write_bytes(b"existing")
+
+    out2, skipped2 = resolve_output_path(src_pdf, conflict_policy=ConflictPolicy.AUTO_RENAME)
+    assert not skipped2
+    assert out2.name == "中文 路径(测试)_🚀 (1).docx"
+
+    out3, skipped3 = resolve_output_path(src_pdf, conflict_policy=ConflictPolicy.SKIP)
+    assert skipped3 is True
+    assert out3 == out1
+
+    out4, skipped4 = resolve_output_path(src_pdf, conflict_policy=ConflictPolicy.OVERWRITE)
+    assert not skipped4
+    assert out4 == out1
+
+    # Atomic replace normal path
+    tmp_file = make_temp_output_path(out2)
+    assert tmp_file.name.startswith("~inkflow_") and tmp_file.suffix == ".tmp"
+    tmp_file.write_bytes(b"new-docx-bytes")
+    final_path = atomic_replace(tmp_file, out2)
+    assert final_path == out2
+    assert out2.read_bytes() == b"new-docx-bytes"
+    assert not tmp_file.exists()
+
+    # Atomic replace locked target -> OVERWRITE raises FileLockedError, AUTO_RENAME falls back
+    locked_tmp = make_temp_output_path(out2)
+    locked_tmp.write_bytes(b"payload")
+
+    def always_locked(src: object, dst: object) -> None:
+        raise PermissionError(13, "WinError 32 locked")
+
+    monkeypatch.setattr(os, "replace", always_locked)
+    with pytest.raises(FileLockedError) as exc_info:
+        atomic_replace(
+            locked_tmp,
+            out2,
+            conflict_policy=ConflictPolicy.OVERWRITE,
+            retries=2,
+            base_delay=0.01,
+        )
+    assert exc_info.value.error_code == ErrorCode.ERR_FILE_LOCKED
+    assert not locked_tmp.exists()
+    monkeypatch.undo()
+
+    # Non-ASCII / spaces / Emoji safe read & ASCII temp staging
+    assert needs_ascii_staging(src_pdf) is True
+    assert read_pdf_bytes_safe(src_pdf) == b"%PDF-1.4\n%fake\n"
+    with staged_ascii_pdf(src_pdf) as staged:
+        assert staged.exists()
+        assert staged != src_pdf
+        str(staged).encode("ascii")
+        assert " " not in str(staged)
+        assert staged.read_bytes() == b"%PDF-1.4\n%fake\n"
+    assert not staged.exists()
+
+    # RollingFileWriter rotation
+    log_file = tmp_path / "worker.log"
+    writer = RollingFileWriter(log_file, max_bytes=4096, backup_count=2)
+    for _ in range(100):
+        writer.writeline("X" * 200)
+    assert log_file.exists()
+    assert Path(f"{log_file}.1").exists()
+    assert log_file.stat().st_size <= 4096 + 256
+
+    # Cleanup stale temps
+    stale = make_temp_output_path(out2)
+    stale.write_bytes(b"stale")
+    assert cleanup_stale_temps(tmp_path) >= 1
+    assert not stale.exists()
+
+    # Win32 ctypes RSS (zero psutil)
+    if sys.platform == "win32":
+        rss = get_process_rss_mb()
+        assert rss > 1.0
+
+
+# ===========================================================================
+# 7. ipc/protocol.py
+# ===========================================================================
+
+
+def test_ipc_protocol_encode_decode_and_noise() -> None:
+    req = make_convert_request(
+        task_id="t-emoji",
+        pdf_path=r"C:\测试\文档_𠮷_🚀.pdf",
+        output_path=r"C:\测试\文档_𠮷_🚀.docx",
+        options=ConvertOptions(mode=ConvertMode.FLOWING, page_range="1-2"),
+    )
+    line = encode_message(req)
+    assert line.startswith(IPC_PREFIX)
+    assert line.endswith("\n")
+    # Pure ASCII on wire while preserving full Unicode after decode
+    line.encode("ascii")
+
+    decoded = decode_line(line)
+    assert decoded is not None
+    assert decoded.type == MessageType.CONVERT
+    assert decoded.task_id == "t-emoji"
+    assert decoded.payload["pdf_path"] == r"C:\测试\文档_𠮷_🚀.pdf"
+
+    # Stray third-party stdout noise ignored
+    assert decode_line("MuPDF warning: ignoring broken xref\n") is None
+    assert decode_line(b"   random console output\r\n") is None
+
+    # Corrupted framed line raises IPCProtocolError
+    with pytest.raises(IPCProtocolError):
+        decode_line("@@IPC@@{not-valid-json\n")
+    with pytest.raises(IPCProtocolError):
+        decode_line('@@IPC@@{"type":"unknown_msg"}\n')
+
+    pf_req = make_preflight_request("a.pdf", password="pw", full_scan=True)
+    assert decode_line(encode_message(pf_req)) == pf_req
+
+    prog_ev = make_progress_event(
+        "r1", ConvertProgress(task_id="t1", current_page=1, total_pages=5, percent=20.0)
+    )
+    assert decode_line(encode_message(prog_ev)) == prog_ev
+
+
+# ===========================================================================
+# 8. worker_entry.py & WorkerManager (real + mock workers)
+# ===========================================================================
+
+
+def test_real_worker_entry_ping_no_qt_and_build_cmd(tmp_path: Path) -> None:
+    assert build_worker_command(frozen=True) == [sys.executable, "--worker"]
+    dev_cmd = build_worker_command(frozen=False)
+    assert dev_cmd[0] == sys.executable
+
+    log_path = tmp_path / "real_worker.log"
+    with WorkerManager(
+        max_workers=1,
+        worker_cmd=[sys.executable, "-m", "inkflow_pdf.worker_entry"],
+        log_path=log_path,
+    ) as wm:
+        rss = wm.ping(timeout=8.0)
+        if sys.platform == "win32":
+            assert rss > 1.0
+        assert len(wm.active_pids()) == 1
+
+
+def _write_mock_worker(tmp_path: Path) -> Path:
+    """Write an isolated mock worker script that exercises all IPC edge cases."""
+    script = tmp_path / "mock_worker.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import os
+            import sys
+            import threading
+            import time
+            from pathlib import Path
+
+            from inkflow_pdf.core.models import (
+                ConvertMode,
+                ConvertProgress,
+                ConvertReport,
+                DocKind,
+                ErrorCode,
+                FilePreflight,
+                QueueItemStatus,
+            )
+            from inkflow_pdf.ipc.protocol import (
+                MessageType,
+                decode_line,
+                encode_message,
+                make_cancelled_event,
+                make_convert_result,
+                make_pong_event,
+                make_preflight_result,
+                make_progress_event,
+                make_ready_event,
+            )
+
+            raw_fd = os.dup(1)
+            os.dup2(2, 1)
+            ipc_out = os.fdopen(raw_fd, "w", encoding="utf-8", buffering=1)
+            sys.stdout = sys.stderr
+            lock = threading.Lock()
+            cancel_ev = threading.Event()
+            cmd_q = []
+            q_cond = threading.Condition()
+
+            def send(msg):
+                with lock:
+                    ipc_out.write(encode_message(msg))
+                    ipc_out.flush()
+
+            def stdin_reader():
+                for line in sys.stdin:
+                    msg = decode_line(line)
+                    if msg is None:
+                        continue
+                    if msg.type == MessageType.CANCEL:
+                        cancel_ev.set()
+                        continue
+                    with q_cond:
+                        cmd_q.append(msg)
+                        q_cond.notify()
+                with q_cond:
+                    cmd_q.append(None)
+                    q_cond.notify()
+
+            threading.Thread(target=stdin_reader, daemon=True).start()
+            # Emit stray print to prove stdout isolation works
+            print("STRAY_THIRD_PARTY_STDOUT_NOISE", flush=True)
+            send(make_ready_event(pid=os.getpid(), rss_mb=32.0))
+
+            while True:
+                with q_cond:
+                    while not cmd_q:
+                        q_cond.wait()
+                    msg = cmd_q.pop(0)
+                if msg is None or msg.type == MessageType.SHUTDOWN:
+                    break
+                if msg.type == MessageType.PING:
+                    send(make_pong_event(msg.request_id, rss_mb=33.0))
+                elif msg.type == MessageType.PREFLIGHT:
+                    if Path(msg.payload["pdf_path"]).stem == "slow_preflight":
+                        time.sleep(15.0)
+                    pf = FilePreflight(
+                        file_path=msg.payload["pdf_path"],
+                        page_count=7,
+                        doc_kind=DocKind.NATIVE,
+                        error_code=ErrorCode.OK,
+                    )
+                    send(make_preflight_result(msg.request_id, pf, task_id=msg.task_id, rss_mb=35.0))
+                elif msg.type == MessageType.CONVERT:
+                    cancel_ev.clear()
+                    pdf_path = msg.payload["pdf_path"]
+                    out_path = msg.payload["output_path"]
+                    behavior = Path(pdf_path).stem
+
+                    if behavior == "stderr_flood":
+                        # Dump > 256 KB to stderr to prove anti-deadlock drain thread works
+                        chunk = ("MUPDF_VERBOSE_LOG_" + "A" * 1000 + "\\n")
+                        for _ in range(280):
+                            sys.stderr.write(chunk)
+                        sys.stderr.flush()
+                        Path(out_path).write_bytes(b"PK\\x03\\x04fake-docx")
+                        send(make_progress_event(msg.request_id, ConvertProgress(task_id=msg.task_id, current_page=1, total_pages=1, percent=100.0, stage="saving")))
+                        rep = ConvertReport(
+                            task_id=msg.task_id,
+                            source_path=pdf_path,
+                            output_path=out_path,
+                            status=QueueItemStatus.DONE,
+                            error_code=ErrorCode.OK,
+                            total_pages=1,
+                            converted_pages=1,
+                        )
+                        send(make_convert_result(msg.request_id, rep, rss_mb=40.0))
+
+                    elif behavior == "crash_worker":
+                        tmp_f = Path(out_path).parent / "~inkflow_crash_leftover.tmp"
+                        tmp_f.write_bytes(b"partial")
+                        sys.stderr.write("SIMULATED_SEGFAULT\\n")
+                        sys.stderr.flush()
+                        os._exit(139)
+
+                    elif behavior == "coop_cancel":
+                        tmp_f = Path(out_path).parent / "~inkflow_coop.tmp"
+                        tmp_f.write_bytes(b"working")
+                        send(make_progress_event(msg.request_id, ConvertProgress(task_id=msg.task_id, current_page=1, total_pages=10, percent=10.0, stage="converting")))
+                        for _ in range(100):
+                            if cancel_ev.is_set():
+                                tmp_f.unlink(missing_ok=True)
+                                send(make_cancelled_event(msg.request_id, task_id=msg.task_id, rss_mb=35.0))
+                                break
+                            time.sleep(0.03)
+
+                    elif behavior == "hang_cancel":
+                        # Ignore cancel_ev and keep an open file handle to ~inkflow_*.tmp!
+                        tmp_f = Path(out_path).parent / "~inkflow_locked_hang.tmp"
+                        fh = open(tmp_f, "wb")
+                        fh.write(b"locked-while-hanging")
+                        fh.flush()
+                        send(make_progress_event(msg.request_id, ConvertProgress(task_id=msg.task_id, current_page=1, total_pages=100, percent=1.0, stage="converting")))
+                        time.sleep(30.0)
+                        fh.close()
+
+                    elif behavior == "big_pages":
+                        Path(out_path).write_bytes(b"big")
+                        rep = ConvertReport(
+                            task_id=msg.task_id,
+                            source_path=pdf_path,
+                            output_path=out_path,
+                            status=QueueItemStatus.DONE,
+                            error_code=ErrorCode.OK,
+                            total_pages=95,
+                            converted_pages=95,
+                        )
+                        send(make_convert_result(msg.request_id, rep, rss_mb=45.0))
+
+                    elif behavior == "high_rss":
+                        Path(out_path).write_bytes(b"rss")
+                        rep = ConvertReport(
+                            task_id=msg.task_id,
+                            source_path=pdf_path,
+                            output_path=out_path,
+                            status=QueueItemStatus.DONE,
+                            error_code=ErrorCode.OK,
+                            total_pages=2,
+                            converted_pages=2,
+                            peak_rss_mb=512.0,
+                        )
+                        send(make_convert_result(msg.request_id, rep, rss_mb=512.0))
+
+                    else:
+                        Path(out_path).write_bytes(b"ok-docx")
+                        rep = ConvertReport(
+                            task_id=msg.task_id,
+                            source_path=pdf_path,
+                            output_path=out_path,
+                            status=QueueItemStatus.DONE,
+                            error_code=ErrorCode.OK,
+                            mode=ConvertMode(msg.payload["options"]["mode"]),
+                            total_pages=2,
+                            converted_pages=2,
+                        )
+                        send(make_convert_result(msg.request_id, rep, rss_mb=40.0))
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def test_worker_manager_stderr_flood_crash_cancel_and_recycle(tmp_path: Path) -> None:
+    mock_script = _write_mock_worker(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    log_file = tmp_path / "worker.log"
+
+    with WorkerManager(
+        max_workers=1,
+        worker_cmd=[sys.executable, str(mock_script)],
+        log_path=log_file,
+        log_max_bytes=64 * 1024,
+        cancel_grace_sec=0.4,
+        kill_wait_sec=0.5,
+        recycle_max_pages=80,
+        recycle_max_rss_mb=450.0,
+        recycle_max_files=3,
+    ) as wm:
+        # 1. Preflight
+        pf = wm.preflight(tmp_path / "normal.pdf")
+        assert pf.is_ok
+        assert pf.page_count == 7
+
+        # 2. >256KB stderr flood does NOT deadlock
+        progress_seen: list[ConvertProgress] = []
+        flood_rep = wm.convert(
+            "t-flood",
+            tmp_path / "stderr_flood.pdf",
+            out_dir / "stderr_flood.docx",
+            ConvertOptions(),
+            on_progress=progress_seen.append,
+            timeout=10.0,
+        )
+        assert flood_rep.is_success
+        assert (out_dir / "stderr_flood.docx").exists()
+        assert len(progress_seen) == 1
+        assert log_file.exists()
+
+        # 3. Crash isolation + self-healing restart + .tmp cleanup
+        crash_rep = wm.convert(
+            "t-crash",
+            tmp_path / "crash_worker.pdf",
+            out_dir / "crash_worker.docx",
+            ConvertOptions(),
+            timeout=10.0,
+        )
+        assert crash_rep.status == QueueItemStatus.FAILED
+        assert crash_rep.error_code == ErrorCode.ERR_WORKER_CRASH
+        assert wm.crash_count == 1
+        assert list(out_dir.glob("~inkflow_*.tmp")) == []
+
+        # Next task auto-heals on fresh worker!
+        ok_rep = wm.convert(
+            "t-heal",
+            tmp_path / "normal.pdf",
+            out_dir / "normal.docx",
+            ConvertOptions(),
+            timeout=10.0,
+        )
+        assert ok_rep.is_success
+
+        # 4. Stage 1 cooperative cancel
+        started_ev = threading.Event()
+        result_box: list[ConvertReport] = []
+
+        def _run_coop() -> None:
+            result_box.append(
+                wm.convert(
+                    "t-coop",
+                    tmp_path / "coop_cancel.pdf",
+                    out_dir / "coop_cancel.docx",
+                    ConvertOptions(),
+                    on_progress=lambda _: started_ev.set(),
+                )
+            )
+
+        th = threading.Thread(target=_run_coop)
+        th.start()
+        assert started_ev.wait(timeout=5.0)
+        t0 = time.perf_counter()
+        assert wm.cancel("t-coop") is True
+        th.join(timeout=5.0)
+        elapsed_coop = time.perf_counter() - t0
+        assert not th.is_alive()
+        assert elapsed_coop < 1.5
+        assert result_box[0].status == QueueItemStatus.CANCELLED
+        assert result_box[0].error_code == ErrorCode.ERR_CANCELLED
+        assert list(out_dir.glob("~inkflow_*.tmp")) == []
+
+        # 5. Stage 2 forced kill + wait(0.5) + locked .tmp cleanup within <= 2.0s!
+        hang_started = threading.Event()
+        hang_box: list[ConvertReport] = []
+
+        def _run_hang() -> None:
+            hang_box.append(
+                wm.convert(
+                    "t-hang",
+                    tmp_path / "hang_cancel.pdf",
+                    out_dir / "hang_cancel.docx",
+                    ConvertOptions(),
+                    on_progress=lambda _: hang_started.set(),
+                )
+            )
+
+        th2 = threading.Thread(target=_run_hang)
+        th2.start()
+        assert hang_started.wait(timeout=5.0)
+        t1 = time.perf_counter()
+        assert wm.cancel("t-hang") is True
+        th2.join(timeout=5.0)
+        elapsed_hang = time.perf_counter() - t1
+        assert not th2.is_alive()
+        assert elapsed_hang <= 2.0
+        assert hang_box[0].status == QueueItemStatus.CANCELLED
+        assert hang_box[0].error_code == ErrorCode.ERR_CANCELLED
+        # Locked ~inkflow_locked_hang.tmp was cleanly removed AFTER proc.wait()!
+        assert list(out_dir.glob("~inkflow_*.tmp")) == []
+
+        # 6. Recycle triggers (>80 pages & >450MB RSS)
+        recycles_before = wm.recycle_count
+        rep_big = wm.convert(
+            "t-big",
+            tmp_path / "big_pages.pdf",
+            out_dir / "big_pages.docx",
+            ConvertOptions(),
+        )
+        assert rep_big.is_success
+        assert wm.recycle_count == recycles_before + 1
+
+        rep_rss = wm.convert(
+            "t-rss",
+            tmp_path / "high_rss.pdf",
+            out_dir / "high_rss.docx",
+            ConvertOptions(),
+        )
+        assert rep_rss.is_success
+        assert wm.recycle_count == recycles_before + 2
+
+    # Zero lingering worker processes after shutdown
+    assert wm.active_pids() == []
+
+
+# ===========================================================================
+# 9. cli.py
+# ===========================================================================
+
+
+def test_cli_exit_codes_presets_and_json_report(tmp_path: Path) -> None:
+    mock_script = _write_mock_worker(tmp_path)
+    out_dir = tmp_path / "cli_out"
+    pdf_ok = tmp_path / "normal.pdf"
+    pdf_ok.write_bytes(b"%PDF-1.4\n")
+    report_json = tmp_path / "report.json"
+
+    # Bad --pages -> exit code 2
+    assert run_cli(["convert", str(pdf_ok), "--pages", "9-2"]) == EXIT_BAD_ARGS
+
+    # Success with mock worker & JSON report -> exit code 0
+    with WorkerManager(
+        max_workers=1,
+        worker_cmd=[sys.executable, str(mock_script)],
+        log_path=tmp_path / "cli_worker.log",
+    ) as wm:
+        code = run_cli(
+            [
+                "convert",
+                str(pdf_ok),
+                "-o",
+                str(out_dir),
+                "--preset",
+                "scan",
+                "--mode",
+                "exact",
+                "--pages",
+                "1-2",
+                "--json-report",
+                str(report_json),
+                "--quiet",
+            ],
+            worker_manager=wm,
+        )
+        assert code == EXIT_OK
+        assert (out_dir / "normal.docx").exists()
+        data = json.loads(report_json.read_text(encoding="utf-8"))
+        assert data["app"] == "EdiTool"
+        assert data["exit_code"] == 0
+        assert data["summary"]["succeeded"] == 1
+        assert data["results"][0]["mode"] == "exact"
+
+        # Partial failure (1 ok + 1 missing) -> exit code 1
+        code_partial = run_cli(
+            [
+                "convert",
+                str(pdf_ok),
+                str(tmp_path / "missing.pdf"),
+                "-o",
+                str(out_dir),
+                "--conflict",
+                "overwrite",
