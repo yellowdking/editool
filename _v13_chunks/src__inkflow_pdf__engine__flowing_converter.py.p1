@@ -1,0 +1,909 @@
+"""Flowing-layout PDF-to-Word converter for InkFlow PDF.
+
+Core guarantees:
+- Operates strictly on ONE single ``docx.Document()`` instance throughout the
+  entire conversion (never copies XML across Document objects, preserving all
+  OOXML relationship IDs).
+- Per-page intelligent routing:
+  * SCANNED / GARBLED / VECTOR_TEXT (when ocr_mode in AUTO/FORCE) or FORCE OCR:
+    200-250 DPI RGB render -> cv2 deskew -> WinRT OCR -> rebuild_ocr_page -> write
+    into main Document (graceful high-res image fallback with warning if OCR
+    unavailable or returns empty; never produces blank pages).
+  * HYBRID_OCR: uses clean existing Tr=3 text layer (skipping full-page scan
+    wallpaper) under AUTO/OFF, or re-runs OCR under FORCE / garbled text.
+  * NATIVE: in-memory PageIR extraction with table_enhancer bbox interception
+    (zero duplicate loose-text + table output), cross-page table merging with
+    w:tblHeader, XY-Cut multi-column reading order (LIS >= 0.95), rich span
+    styling (bold/italic/underline/color/headings/astral CJK 𠮷/𠀀), safe sRGB
+    image extraction (Alpha/SMask/CMYK white-compositing, aspect ratio lock),
+    and dynamic portrait/landscape section breaks (w:sectPr).
+- Single-page exception isolation: parses into in-memory PageIR before mutating
+  the main Document, falling back to plain PyMuPDF extraction and finally to a
+  rendered page image on error.
+- Responsive cooperative cancellation (cancel_event), per-page progress emission,
+  and periodic GC/cache cleanup to keep 120-page RSS growth < 100 MB.
+"""
+
+from __future__ import annotations
+
+import gc
+import io
+import logging
+import math
+import re
+import statistics
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+import docx
+from docx import Document
+from docx.enum.section import WD_ORIENT, WD_SECTION
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Pt, RGBColor, Twips
+from PIL import Image
+import pdfplumber
+import pymupdf
+
+from inkflow_pdf.core.models import (
+    ConvertOptions,
+    ConvertProgress,
+    HeaderFooterMode,
+    OCRMode,
+    PageAnalysis,
+    PageType,
+)
+from inkflow_pdf.engine.cjk_fonts import (
+    astral_cjk_font_for_text,
+    clean_cjk_fake_spaces,
+    contains_astral_cjk,
+    map_pdf_font,
+    strip_subset_prefix,
+)
+from inkflow_pdf.engine.ir import (
+    BBox,
+    ConvertStats,
+    EnhancedCell,
+    EnhancedTable,
+    ImageBlock,
+    PageBlock,
+    PageGeometry,
+    PageIR,
+    ParagraphBlock,
+    PreprocessedDoc,
+    TableBlock,
+    TextSpan,
+    WORD_MAX_PAGE_TWIPS,
+    WORD_MIN_PAGE_TWIPS,
+)
+from inkflow_pdf.engine.book_filter import (
+    BookPageRole,
+    filter_and_refine_ocr_pages,
+    should_skip_page_before_ocr,
+)
+from inkflow_pdf.engine.ocr.base import (
+    DEFAULT_OCR_UNAVAILABLE_GUIDE,
+    OCRBackend,
+    OCRPageResult,
+)
+from inkflow_pdf.engine.ocr.layout_rebuilder import deskew_image, rebuild_ocr_page
+from inkflow_pdf.engine.ocr.ocr_hub import (
+    AutoFallbackOCRBackend,
+    OCRHubBackend,
+    resolve_ocr_backend,
+)
+from inkflow_pdf.engine.table_enhancer import (
+    MAX_WORD_TABLE_COLS,
+    _page_has_table_cues,
+    clamp_table_columns,
+    detect_and_enhance_tables,
+    merge_cross_page_tables,
+    release_pdfplumber_caches,
+)
+
+logger = logging.getLogger(__name__)
+
+# Embedded image smart downsampling bounds (240 DPI physical ceiling, clamped 600..2200px)
+_MAX_EMBED_IMAGE_PX = 2200
+_MIN_EMBED_TARGET_PX = 600
+_MAX_IMAGE_DPI = 240.0
+_FAST_TEXT_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+
+# Illegal XML 1.0 control characters (strictly preserves valid astral Unicode like 𠮷 / 𠀀)
+_ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+_LIST_START_RE = re.compile(
+    r"^("
+    r"[•●▪■◆◇○►▶✓✔★☆]\s*"
+    r"|[-–—\*]\s+"
+    r"|[\u2460-\u2473\u3251-\u325f\u32b1-\u32bf\u2776-\u277f]\s*"
+    r"|[\u2474-\u249b\u3220-\u3229\u3280-\u3289]\s*"
+    r"|\d{1,3}(?:\.\d{1,3}){0,2}[.、)）]\s*"
+    r"|[（(]\d{1,3}[)）]\s*"
+    r"|[A-Za-z][.)）]\s+"
+    r"|[（(][A-Za-z][)）]\s*"
+    r"|[一二三四五六七八九十]+[、.．]\s*"
+    r"|[（(][一二三四五六七八九十]+[)）]\s*"
+    r")"
+)
+_SECTION_CLAUSE_START_RE = re.compile(r"^第[一二三四五六七八九十百千0-9]+[章节条款节篇部]\s*")
+_HEADING_NUM_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百千0-9]+[章节篇部]\b"
+    r"|[一二三四五六七八九十]+[、.．]"
+    r"|[（(][一二三四五六七八九十]+[)）]"
+    r"|\d+(?:\.\d+){0,2}\s+\S)"
+)
+_SENTENCE_END_CHARS = set("。！？.!?:：；;…")
+_ORPHAN_CLOSE_PUNCT_CHARS = set("，。、；：？！）】》」』”’〉〕〗.,;:?!)")
+
+
+class FlowingCancelledError(InterruptedError):
+    """Internal sentinel raised when cancel_event triggers during flowing conversion."""
+
+
+# ---------------------------------------------------------------------------
+# Text & Coordinate Utilities
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_xml_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text.replace("\u00a0", " ")
+    cleaned = _ILLEGAL_XML_CTRL_RE.sub("", cleaned)
+    cleaned = _SURROGATE_RE.sub("", cleaned)
+    return cleaned
+
+
+def _is_cjk_char(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        0x3000 <= cp <= 0x303F
+        or 0x3040 <= cp <= 0x31FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFE30 <= cp <= 0xFE4F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x20000 <= cp <= 0x323AF
+    )
+
+
+def _has_cjk(text: str) -> bool:
+    return any(_is_cjk_char(ch) for ch in text)
+
+
+def _clean_cjk_spaces(text: str) -> str:
+    return clean_cjk_fake_spaces(_sanitize_xml_text(text))
+
+
+def _strip_subset_prefix(font_name: str) -> str:
+    return strip_subset_prefix(font_name.lstrip("/")) if font_name else ""
+
+
+def _int_color_to_hex(color_val: Any) -> str | None:
+    if color_val is None:
+        return None
+    try:
+        ci = int(color_val) & 0xFFFFFF
+        return f"{ci:06X}"
+    except Exception:
+        return None
+
+
+def _color_luminance(color_val: Any) -> float:
+    try:
+        ci = int(color_val) & 0xFFFFFF
+        r = (ci >> 16) & 0xFF
+        g = (ci >> 8) & 0xFF
+        b = ci & 0xFF
+        return 0.299 * r + 0.587 * g + 0.114 * b
+    except Exception:
+        return 0.0
+
+
+def _bbox_area(b: BBox) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def _bbox_inter_area(a: BBox, b: BBox) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+
+def _bbox_iou(a: BBox, b: BBox) -> float:
+    inter = _bbox_inter_area(a, b)
+    if inter <= 0.0:
+        return 0.0
+    union = _bbox_area(a) + _bbox_area(b) - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _point_in_any_bbox(cx: float, cy: float, bboxes: Sequence[BBox], pad: float = 2.0) -> bool:
+    for b in bboxes:
+        if (b[0] - pad) <= cx <= (b[2] + pad) and (b[1] - pad) <= cy <= (b[3] + pad):
+            return True
+    return False
+
+
+def _merge_two_texts(prev_text: str, next_text: str) -> str:
+    """Join wrapped text lines cleanly without introducing CJK fake spaces."""
+    a = prev_text.rstrip()
+    b = next_text.lstrip()
+    if not a:
+        return b
+    if not b:
+        return a
+    last_ch = a[-1]
+    first_ch = b[0]
+    if last_ch == "-" and len(a) >= 2 and a[-2].isascii() and a[-2].isalpha() and first_ch.isascii() and first_ch.islower():
+        return a[:-1] + b
+    if _is_cjk_char(last_ch) or _is_cjk_char(first_ch):
+        return a + b
+    return a + " " + b
+
+
+def _normalize_title_key(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").strip().lower()
+
+
+def _get_page_geometry(
+    pre: PreprocessedDoc,
+    page_index: int,
+    fitz_page: pymupdf.Page | None = None,
+) -> PageGeometry:
+    if 0 <= page_index < len(pre.meta.page_geometries):
+        return pre.meta.page_geometries[page_index]
+    if fitz_page is not None:
+        r = fitz_page.rect
+        return PageGeometry(
+            page_index=page_index,
+            source_page_index=page_index,
+            width_pt=float(r.width),
+            height_pt=float(r.height),
+            orig_width_pt=float(r.width),
+            orig_height_pt=float(r.height),
+        )
+    return PageGeometry(page_index=page_index, source_page_index=page_index)
+
+
+def _get_page_analysis(pre: PreprocessedDoc, page_index: int) -> PageAnalysis:
+    if 0 <= page_index < len(pre.page_analyses):
+        pa = pre.page_analyses[page_index]
+        if isinstance(pa, PageAnalysis):
+            return pa
+    return PageAnalysis(page_index=page_index, page_type=PageType.NATIVE)
+
+
+def _should_use_ocr(analysis: PageAnalysis, options: ConvertOptions) -> bool:
+    """Decide whether a page should go through the offline OCR pipeline."""
+    if analysis.page_type == PageType.BLANK:
+        return False
+    if options.ocr_mode == OCRMode.FORCE:
+        return True
+    if options.ocr_mode == OCRMode.OFF:
+        return False
+    # OCRMode.AUTO
+    if analysis.page_type in (PageType.SCANNED, PageType.GARBLED, PageType.VECTOR_TEXT):
+        return True
+    if analysis.page_type == PageType.HYBRID_OCR:
+        # Use existing clean Tr=3 text layer when healthy; OCR only if garbled or sparse
+        if analysis.garbled_ratio > 0.03 or analysis.visible_chars < 15:
+            return True
+        return False
+    return False
+
+
+def _should_image_fallback_directly(analysis: PageAnalysis, options: ConvertOptions) -> bool:
+    """When OCR is OFF on SCANNED/GARBLED/VECTOR_TEXT, embed page image instead of garbled/empty text."""
+    if options.ocr_mode != OCRMode.OFF:
+        return False
+    return analysis.page_type in (PageType.SCANNED, PageType.GARBLED, PageType.VECTOR_TEXT)
+
+
+# ---------------------------------------------------------------------------
+# Safe Image Extraction (Alpha / SMask / CMYK White-Compositing & Resizing)
+# ---------------------------------------------------------------------------
+
+
+def _compute_proportional_target_size(w: int, h: int, max_target_px: int) -> tuple[int, int]:
+    """Compute downsampled (new_w, new_h) <= max_target_px locking aspect ratio error < 0.2%."""
+    max_dim = max(w, h)
+    if max_dim <= max_target_px or w <= 0 or h <= 0:
+        return w, h
+
+    orig_ar = w / float(h)
+    lo = max(16, max_target_px - 10)
+    hi = min(max_dim, max_target_px)
+    best_pair = (max(1, int(round(w * max_target_px / float(max_dim)))), max(1, int(round(h * max_target_px / float(max_dim)))))
+    best_err = abs((best_pair[0] / float(best_pair[1])) - orig_ar) / orig_ar
+
+    for cand_max in range(hi, lo - 1, -1):
+        if w >= h:
+            nw = cand_max
+            nh = max(1, int(round(h * (cand_max / float(w)))))
+        else:
+            nh = cand_max
+            nw = max(1, int(round(w * (cand_max / float(h)))))
+        err = abs((nw / float(nh)) - orig_ar) / orig_ar
+        if err < best_err:
+            best_err = err
+            best_pair = (nw, nh)
+            if err < 0.0005:
+                break
+    return best_pair
+
+
+def _is_low_color_graphic(rgb_img: Image.Image) -> bool:
+    """Return True if RGB image is a small/low-color chart, diagram, or UI screenshot suited for PNG."""
+    w, h = rgb_img.size
+    if w * h < 160_000:
+        return True
+    sw = min(w, 96)
+    sh = min(h, 96)
+    sample = rgb_img.resize((max(1, sw), max(1, sh)), Image.Resampling.BILINEAR)
+    try:
+        raw = sample.tobytes()
+        uniq = len({raw[i : i + 3] for i in range(0, len(raw), 3)})
+        return uniq <= 1024
+    finally:
+        sample.close()
+
+
+def _pil_to_safe_rgb_bytes(
+    img: Image.Image,
+    *,
+    prefer_jpeg: bool = False,
+    force_jpeg: bool = False,
+    had_alpha: bool = False,
+    display_w_pt: float = 0.0,
+    display_h_pt: float = 0.0,
+) -> tuple[bytes, str, int, int]:
+    """Composite any alpha onto pure white, downsample to <=240 DPI (600..2200px), and content-aware encode."""
+    work = img
+    src_has_alpha = (
+        had_alpha
+        or work.mode in ("RGBA", "LA", "PA")
+        or (work.mode == "P" and "transparency" in work.info)
+    )
+    try:
+        if work.mode in ("RGBA", "LA", "PA") or (work.mode == "P" and "transparency" in work.info):
+            rgba = work.convert("RGBA")
+            white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            work = Image.alpha_composite(white, rgba).convert("RGB")
+            rgba.close()
+            white.close()
+        elif work.mode != "RGB":
+            work = work.convert("RGB")
+
+        w, h = work.size
+        if display_w_pt > 1.0 or display_h_pt > 1.0:
+            phys_pt = max(float(display_w_pt), float(display_h_pt))
+            dpi_cap = int(round((phys_pt / 72.0) * _MAX_IMAGE_DPI))
+            max_cap = max(_MIN_EMBED_TARGET_PX, min(_MAX_EMBED_IMAGE_PX, dpi_cap))
+        else:
+            max_cap = _MAX_EMBED_IMAGE_PX
+
+        if max(w, h) > max_cap:
+            new_w, new_h = _compute_proportional_target_size(w, h, max_cap)
+            resized = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            if work is not img:
+                work.close()
+            work = resized
+            w, h = work.size
+
+        use_jpeg = False
+        if force_jpeg:
+            use_jpeg = True
+        elif not src_has_alpha:
+            if prefer_jpeg and w * h >= 160_000:
+                use_jpeg = True
+            elif not _is_low_color_graphic(work):
+                use_jpeg = True
+
+        bio = io.BytesIO()
+        if use_jpeg:
+            work.save(bio, format="JPEG", quality=85, optimize=True, subsampling=0)
+            return bio.getvalue(), "image/jpeg", w, h
+        work.save(bio, format="PNG", optimize=True)
+        return bio.getvalue(), "image/png", w, h
+    finally:
+        if work is not img:
+            try:
+                work.close()
+            except Exception:
+                pass
+
+
+def _pixmap_to_pil(pix: pymupdf.Pixmap) -> Image.Image:
+    """Convert a PyMuPDF Pixmap (including CMYK/Gray/Alpha) safely to PIL Image."""
+    target = pix
+    created: list[pymupdf.Pixmap] = []
+    try:
+        # Handle CMYK (4 color components excluding alpha) -> convert to RGB via MuPDF ICC/CS
+        n_color = target.n - target.alpha
+        if n_color >= 4 or (target.colorspace is not None and target.colorspace.n >= 4):
+            rgb = pymupdf.Pixmap(pymupdf.csRGB, target)
+            created.append(rgb)
+            target = rgb
+        elif n_color == 1 and target.alpha == 0:
+            rgb = pymupdf.Pixmap(pymupdf.csRGB, target)
+            created.append(rgb)
+            target = rgb
+
+        mode = "RGBA" if target.alpha else "RGB"
+        if target.n == 2 and target.alpha:
+            mode = "LA"
+        return Image.frombytes(mode, (target.width, target.height), target.samples)
+    finally:
+        for p in created:
+            try:
+                del p
+            except Exception:
+                pass
+
+
+def _resolve_smask_xref(
+    fitz_doc: pymupdf.Document,
+    xref: int,
+    info: dict[str, Any],
+    xref_to_smask: dict[int, int] | None = None,
+) -> int:
+    """Resolve the /SMask image xref reliably (get_image_info omits smask; get_images & xref dict provide it)."""
+    smask = int(info.get("smask") or 0)
+    if smask > 0:
+        return smask
+    if xref > 0 and xref_to_smask:
+        sm = xref_to_smask.get(xref, 0)
+        if sm > 0:
+            return sm
+    if xref > 0:
+        try:
+            ktype, kval = fitz_doc.xref_get_key(xref, "SMask")
+            if ktype == "xref":
+                return int(str(kval).split()[0])
+        except Exception:
+            pass
+    return 0
+
+
+def _extract_safe_image_bytes(
+    fitz_doc: pymupdf.Document,
+    fitz_page: pymupdf.Page,
+    info: dict[str, Any],
+    img_rect: pymupdf.Rect,
+    dpi_raster: int,
+    xref_to_smask: dict[int, int] | None = None,
+) -> tuple[bytes, str, int, int] | None:
+    """Extract an embedded image as guaranteed non-CMYK, white-composited sRGB PNG/JPEG."""
+    xref = int(info.get("xref") or 0)
+    smask = _resolve_smask_xref(fitz_doc, xref, info, xref_to_smask)
+    colorspace_int = int(info.get("colorspace") or 3)
+    dpi = max(140, min(240, int(dpi_raster or 200)))
+    disp_w_pt = max(1.0, float(img_rect.width))
+    disp_h_pt = max(1.0, float(img_rect.height))
+
+    # If image has SMask, CMYK (colorspace >= 4), or standard xref stream, decode via Pixmap
+    if xref > 0:
+        try:
+            raw_pix = pymupdf.Pixmap(fitz_doc, xref)
+            try:
+                is_cmyk = (raw_pix.n - raw_pix.alpha) >= 4
+                if smask > 0:
+                    base_rgb = (
+                        pymupdf.Pixmap(pymupdf.csRGB, raw_pix)
+                        if (raw_pix.n != 3 or raw_pix.alpha)
+                        else raw_pix
+                    )
+                    mask_pix = pymupdf.Pixmap(fitz_doc, smask)
+                    try:
+                        if mask_pix.n > 1:
+                            mask_gray = pymupdf.Pixmap(pymupdf.csGRAY, mask_pix)
+                            del mask_pix
+                            mask_pix = mask_gray
+                        if base_rgb.width == mask_pix.width and base_rgb.height == mask_pix.height:
+                            rgba_pix = pymupdf.Pixmap(base_rgb, mask_pix)
+                            pil_img = _pixmap_to_pil(rgba_pix)
+                            try:
+                                return _pil_to_safe_rgb_bytes(
+                                    pil_img,
+                                    had_alpha=True,
+                                    display_w_pt=disp_w_pt,
+                                    display_h_pt=disp_h_pt,
+                                )
+                            finally:
+                                pil_img.close()
+                    finally:
+                        del mask_pix
+                        if base_rgb is not raw_pix:
+                            del base_rgb
+                elif is_cmyk or raw_pix.alpha or colorspace_int >= 4:
+                    has_al = bool(raw_pix.alpha)
+                    pil_img = _pixmap_to_pil(raw_pix)
+                    try:
+                        return _pil_to_safe_rgb_bytes(
+                            pil_img,
+                            had_alpha=has_al,
+                            display_w_pt=disp_w_pt,
+                            display_h_pt=disp_h_pt,
+                        )
+                    finally:
+                        pil_img.close()
+                else:
+                    pil_img = _pixmap_to_pil(raw_pix)
+                    try:
+                        return _pil_to_safe_rgb_bytes(
+                            pil_img,
+                            had_alpha=False,
+                            display_w_pt=disp_w_pt,
+                            display_h_pt=disp_h_pt,
+                        )
+                    finally:
+                        pil_img.close()
+            finally:
+                del raw_pix
+        except Exception as exc:
+            logger.debug("Direct xref image extraction fallback (xref=%d): %s", xref, exc)
+
+    # Reliable visual fallback: render clipped page bbox at dpi_raster (handles ICC/CMYK/blend/SMask)
+    try:
+        pix = fitz_page.get_pixmap(dpi=dpi, clip=img_rect, alpha=False)
+        pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        try:
+            return _pil_to_safe_rgb_bytes(
+                pil_img,
+                had_alpha=(smask > 0),
+                display_w_pt=disp_w_pt,
+                display_h_pt=disp_h_pt,
+            )
+        finally:
+            pil_img.close()
+    except Exception as exc:
+        logger.debug("Clipped image render failed: %s", exc)
+        return None
+
+
+def _render_page_rgb(
+    fitz_page: pymupdf.Page,
+    dpi: int,
+    pdf_bytes: bytes | None = None,
+    page_index: int = 0,
+    max_px: int = 3600,
+) -> Image.Image:
+    """Render page upright to RGB PIL Image via PyMuPDF (with pypdfium2 fallback)."""
+    clamped_dpi = max(140, min(320, int(dpi or 300)))
+    # Clamp zoom so gigantic pages don't allocate huge bitmaps or exceed OCR dimension guardrails
+    cap_px = max(1000, min(4096, int(max_px or 3600)))
+    max_side_pt = max(float(fitz_page.rect.width), float(fitz_page.rect.height), 1.0)
+    est_px = max_side_pt * (clamped_dpi / 72.0)
+    if est_px > float(cap_px):
+        clamped_dpi = max(100, int(clamped_dpi * (float(cap_px) / est_px)))
+
+    try:
+        pix = fitz_page.get_pixmap(dpi=clamped_dpi, alpha=False)
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        return img
+    except Exception as exc:
+        logger.debug("PyMuPDF page render fallback to pypdfium2 on p%d: %s", page_index, exc)
+        if pdf_bytes is not None:
+            import pypdfium2 as pdfium
+
+            pdf_doc = pdfium.PdfDocument(pdf_bytes)
+            try:
+                page = pdf_doc[page_index]
+                bitmap = page.render(scale=clamped_dpi / 72.0)
+                return bitmap.to_pil().convert("RGB")
+            finally:
+                pdf_doc.close()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Native Page Parser (In-Memory PageIR + XY-Cut Multi-Column Reading Order)
+# ---------------------------------------------------------------------------
+
+
+def _rgb_float_to_hex(color: Any) -> str | None:
+    if not color or not isinstance(color, (tuple, list)):
+        return None
+    if len(color) == 3:
+        r, g, b = (int(round(max(0.0, min(1.0, float(c))) * 255)) for c in color)
+        if r >= 250 and g >= 250 and b >= 250:
+            return None
+        return f"{r:02X}{g:02X}{b:02X}"
+    if len(color) == 1:
+        g = int(round(max(0.0, min(1.0, float(color[0]))) * 255))
+        if g >= 250:
+            return None
+        return f"{g:02X}{g:02X}{g:02X}"
+    return None
+
+
+def _annot_target_bboxes(annot: Any, page_rect: pymupdf.Rect) -> list[BBox]:
+    """Extract quadpoint bboxes (or fallback rect) for Highlight/StrikeOut/Underline annotations."""
+    boxes: list[BBox] = []
+    try:
+        verts = getattr(annot, "vertices", None)
+        if verts and len(verts) >= 4 and len(verts) % 4 == 0:
+            for i in range(0, len(verts), 4):
+                pts = verts[i : i + 4]
+                xs = [float(p[0]) if isinstance(p, (tuple, list)) else float(p.x) for p in pts]
+                ys = [float(p[1]) if isinstance(p, (tuple, list)) else float(p.y) for p in pts]
+                qr = pymupdf.Rect(min(xs), min(ys), max(xs), max(ys)) & page_rect
+                if not qr.is_empty:
+                    boxes.append((float(qr.x0), float(qr.y0), float(qr.x1), float(qr.y1)))
+    except Exception:
+        boxes = []
+    if not boxes:
+        try:
+            ar = pymupdf.Rect(annot.rect) & page_rect
+            if not ar.is_empty:
+                boxes.append((float(ar.x0), float(ar.y0), float(ar.x1), float(ar.y1)))
+        except Exception:
+            pass
+    return boxes
+
+
+def _extract_page_style_cues(
+    fitz_page: pymupdf.Page,
+    table_bboxes: Sequence[BBox],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[BBox, str]],
+    list[BBox],
+    list[BBox],
+]:
+    """Extract (horiz_strokes, highlight_fills, strikeout_boxes, underline_boxes) outside tables."""
+    rect = fitz_page.rect
+    page_w = max(float(rect.width), 1.0)
+    horiz_strokes: list[tuple[float, float, float]] = []
+    highlight_fills: list[tuple[BBox, str]] = []
+    strikeout_boxes: list[BBox] = []
+    underline_boxes: list[BBox] = []
+
+    try:
+        drawings = fitz_page.get_drawings()
+    except Exception:
+        drawings = []
+
+    for d in drawings:
+        stroke_col = d.get("color")
+        fill_col = d.get("fill")
+        if stroke_col is None and fill_col is None:
+            continue
+
+        # 1. Inline background highlight fills (non-white light/pastel pills & marker rectangles)
+        if fill_col is not None:
+            fill_hex = _rgb_float_to_hex(fill_col)
+            drect = d.get("rect")
+            if fill_hex and drect is not None:
+                dr = pymupdf.Rect(drect) & rect
+                if not dr.is_empty and 4.0 <= dr.width <= page_w * 0.92 and 5.0 <= dr.height <= 36.0:
+                    cx, cy = (float(dr.x0) + float(dr.x1)) * 0.5, (float(dr.y0) + float(dr.y1)) * 0.5
+                    if not _point_in_any_bbox(cx, cy, table_bboxes, pad=2.0):
+                        r_v = int(fill_hex[0:2], 16)
+                        g_v = int(fill_hex[2:4], 16)
+                        b_v = int(fill_hex[4:6], 16)
+                        lum = 0.299 * r_v + 0.587 * g_v + 0.114 * b_v
+                        if lum >= 115.0:
+                            highlight_fills.append(((float(dr.x0), float(dr.y0), float(dr.x1), float(dr.y1)), fill_hex))
+
+        # 2. Thin horizontal strokes & thin filled bars (underline / strikethrough candidates)
+        for item in d.get("items") or ():
+            if not item:
+                continue
+            if item[0] == "l" and len(item) >= 3:
+                p1, p2 = item[1], item[2]
+                if abs(p2.y - p1.y) <= 1.8 and 5.0 <= abs(p2.x - p1.x) <= page_w * 0.90:
+                    x0, x1 = min(float(p1.x), float(p2.x)), max(float(p1.x), float(p2.x))
+                    y = (float(p1.y) + float(p2.y)) * 0.5
+                    if not _point_in_any_bbox((x0 + x1) * 0.5, y, table_bboxes, pad=2.0):
+                        horiz_strokes.append((x0, y, x1))
+            elif item[0] == "re" and len(item) >= 2:
+                rr = pymupdf.Rect(item[1]) & rect
+                if not rr.is_empty and 0.2 <= rr.height <= 2.6 and 5.0 <= rr.width <= page_w * 0.90:
+                    x0, x1 = float(rr.x0), float(rr.x1)
+                    y = (float(rr.y0) + float(rr.y1)) * 0.5
+                    if not _point_in_any_bbox((x0 + x1) * 0.5, y, table_bboxes, pad=2.0):
+                        horiz_strokes.append((x0, y, x1))
+
+    # 3. PDF /Highlight, /StrikeOut, /Underline annotations
+    try:
+        for annot in fitz_page.annots() or ():
+            atype = getattr(annot, "type", None) or (-1, "")
+            acode = int(atype[0]) if len(atype) >= 1 and atype[0] is not None else -1
+            aname = str(atype[1] if len(atype) >= 2 else "").lower()
+            tboxes = _annot_target_bboxes(annot, rect)
+            if not tboxes:
+                continue
+            if acode == 8 or "highlight" in aname:
+                cols = getattr(annot, "colors", None) or {}
+                h_hex = _rgb_float_to_hex(cols.get("stroke") or cols.get("fill")) or "FFF176"
+                for tb in tboxes:
+                    if not _point_in_any_bbox((tb[0] + tb[2]) * 0.5, (tb[1] + tb[3]) * 0.5, table_bboxes, pad=1.0):
+                        highlight_fills.append((tb, h_hex))
+            elif acode == 11 or "strike" in aname:
+                strikeout_boxes.extend(tboxes)
+            elif acode in (9, 10) or "underline" in aname or "squiggly" in aname:
+                underline_boxes.extend(tboxes)
+    except Exception:
+        pass
+
+    return horiz_strokes, highlight_fills, strikeout_boxes, underline_boxes
+
+
+def _span_is_underlined(
+    bbox: BBox,
+    underline_segs: list[tuple[float, float, float]],
+) -> bool:
+    if not underline_segs:
+        return False
+    sx0, sy0, sx1, sy1 = bbox
+    sw = max(sx1 - sx0, 1.0)
+    sh = max(sy1 - sy0, 4.0)
+    y_min = max(sy0 + sh * 0.76, sy1 - 2.5)
+    for ux0, uy, ux1 in underline_segs:
+        if y_min <= uy <= (sy1 + 3.0):
+            ov = max(0.0, min(sx1, ux1) - max(sx0, ux0))
+            if ov / sw >= 0.68:
+                return True
+    return False
+
+
+def _span_is_struck(
+    bbox: BBox,
+    horiz_segs: list[tuple[float, float, float]],
+) -> bool:
+    if not horiz_segs:
+        return False
+    sx0, sy0, sx1, sy1 = bbox
+    sw = max(sx1 - sx0, 1.0)
+    sh = max(sy1 - sy0, 4.0)
+    y_lo = sy0 + sh * 0.24
+    y_hi = min(sy0 + sh * 0.73, sy1 - 2.6)
+    if y_hi < y_lo:
+        return False
+    for ux0, uy, ux1 in horiz_segs:
+        if y_lo <= uy <= y_hi:
+            ov = max(0.0, min(sx1, ux1) - max(sx0, ux0))
+            if ov / sw >= 0.65:
+                return True
+    return False
+
+
+def _span_overlaps_boxes(bbox: BBox, boxes: Sequence[BBox], min_ratio: float = 0.45) -> bool:
+    if not boxes:
+        return False
+    s_area = max(_bbox_area(bbox), 1.0)
+    for b in boxes:
+        if _bbox_inter_area(bbox, b) / s_area >= min_ratio:
+            return True
+    return False
+
+
+def _span_highlight_hex(bbox: BBox, highlight_fills: Sequence[tuple[BBox, str]]) -> str | None:
+    if not highlight_fills:
+        return None
+    s_area = max(_bbox_area(bbox), 1.0)
+    best_hex: str | None = None
+    best_ratio = 0.0
+    for hbox, hhex in highlight_fills:
+        ratio = _bbox_inter_area(bbox, hbox) / s_area
+        if ratio >= 0.45 and ratio > best_ratio:
+            best_ratio = ratio
+            best_hex = hhex
+    return best_hex
+
+
+def _extract_native_text_lines(
+    fitz_page: pymupdf.Page,
+    suppression_bboxes: Sequence[BBox],
+    options: ConvertOptions,
+    removed_wm_texts: Sequence[str],
+    horiz_strokes: list[tuple[float, float, float]],
+    highlight_fills: Sequence[tuple[BBox, str]] = (),
+    strikeout_boxes: Sequence[BBox] = (),
+    underline_boxes: Sequence[BBox] = (),
+) -> list[dict[str, Any]]:
+    """Extract visual text lines clipped to page.rect, excluding suppressed tables/H-F/watermarks."""
+    rect = fitz_page.rect
+    wm_set = {_normalize_title_key(w) for w in removed_wm_texts if w}
+    raw_lines: list[dict[str, Any]] = []
+
+    tdict = fitz_page.get_text("dict", clip=rect, flags=_FAST_TEXT_DICT_FLAGS)
+    for blk in tdict.get("blocks") or []:
+        if blk.get("type") != 0:
+            continue
+        for line in blk.get("lines") or []:
+            # Defense-in-depth diagonal watermark check
+            dvec = line.get("dir", (1.0, 0.0))
+            is_diag = False
+            if isinstance(dvec, (list, tuple)) and len(dvec) >= 2:
+                angle = abs(math.degrees(math.atan2(float(dvec[1]), float(dvec[0])))) % 180.0
+                if 15.0 <= angle <= 75.0 or 105.0 <= angle <= 165.0:
+                    is_diag = True
+            if options.remove_watermarks and is_diag:
+                continue
+
+            kept_spans: list[dict[str, Any]] = []
+            pending_fw_spaces = 0
+            for sp in line.get("spans") or []:
+                raw_txt = _sanitize_xml_text(str(sp.get("text") or ""))
+                if not raw_txt:
+                    continue
+                if not raw_txt.strip():
+                    # Track leading fullwidth space-only span (\u3000+) at line start
+                    if not kept_spans and "\u3000" in raw_txt:
+                        pending_fw_spaces += raw_txt.count("\u3000")
+                    continue
+                sb = sp.get("bbox")
+                if not sb or len(sb) != 4:
+                    continue
+                sr = pymupdf.Rect(sb) & rect
+                if sr.is_empty:
+                    continue
+                sbbox: BBox = (float(sr.x0), float(sr.y0), float(sr.x1), float(sr.y1))
+                cx = (sbbox[0] + sbbox[2]) * 0.5
+                cy = (sbbox[1] + sbbox[3]) * 0.5
+
+                # Intercept table & header/footer text BEFORE paragraph reconstruction
+                if _point_in_any_bbox(cx, cy, suppression_bboxes, pad=2.0):
+                    continue
+
+                # Defense-in-depth tiled watermark check
+                if options.remove_watermarks and wm_set:
+                    if _normalize_title_key(raw_txt) in wm_set and _color_luminance(sp.get("color")) >= 135.0:
+                        continue
+
+                if pending_fw_spaces > 0 and not kept_spans:
+                    raw_txt = ("\u3000" * pending_fw_spaces) + raw_txt
+                    pending_fw_spaces = 0
+
+                font_name = _strip_subset_prefix(str(sp.get("font") or ""))
+                flags = int(sp.get("flags", 0))
+                fl = font_name.lower()
+                is_bold = bool(flags & 16) or any(
+                    k in fl for k in ("bold", "heavy", "black", "demi", "semibold", "msyhbd", "simhei", "fzht")
+                )
+                is_italic = bool(flags & 2) or any(k in fl for k in ("italic", "oblique", "slant"))
+                fs = round(max(4.5, min(72.0, float(sp.get("size", 10.5) or 10.5))), 1)
+                color_hex = _int_color_to_hex(sp.get("color"))
+                is_under = _span_is_underlined(sbbox, horiz_strokes) or _span_overlaps_boxes(sbbox, underline_boxes, 0.45)
+                is_strike = _span_is_struck(sbbox, horiz_strokes) or _span_overlaps_boxes(sbbox, strikeout_boxes, 0.45)
+                bg_hex = _span_highlight_hex(sbbox, highlight_fills)
+
+                kept_spans.append(
+                    {
+                        "text": _clean_cjk_spaces(raw_txt),
+                        "bbox": sbbox,
+                        "font_name": font_name,
+                        "font_size_pt": fs,
+                        "flags": flags,
+                        "bold": is_bold,
+                        "italic": is_italic,
+                        "underline": is_under,
+                        "strikethrough": is_strike,
+                        "bg_color_hex": bg_hex,
+                        "color_hex": color_hex,
+                    }
+                )
+
+            if not kept_spans:
+                continue
+
+            lx0 = min(s["bbox"][0] for s in kept_spans)
+            ly0 = min(s["bbox"][1] for s in kept_spans)
+            lx1 = max(s["bbox"][2] for s in kept_spans)
+            ly1 = max(s["bbox"][3] for s in kept_spans)
+            med_fs = round(statistics.median([s["font_size_pt"] for s in kept_spans]), 1)
+
+            raw_lines.append(
+                {
