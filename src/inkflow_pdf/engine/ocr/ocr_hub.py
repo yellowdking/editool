@@ -26,6 +26,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -763,12 +764,185 @@ def _extract_line_pixel_bbox(
     return None
 
 
+def _extract_scaled_box_points(
+    item: dict[str, Any],
+    inv_sx: float,
+    inv_sy: float,
+) -> list[tuple[float, float]] | None:
+    """Return scaled 4+ polygon points ``[(x, y), ...]`` from ``item['box']``, or None."""
+    raw_box = item.get("box")
+    if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+        return None
+    pts: list[tuple[float, float]] = []
+    for pt in raw_box:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            return None
+        try:
+            pts.append((float(pt[0]) * inv_sx, float(pt[1]) * inv_sy))
+        except (TypeError, ValueError):
+            return None
+    return pts
+
+
+def _extract_scaled_rect_corners(
+    item: dict[str, Any],
+    inv_sx: float,
+    inv_sy: float,
+) -> list[tuple[float, float]] | None:
+    """Return scaled 4 corners from ``item['rect'] = [x, y, w, h]``, or None."""
+    raw_rect = item.get("rect")
+    if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) < 4:
+        return None
+    try:
+        rx = float(raw_rect[0]) * inv_sx
+        ry = float(raw_rect[1]) * inv_sy
+        rw = float(raw_rect[2]) * inv_sx
+        rh = float(raw_rect[3]) * inv_sy
+    except (TypeError, ValueError):
+        return None
+    return [
+        (rx, ry),
+        (rx + rw, ry),
+        (rx + rw, ry + rh),
+        (rx, ry + rh),
+    ]
+
+
+def _unrotate_point_to_upright(
+    xo: float,
+    yo: float,
+    orientation_deg: int,
+    orig_w: int,
+    orig_h: int,
+) -> tuple[float, float]:
+    """Map original-image point ``(xo, yo)`` back to upright coordinates for CW ``orientation_deg``."""
+    if orientation_deg == 90:
+        return (float(orig_h) - yo, xo)
+    if orientation_deg == 180:
+        return (float(orig_w) - xo, float(orig_h) - yo)
+    if orientation_deg == 270:
+        return (yo, float(orig_w) - xo)
+    return (xo, yo)
+
+
+def _detect_and_unrotate_v05_lines(
+    raw_items: Sequence[Any],
+    inv_sx: float,
+    inv_sy: float,
+    orig_w: int,
+    orig_h: int,
+) -> tuple[list[OCRLine], int, int, int]:
+    """Detect ``ocr-hub v0.5.0`` page orientation from ``box`` baseline vectors and unrotate to upright."""
+    valid_entries: list[tuple[dict[str, Any], str, float]] = []
+    vote_weights: dict[int, float] = {0: 0.0, 90: 0.0, 180: 0.0, 270: 0.0}
+    vote_counts: dict[int, int] = {0: 0, 90: 0, 180: 0, 270: 0}
+    max_w_len = 0.0
+    max_w_by_ang: dict[int, float] = {0: 0.0, 90: 0.0, 180: 0.0, 270: 0.0}
+
+    for item in raw_items or ():
+        if not isinstance(item, dict):
+            continue
+        raw_txt = str(item.get("text") or "").strip()
+        if not raw_txt:
+            continue
+        clean_txt = clean_cjk_fake_spaces(raw_txt, preserve_toc_spaces=True).strip()
+        if not clean_txt:
+            continue
+
+        raw_score = item.get("score")
+        try:
+            score = float(1.0 if raw_score is None else raw_score)
+        except (TypeError, ValueError):
+            score = 1.0
+
+        valid_entries.append((item, clean_txt, score))
+
+        pts = _extract_scaled_box_points(item, inv_sx, inv_sy)
+        if pts is None:
+            continue
+        dx = pts[1][0] - pts[0][0]
+        dy = pts[1][1] - pts[0][1]
+        w_len = math.hypot(dx, dy)
+        if w_len < 8.0:
+            continue
+        h_len = math.hypot(pts[3][0] - pts[0][0], pts[3][1] - pts[0][1])
+
+        if abs(dx) >= abs(dy):
+            cand_ang = 0 if dx > 0 else 180
+        else:
+            cand_ang = 90 if dy < 0 else 270
+
+        if cand_ang != 0 and len(clean_txt) >= 2 and w_len < h_len * 0.75:
+            continue
+
+        vote_weights[cand_ang] += w_len
+        vote_counts[cand_ang] += 1
+        if w_len > max_w_len:
+            max_w_len = w_len
+        if w_len > max_w_by_ang[cand_ang]:
+            max_w_by_ang[cand_ang] = w_len
+
+    total_weight = sum(vote_weights.values())
+    total_count = sum(vote_counts.values())
+    orientation_deg = 0
+    if total_weight > 0.0 and total_count > 0 and max_w_len >= 16.0:
+        for cand in (90, 180, 270):
+            if (
+                max_w_by_ang[cand] >= 16.0
+                and (vote_weights[cand] / total_weight) >= 0.65
+                and (vote_counts[cand] / total_count) >= 0.60
+            ):
+                orientation_deg = cand
+                break
+
+    if orientation_deg in (90, 270):
+        up_w, up_h = int(orig_h), int(orig_w)
+    else:
+        up_w, up_h = int(orig_w), int(orig_h)
+
+    ocr_lines: list[OCRLine] = []
+    for item, clean_txt, score in valid_entries:
+        if orientation_deg in (90, 180, 270):
+            pts = _extract_scaled_box_points(item, inv_sx, inv_sy)
+            if pts is None:
+                pts = _extract_scaled_rect_corners(item, inv_sx, inv_sy)
+            if pts is not None:
+                uxs: list[float] = []
+                uys: list[float] = []
+                for xo, yo in pts:
+                    xu, yu = _unrotate_point_to_upright(xo, yo, orientation_deg, orig_w, orig_h)
+                    uxs.append(max(0.0, min(float(up_w), xu)))
+                    uys.append(max(0.0, min(float(up_h), yu)))
+                x0 = min(uxs)
+                y0 = min(uys)
+                x1 = max(x0, max(uxs))
+                y1 = max(y0, max(uys))
+                px_bbox: PixelBBox = (x0, y0, x1, y1)
+            else:
+                px_bbox = (0.0, 0.0, float(up_w), float(up_h))
+        else:
+            extracted = _extract_line_pixel_bbox(item, inv_sx, inv_sy, orig_w, orig_h)
+            px_bbox = extracted if extracted is not None else (0.0, 0.0, float(up_w), float(up_h))
+
+        word = OCRWord(text=clean_txt, bbox=px_bbox, confidence=score)
+        ocr_lines.append(
+            OCRLine(
+                text=clean_txt,
+                bbox=px_bbox,
+                words=[word],
+                confidence=score,
+            )
+        )
+
+    return ocr_lines, up_w, up_h, orientation_deg
+
+
 class OCRHubBackend(OCRBackend):
     """Remote / local ``ocr-hub`` PP-OCRv6 backend over persistent HTTP/1.1 Keep-Alive."""
 
     needs_stroke_enhancement: bool = False
     preferred_dpi: int = 220
-    max_image_dimension: int = 4096
+    max_image_dimension: int = 3840
 
     def __init__(
         self,
@@ -935,44 +1109,22 @@ class OCRHubBackend(OCRBackend):
             self._available = True
             self._unavailable_reason = ""
 
-            ocr_lines: list[OCRLine] = []
-            for item in data.get("lines") or []:
-                if not isinstance(item, dict):
-                    continue
-                raw_txt = str(item.get("text") or "").strip()
-                if not raw_txt:
-                    continue
-                clean_txt = clean_cjk_fake_spaces(raw_txt, preserve_toc_spaces=True).strip()
-                if not clean_txt:
-                    continue
-
-                raw_score = item.get("score")
-                try:
-                    score = float(1.0 if raw_score is None else raw_score)
-                except (TypeError, ValueError):
-                    score = 1.0
-
-                px_bbox = _extract_line_pixel_bbox(item, inv_sx, inv_sy, orig_w, orig_h)
-                if px_bbox is None:
-                    px_bbox = (0.0, 0.0, float(orig_w), float(orig_h))
-
-                word = OCRWord(text=clean_txt, bbox=px_bbox, confidence=score)
-                ocr_lines.append(
-                    OCRLine(
-                        text=clean_txt,
-                        bbox=px_bbox,
-                        words=[word],
-                        confidence=score,
-                    )
-                )
+            ocr_lines, up_w, up_h, orientation_deg = _detect_and_unrotate_v05_lines(
+                data.get("lines") or [],
+                inv_sx,
+                inv_sy,
+                orig_w,
+                orig_h,
+            )
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return OCRPageResult(
                 lines=ocr_lines,
-                image_width=orig_w,
-                image_height=orig_h,
+                image_width=up_w,
+                image_height=up_h,
                 language=lang_hint or "zh-Hans",
                 angle_deg=0.0,
+                orientation_deg=orientation_deg,
                 backend_name=self.name,
                 elapsed_ms=round(elapsed_ms, 2),
                 warnings=warnings,
@@ -1385,8 +1537,8 @@ def resolve_ocr_backend(
             )
         else:
             ready = hub_auto._probe_ready(
-                connect_timeout=1.8,
-                read_timeout=2.5,
+                connect_timeout=2.0,
+                read_timeout=4.0,
             )
         if ready:
             return AutoFallbackOCRBackend(

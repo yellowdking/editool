@@ -2680,7 +2680,7 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     assert captured_probes == [(OFFICIAL_OCR_HUB_URL, "", 3.5, 6.0)]
     monkeypatch.setattr(hub_mod, "_OHPSessionClient", orig_client_cls)
 
-    # Test WAN auto probe skips check_liveness (/health) and uses (1.8s, 2.5s) + 15s negative cache
+    # Test WAN auto probe skips check_liveness (/health) and uses (2.0s, 4.0s) + 15s negative cache
     clear_ocr_hub_probe_cache()
     liveness_calls: list[tuple[float, float]] = []
     ready_calls: list[tuple[float | None, float]] = []
@@ -2703,14 +2703,14 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
     monkeypatch.setattr(hub_mod._OHPSessionClient, "check_liveness", _spy_liveness)
     monkeypatch.setattr(OCRHubBackend, "_probe_ready", _spy_probe_ready)
 
-    # First WAN failure -> skips liveness, probes ready(1.8, 2.5), caches negative entry
+    # First WAN failure -> skips liveness, probes ready(2.0, 4.0), caches negative entry
     r_wan_fail = resolve_ocr_backend(
         _make_ocr_opts(ocr_provider="auto"),
         fallback_factory=lambda: sentinel_fb,
     )
     assert r_wan_fail is sentinel_fb
     assert liveness_calls == []
-    assert ready_calls == [(1.8, 2.5)]
+    assert ready_calls == [(2.0, 4.0)]
 
     # Second WAN call within 15s -> hits negative cache in 0ms without calling _probe_ready again
     r_wan_cached = resolve_ocr_backend(
@@ -2718,7 +2718,7 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
         fallback_factory=lambda: sentinel_fb,
     )
     assert r_wan_cached is sentinel_fb
-    assert ready_calls == [(1.8, 2.5)]
+    assert ready_calls == [(2.0, 4.0)]
 
     # Clear cache & simulate WAN success -> returns AutoFallbackOCRBackend wrapping 'fast' official hub
     clear_ocr_hub_probe_cache()
@@ -2732,7 +2732,7 @@ def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
         assert isinstance(r_wan_ok, AutoFallbackOCRBackend)
         assert r_wan_ok._hub._model == "fast"
         assert liveness_calls == []
-        assert ready_calls == [(1.8, 2.5)]
+        assert ready_calls == [(2.0, 4.0)]
     finally:
         r_wan_ok.close()
 
@@ -2822,6 +2822,356 @@ def test_v132_custom_empty_url_probe_and_resolve_null_backend(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _mock_map_upright_box_to_original(
+    bbox: tuple[float, float, float, float],
+    angle_applied: int,
+    up_w: int,
+    up_h: int,
+) -> list[list[float]]:
+    """Mirror ``ocr-hub v0.5.0`` ``map_upright_box_to_original`` from upright bbox to original image box."""
+    x0, y0, x1, y1 = bbox
+    upright_pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    orig_w, orig_h = (up_h, up_w) if angle_applied in (90, 270) else (up_w, up_h)
+    mapped: list[list[float]] = []
+    for xu, yu in upright_pts:
+        if angle_applied == 90:
+            xo, yo = yu, float(orig_h) - xu
+        elif angle_applied == 180:
+            xo, yo = float(orig_w) - xu, float(orig_h) - yu
+        elif angle_applied == 270:
+            xo, yo = float(orig_w) - yu, xu
+        else:
+            xo, yo = xu, yu
+        mapped.append([round(xo, 2), round(yo, 2)])
+    return mapped
+
+
+def test_v14_ocr_hub_v05_orientation_unrotate_skew_guard_and_converters(tmp_path: Path) -> None:
+    """Verify v1.4.0 ocr-hub v0.5.0 orientation restoration, 3840 cap, skew guard, and flowing/exact portrait sections."""
+    from docx.oxml.ns import qn
+
+    from inkflow_pdf.core.models import ConvertMode, OCRMode
+    from inkflow_pdf.engine.exact_converter import convert_exact
+    from inkflow_pdf.engine.flowing_converter import convert_flowing
+    from inkflow_pdf.engine.ocr import OCRHubBackend
+    from inkflow_pdf.engine.ocr.layout_rebuilder import rotate_rgb_cw
+    from inkflow_pdf.engine.ocr.ocr_hub import _detect_and_unrotate_v05_lines
+
+    assert OCRHubBackend.max_image_dimension == 3840
+
+    # 1. Verify 0/90/180/270 map_upright_box_to_original restoration in OCRHubBackend
+    up_w, up_h = 1200, 1600
+    upright_boxes = [
+        ("第一行标题内容", (140.0, 160.0, 960.0, 204.0)),
+        ("第二行正文测试段落信息完整保留", (140.0, 260.0, 1020.0, 296.0)),
+        ("第三行末尾落款内容验证", (140.0, 340.0, 880.0, 376.0)),
+    ]
+
+    state = _MockOCRHubState(auth_mode="builtin")
+    srv = _start_mock_ocr_hub_server(state)
+    live_url = f"127.0.0.1:{srv.server_address[1]}"
+    try:
+        hub = OCRHubBackend(live_url)
+        try:
+            for angle in (0, 90, 180, 270):
+                orig_w, orig_h = (up_h, up_w) if angle in (90, 270) else (up_w, up_h)
+                payload = []
+                for idx_l, (txt, ub) in enumerate(upright_boxes):
+                    mapped_box = _mock_map_upright_box_to_original(ub, angle, up_w, up_h)
+                    if idx_l == 2 and angle != 0:
+                        # Also test rect-only fallback inside already-detected rotated page
+                        xs = [p[0] for p in mapped_box]
+                        ys = [p[1] for p in mapped_box]
+                        payload.append(
+                            {
+                                "text": txt,
+                                "score": 0.99,
+                                "rect": [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
+                            }
+                        )
+                    else:
+                        payload.append({"text": txt, "score": 0.99, "box": mapped_box})
+
+                with state.lock:
+                    state.ocr_lines_payload = payload
+
+                orig_im = Image.new("RGB", (orig_w, orig_h), (255, 255, 255))
+                res = hub.recognize(orig_im)
+                assert res.orientation_deg == angle
+                assert res.image_width == up_w
+                assert res.image_height == up_h
+                assert [ln.text for ln in res.lines] == [t for t, _ in upright_boxes]
+                for ln, (_, exp_ub) in zip(res.lines, upright_boxes):
+                    assert ln.bbox == pytest.approx(exp_ub, abs=0.2)
+        finally:
+            hub.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Upright page with vertical side inscription must NOT trigger false rotation
+    upright_with_seal = [
+        {"text": "第一行正常横排正文内容", "box": [[120, 150], [920, 150], [920, 188], [120, 188]]},
+        {"text": "第二行正常横排正文内容", "box": [[120, 220], [920, 220], [920, 258], [120, 258]]},
+        {"text": "第三行正常横排正文内容", "box": [[120, 290], [920, 290], [920, 328], [120, 328]]},
+        # Vertical inscription boxes (len >= 2, w_len < h_len * 0.75) pointing down/up
+        {"text": "竖排题字", "box": [[1080, 200], [1080, 232], [1040, 232], [1040, 200]]},
+        {"text": "印章款识", "box": [[1080, 420], [1080, 456], [1030, 456], [1030, 420]]},
+    ]
+    lines_seal, seal_w, seal_h, seal_ang = _detect_and_unrotate_v05_lines(
+        upright_with_seal, 1.0, 1.0, 1200, 1600
+    )
+    assert seal_ang == 0
+    assert (seal_w, seal_h) == (1200, 1600)
+    assert len(lines_seal) == 5
+
+    # 3. estimate_skew_angle returns 0.0 for crisp 90° and 270° rotated scans, and rotate_rgb_cw restores upright
+    upright_scan = Image.new("RGB", (1000, 1400), (255, 255, 255))
+    udraw = ImageDraw.Draw(upright_scan)
+    cjk_font = _load_pil_cjk_font(34)
+    for row_i in range(12):
+        udraw.text(
+            (100, 120 + row_i * 95),
+            f"第{row_i + 1}行：清晰的中文横向排版扫描样张正文用于方向测试。",
+            fill=(0, 0, 0),
+            font=cjk_font,
+        )
+    rot90_arr = rotate_rgb_cw(np.asarray(upright_scan, dtype=np.uint8), 270)  # simulated 90° CW-needed scan
+    rot270_arr = rotate_rgb_cw(np.asarray(upright_scan, dtype=np.uint8), 90)  # simulated 270° CW-needed scan
+    assert rot90_arr.shape == (1000, 1400, 3)
+    assert rot270_arr.shape == (1000, 1400, 3)
+    assert estimate_skew_angle(rot90_arr) == 0.0
+    assert estimate_skew_angle(rot270_arr) == 0.0
+    restored_pil = rotate_rgb_cw(Image.fromarray(rot90_arr), 90)
+    assert isinstance(restored_pil, Image.Image)
+    assert restored_pil.size == (1000, 1400)
+
+    # 4. Build 3-page rotated scan PDF (0°, 90° CW-needed landscape, 180° upside-down) + 1-page 90° CW PDF
+    def _render_3line_page_bytes(angle_cw_needed: int) -> tuple[bytes, int, int]:
+        base = Image.new("RGB", (1100, 1550), (255, 255, 255))
+        d = ImageDraw.Draw(base)
+        f = _load_pil_cjk_font(38)
+        d.text((120, 180), "第一行：测试标题", fill=(0, 0, 0), font=f)
+        d.text((120, 300), "第二行：正文段落", fill=(0, 0, 0), font=f)
+        d.text((120, 420), "第三行：结尾落款", fill=(0, 0, 0), font=f)
+        # Rotate upright page by -angle_cw_needed (i.e. 360 - angle) to simulate rotated raw scan
+        raw_im = rotate_rgb_cw(base, (360 - angle_cw_needed) % 360) if angle_cw_needed else base
+        bio = io.BytesIO()
+        raw_im.save(bio, format="PNG")
+        return bio.getvalue(), raw_im.width, raw_im.height
+
+    p0_bytes, _, _ = _render_3line_page_bytes(0)
+    p1_bytes, _, _ = _render_3line_page_bytes(90)
+    p2_bytes, _, _ = _render_3line_page_bytes(180)
+
+    pdf_3p_path = tmp_path / "rotated_3p.pdf"
+    f3 = pymupdf.open()
+    for b_png, pw, ph in ((p0_bytes, 595, 842), (p1_bytes, 842, 595), (p2_bytes, 595, 842)):
+        pg = f3.new_page(width=pw, height=ph)
+        pg.insert_image(pymupdf.Rect(0, 0, pw, ph), stream=b_png)
+    pdf_3p_path.write_bytes(f3.tobytes())
+    f3.close()
+
+    pdf_1p_90_path = tmp_path / "rotated_1p_90.pdf"
+    f1 = pymupdf.open()
+    pg1 = f1.new_page(width=842, height=595)
+    pg1.insert_image(pymupdf.Rect(0, 0, 842, 595), stream=p1_bytes)
+    pdf_1p_90_path.write_bytes(f1.tobytes())
+    f1.close()
+
+    # Use a real HTTP mock server with dynamic per-request angle sequence
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hmac as _hmac
+    import json as _json
+    import secrets as _secrets
+    from inkflow_pdf.engine.ocr.ocr_hub import OHP_VERSION
+
+    def _start_seq_v05_server(angle_seq: list[int]):
+        srv_secret = _secrets.token_bytes(32)
+        seq_state = {"idx": 0}
+        lock = threading.Lock()
+
+        class _V05Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return None
+
+            def _send(self, code: int, obj: dict) -> None:
+                raw = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                if cl > 0:
+                    self.rfile.read(cl)
+                route = self.path.split("?", 1)[0]
+                if route == "/health":
+                    self._send(200, {"status": "ok"})
+                    return
+                if route == "/v1/models":
+                    self._send(200, {"object": "list", "version": "0.5.0", "data": [{"id": "fast"}]})
+                    return
+                self._send(404, {"detail": "not found"})
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(cl) if cl > 0 else b""
+                route = self.path.split("?", 1)[0]
+                if route == "/v1/handshake":
+                    req_obj = _json.loads(body.decode("utf-8"))
+                    c_nonce = str(req_obj["client_nonce"])
+                    ts_req = int(req_obj["ts"])
+                    s_nonce = _secrets.token_hex(16)
+                    exp = ts_req + 600
+                    payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
+                    mac = _hmac.new(srv_secret, f"{payload}|loop".encode("utf-8"), hashlib.sha256).hexdigest()
+                    self._send(
+                        200,
+                        {
+                            "protocol": OHP_VERSION,
+                            "ticket": f"{payload}.{mac}",
+                            "server_nonce": s_nonce,
+                            "server_time": ts_req,
+                            "expires_in": 600,
+                        },
+                    )
+                    return
+                if route == "/v1/ocr":
+                    with Image.open(io.BytesIO(body)) as im:
+                        w_px, h_px = im.size
+                    with lock:
+                        ang = angle_seq[seq_state["idx"] % len(angle_seq)]
+                        seq_state["idx"] += 1
+                    up_w_req, up_h_req = (h_px, w_px) if ang in (90, 270) else (w_px, h_px)
+                    up_lines = [
+                        ("第一行：测试标题", (up_w_req * 0.11, up_h_req * 0.12, up_w_req * 0.65, up_h_req * 0.145)),
+                        ("第二行：正文段落", (up_w_req * 0.11, up_h_req * 0.20, up_w_req * 0.65, up_h_req * 0.225)),
+                        ("第三行：结尾落款", (up_w_req * 0.11, up_h_req * 0.28, up_w_req * 0.65, up_h_req * 0.305)),
+                    ]
+                    lines_out = [
+                        {
+                            "text": txt,
+                            "score": 0.99,
+                            "box": _mock_map_upright_box_to_original(ub, ang, up_w_req, up_h_req),
+                            "page": 1,
+                        }
+                        for txt, ub in up_lines
+                    ]
+                    self._send(
+                        200,
+                        {
+                            "text": "\n".join(x["text"] for x in lines_out),
+                            "lines": lines_out,
+                            "meta": {"model": "fast", "width": w_px, "height": h_px, "pages": 1},
+                        },
+                    )
+                    return
+                self._send(404, {"detail": "not found"})
+
+        s = ThreadingHTTPServer(("127.0.0.1", 0), _V05Handler)
+        s.daemon_threads = True
+        threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        return s
+
+    # 4a. Streaming path (1-page 90° CW rotated scan PDF) -> upright portrait section + normal font + order
+    srv_1p = _start_seq_v05_server([90])
+    try:
+        opts_stream = _make_ocr_opts(
+            mode=ConvertMode.FLOWING,
+            ocr_mode=OCRMode.AUTO,
+            ocr_provider="ocr_hub",
+            ocr_hub_url=f"127.0.0.1:{srv_1p.server_address[1]}",
+            body_only=False,
+        )
+        pre_1p = preprocess_pdf(pdf_1p_90_path, opts_stream)
+        doc_stream, stats_stream = convert_flowing(pre_1p, opts_stream)
+        assert stats_stream.ocr_pages == 1
+        assert len(doc_stream.sections) == 1
+        assert doc_stream.sections[0].page_width < doc_stream.sections[0].page_height
+        stream_paras = [p for p in doc_stream.paragraphs if p.text.strip()]
+        stream_txt = "\n".join(p.text for p in stream_paras)
+        assert stream_txt.index("第一行") < stream_txt.index("第二行") < stream_txt.index("第三行")
+        for p in stream_paras:
+            for r in p.runs:
+                if r.font.size is not None:
+                    assert r.font.size.pt < 24.0
+    finally:
+        srv_1p.shutdown()
+        srv_1p.server_close()
+
+    # 4b. Buffered path (3-page 0°/90°/180° rotated scan PDF) -> all portrait sections + normal font + order
+    srv_3p = _start_seq_v05_server([0, 90, 180])
+    try:
+        opts_buf = _make_ocr_opts(
+            mode=ConvertMode.FLOWING,
+            ocr_mode=OCRMode.AUTO,
+            ocr_provider="ocr_hub",
+            ocr_hub_url=f"127.0.0.1:{srv_3p.server_address[1]}",
+            body_only=False,
+        )
+        pre_3p = preprocess_pdf(pdf_3p_path, opts_buf)
+        doc_buf, stats_buf = convert_flowing(pre_3p, opts_buf)
+        assert stats_buf.ocr_pages == 3
+        for sec in doc_buf.sections:
+            assert sec.page_width < sec.page_height
+        buf_paras = [p for p in doc_buf.paragraphs if p.text.strip()]
+        for p in buf_paras:
+            for r in p.runs:
+                if r.font.size is not None:
+                    assert r.font.size.pt < 24.0
+        buf_txt = "\n".join(p.text for p in buf_paras)
+        first_positions = [m.start() for m in re.finditer("第一行", buf_txt)]
+        second_positions = [m.start() for m in re.finditer("第二行", buf_txt)]
+        third_positions = [m.start() for m in re.finditer("第三行", buf_txt)]
+        assert len(first_positions) == len(second_positions) == len(third_positions) == 3
+        for a, b, c in zip(first_positions, second_positions, third_positions):
+            assert a < b < c
+    finally:
+        srv_3p.shutdown()
+        srv_3p.server_close()
+
+    # 4c. Exact converter (3-page 0°/90°/180° rotated scan PDF) -> all portrait sections + normal font + order
+    srv_ex = _start_seq_v05_server([0, 90, 180])
+    try:
+        opts_ex = _make_ocr_opts(
+            mode=ConvertMode.EXACT,
+            ocr_mode=OCRMode.AUTO,
+            ocr_provider="ocr_hub",
+            ocr_hub_url=f"127.0.0.1:{srv_ex.server_address[1]}",
+        )
+        pre_ex = preprocess_pdf(pdf_3p_path, opts_ex)
+        doc_ex, stats_ex = convert_exact(pre_ex, opts_ex)
+        assert stats_ex.ocr_pages == 3
+        for sec in doc_ex.sections:
+            assert sec.page_width < sec.page_height
+        # Inspect DrawingML Choice textboxes in XML order (avoids duplicate mc:Fallback)
+        mc_choice_tag = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Choice"
+        choice_texts: list[str] = []
+        for choice in doc_ex.element.body.iter(mc_choice_tag):
+            pts_txt = "".join(t.text or "" for t in choice.iter(qn("w:t")))
+            if pts_txt.strip():
+                choice_texts.append(pts_txt.strip())
+            for sz_el in choice.iter(qn("w:sz")):
+                val = int(sz_el.get(qn("w:val")) or "0")
+                assert (val / 2.0) < 24.0, f"Unexpected giant font size {val / 2.0}pt in exact textbox"
+        ex_joined = "\n".join(choice_texts)
+        f_pos = [m.start() for m in re.finditer("第一行", ex_joined)]
+        s_pos = [m.start() for m in re.finditer("第二行", ex_joined)]
+        t_pos = [m.start() for m in re.finditer("第三行", ex_joined)]
+        assert len(f_pos) == len(s_pos) == len(t_pos) == 3
+        for a, b, c in zip(f_pos, s_pos, t_pos):
+            assert a < b < c
+    finally:
+        srv_ex.shutdown()
+        srv_ex.server_close()
 
 
 

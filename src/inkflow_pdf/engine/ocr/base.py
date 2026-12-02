@@ -47,6 +47,7 @@ class OCRPageResult:
     backend_name: str = ""
     elapsed_ms: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    orientation_deg: int = 0
 
     @property
     def full_text(self) -> str:

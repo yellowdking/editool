@@ -26,6 +26,7 @@ Core guarantees:
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import io
 import logging
@@ -88,7 +89,11 @@ from inkflow_pdf.engine.ocr.base import (
     OCRBackend,
     OCRPageResult,
 )
-from inkflow_pdf.engine.ocr.layout_rebuilder import deskew_image, rebuild_ocr_page
+from inkflow_pdf.engine.ocr.layout_rebuilder import (
+    deskew_image,
+    rebuild_ocr_page,
+    rotate_rgb_cw,
+)
 from inkflow_pdf.engine.ocr.ocr_hub import (
     AutoFallbackOCRBackend,
     OCRHubBackend,
@@ -2108,6 +2113,40 @@ def _make_image_fallback_from_pil(
     )
 
 
+def _rotate_page_geometry_cw(geom: PageGeometry, cw_deg: int) -> PageGeometry:
+    """Return a copy of ``geom`` rotated clockwise by 90, 180, or 270 degrees."""
+    deg = int(cw_deg) % 360
+    if deg == 90:
+        return dataclasses.replace(
+            geom,
+            width_pt=geom.height_pt,
+            height_pt=geom.width_pt,
+            margin_top_pt=geom.margin_left_pt,
+            margin_right_pt=geom.margin_top_pt,
+            margin_bottom_pt=geom.margin_right_pt,
+            margin_left_pt=geom.margin_bottom_pt,
+        )
+    if deg == 180:
+        return dataclasses.replace(
+            geom,
+            margin_top_pt=geom.margin_bottom_pt,
+            margin_bottom_pt=geom.margin_top_pt,
+            margin_left_pt=geom.margin_right_pt,
+            margin_right_pt=geom.margin_left_pt,
+        )
+    if deg == 270:
+        return dataclasses.replace(
+            geom,
+            width_pt=geom.height_pt,
+            height_pt=geom.width_pt,
+            margin_top_pt=geom.margin_right_pt,
+            margin_right_pt=geom.margin_bottom_pt,
+            margin_bottom_pt=geom.margin_left_pt,
+            margin_left_pt=geom.margin_top_pt,
+        )
+    return geom
+
+
 def _process_ocr_page_to_ir(
     fitz_page: pymupdf.Page,
     page_index: int,
@@ -2241,10 +2280,17 @@ def _process_ocr_page_to_ir(
                 False,
             )
 
+        eff_rgb = deskewed_rgb
+        eff_geom = geom
+        orient_deg = int(getattr(ocr_result, "orientation_deg", 0) or 0)
+        if orient_deg in (90, 180, 270):
+            eff_rgb = rotate_rgb_cw(deskewed_rgb, orient_deg)
+            eff_geom = _rotate_page_geometry_cw(geom, orient_deg)
+
         page_ir = rebuild_ocr_page(
             ocr_result,
-            geom,
-            img_rgb=deskewed_rgb,
+            eff_geom,
+            img_rgb=eff_rgb,
             known_skew_angle=skew_angle,
         )
         if abs(skew_angle) >= 0.5:
@@ -3484,28 +3530,43 @@ def convert_flowing(
             # Phase 2 (Direct Streaming Path): zero-buffer per-page conversion for native / single-OCR docs
             prev_geom = None
             prev_emitted = False
+            section_initialized = False
+            first_page_geom: PageGeometry | None = None
+
+            def _commit_streaming_page(page_ir: PageIR, pno_i: int) -> None:
+                nonlocal prev_geom, prev_emitted, section_initialized
+                if not page_ir.blocks:
+                    return
+                need_pb = False
+                if not section_initialized:
+                    _apply_section_geometry(doc.sections[0], page_ir.geometry)
+                    section_initialized = True
+                else:
+                    assert prev_geom is not None
+                    if _needs_new_section(prev_geom, page_ir.geometry):
+                        new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                        _apply_section_geometry(new_sec, page_ir.geometry)
+                        need_pb = False
+                    else:
+                        need_pb = prev_emitted and not _starts_with_table_cont(pno_i)
+                prev_geom = page_ir.geometry
+                emitted = _write_page_ir_to_doc(
+                    doc,
+                    page_ir,
+                    options,
+                    stats,
+                    need_page_break_before=need_pb,
+                )
+                prev_emitted = prev_emitted or emitted
 
             for pno in range(total_pages):
                 _check_cancel()
                 fitz_page = fitz_doc.load_page(pno)
                 geom = _get_page_geometry(pre, pno, fitz_page)
+                if first_page_geom is None:
+                    first_page_geom = geom
                 analysis = _get_page_analysis(pre, pno)
                 page_tables = tables_by_page.get(pno, [])
-
-                # Configure section geometry (first page uses sections[0]; geometry change adds section break)
-                need_pb = False
-                if pno == 0:
-                    _apply_section_geometry(doc.sections[0], geom)
-                else:
-                    assert prev_geom is not None
-                    if _needs_new_section(prev_geom, geom):
-                        new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
-                        _apply_section_geometry(new_sec, geom)
-                        need_pb = False
-                    else:
-                        need_pb = prev_emitted and not _starts_with_table_cont(pno)
-
-                prev_geom = geom
 
                 # Route by PageType & OCR policy, isolating every single-page exception
                 try:
@@ -3537,14 +3598,13 @@ def convert_flowing(
                             stats.blank_pages += 1
                             stats.converted_pages += 1
                         else:
-                            emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                            _commit_streaming_page(page_ir, pno)
                             if used_ocr:
                                 stats.ocr_pages += 1
                             else:
                                 stats.fallback_pages += 1
                             stats.warnings.extend(page_ir.warnings)
                             stats.converted_pages += 1
-                            prev_emitted = prev_emitted or emitted
 
                     elif _should_image_fallback_directly(analysis, options):
                         warn = (
@@ -3560,11 +3620,10 @@ def convert_flowing(
                                 stats.converted_pages += 1
                             else:
                                 page_ir = _make_image_fallback_from_pil(pil_fb, pno, geom, warn)
-                                emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                                _commit_streaming_page(page_ir, pno)
                                 stats.fallback_pages += 1
                                 stats.warnings.extend(page_ir.warnings)
                                 stats.converted_pages += 1
-                                prev_emitted = prev_emitted or emitted
                         finally:
                             pil_fb.close()
 
@@ -3587,11 +3646,10 @@ def convert_flowing(
                             stats.warnings.append(f"第 {pno + 1} 页版面解析异常（{parse_exc}），已降级为纯文本直出。")
                             page_ir = _parse_plain_fallback_to_ir(fitz_page, pno, geom)
 
-                        emitted = _write_page_ir_to_doc(doc, page_ir, options, stats, need_page_break_before=need_pb)
+                        _commit_streaming_page(page_ir, pno)
                         stats.native_pages += 1
                         stats.warnings.extend(page_ir.warnings)
                         stats.converted_pages += 1
-                        prev_emitted = prev_emitted or emitted
 
                 except FlowingCancelledError:
                     raise
@@ -3603,11 +3661,10 @@ def convert_flowing(
                         fb_ir = _make_image_fallback_ir(
                             fitz_page, pno, geom, options.dpi_raster, pre.pdf_bytes, fb_warn
                         )
-                        emitted = _write_page_ir_to_doc(doc, fb_ir, options, stats, need_page_break_before=need_pb)
+                        _commit_streaming_page(fb_ir, pno)
                         stats.fallback_pages += 1
                         stats.warnings.append(fb_warn)
                         stats.converted_pages += 1
-                        prev_emitted = prev_emitted or emitted
                     except Exception as fatal_exc:
                         stats.page_errors[pno] = str(fatal_exc)
                         stats.warnings.append(f"第 {pno + 1} 页降级嵌入失败: {fatal_exc}")
@@ -3624,6 +3681,9 @@ def convert_flowing(
                 if (pno + 1) % 15 == 0:
                     pymupdf.TOOLS.store_shrink(100)
                     gc.collect()
+
+            if not section_initialized and first_page_geom is not None:
+                _apply_section_geometry(doc.sections[0], first_page_geom)
 
         # Ensure non-empty body so Word always opens cleanly even on all-blank PDFs
         if not prev_emitted and len(doc.paragraphs) == 0 and len(doc.tables) == 0:

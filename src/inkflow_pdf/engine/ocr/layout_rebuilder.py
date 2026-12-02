@@ -168,6 +168,17 @@ def estimate_skew_angle(
     if fg_ratio < 0.002 or fg_ratio > 0.65:
         return 0.0
 
+    # Guard against 90°/270° rotated or vertical-text scans where vertical column
+    # projection dominates horizontal row projection (prevents ±15° false deskew).
+    row_sums_0 = np.sum(binary, axis=1, dtype=np.float64)
+    col_sums_0 = np.sum(binary, axis=0, dtype=np.float64)
+    row_diff_0 = np.diff(row_sums_0) / max(1.0, float(binary.shape[1]))
+    col_diff_0 = np.diff(col_sums_0) / max(1.0, float(binary.shape[0]))
+    row_energy = float(np.mean(row_diff_0 * row_diff_0)) if row_diff_0.size else 0.0
+    col_energy = float(np.mean(col_diff_0 * col_diff_0)) if col_diff_0.size else 0.0
+    if col_energy > max(row_energy * 2.2, 1.0):
+        return 0.0
+
     pil_bin = Image.fromarray(binary, mode="L")
 
     def _score_angle(angle_deg: float) -> float:
@@ -245,6 +256,29 @@ def deskew_image(
         fillcolor=(255, 255, 255),
     )
     return np.asarray(rotated_im, dtype=np.uint8), angle
+
+
+def rotate_rgb_cw(img_rgb: Any, cw_deg: int) -> Any:
+    """Rotate a PIL Image or RGB ndarray clockwise by 90, 180, or 270 degrees."""
+    if img_rgb is None:
+        return None
+    deg = int(cw_deg) % 360
+    if deg == 90:
+        op = Image.Transpose.ROTATE_270
+    elif deg == 180:
+        op = Image.Transpose.ROTATE_180
+    elif deg == 270:
+        op = Image.Transpose.ROTATE_90
+    else:
+        return img_rgb
+
+    if isinstance(img_rgb, Image.Image):
+        return img_rgb.transpose(op)
+
+    arr = _ensure_rgb_ndarray(img_rgb)
+    if arr is None:
+        return img_rgb
+    return np.asarray(Image.fromarray(arr, mode="RGB").transpose(op), dtype=np.uint8)
 
 
 # ---------------------------------------------------------------------------

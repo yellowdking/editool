@@ -18,6 +18,7 @@ page dimensions, orientations, sections, positioned textboxes, tables, and image
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import inspect
 import io
@@ -262,6 +263,45 @@ def _emit_progress(
 # ---------------------------------------------------------------------------
 
 
+def _rotate_exact_page_geometry_cw(
+    geom: PageGeometry | None,
+    cw_deg: int,
+) -> PageGeometry | None:
+    """Return a copy of ``geom`` rotated clockwise by 90, 180, or 270 degrees."""
+    if geom is None:
+        return None
+    deg = int(cw_deg) % 360
+    if deg == 90:
+        return dataclasses.replace(
+            geom,
+            width_pt=geom.height_pt,
+            height_pt=geom.width_pt,
+            margin_top_pt=geom.margin_left_pt,
+            margin_right_pt=geom.margin_top_pt,
+            margin_bottom_pt=geom.margin_right_pt,
+            margin_left_pt=geom.margin_bottom_pt,
+        )
+    if deg == 180:
+        return dataclasses.replace(
+            geom,
+            margin_top_pt=geom.margin_bottom_pt,
+            margin_bottom_pt=geom.margin_top_pt,
+            margin_left_pt=geom.margin_right_pt,
+            margin_right_pt=geom.margin_left_pt,
+        )
+    if deg == 270:
+        return dataclasses.replace(
+            geom,
+            width_pt=geom.height_pt,
+            height_pt=geom.width_pt,
+            margin_top_pt=geom.margin_right_pt,
+            margin_right_pt=geom.margin_bottom_pt,
+            margin_bottom_pt=geom.margin_left_pt,
+            margin_left_pt=geom.margin_top_pt,
+        )
+    return geom
+
+
 def _configure_section_geometry(
     section: Any,
     width_pt: float,
@@ -322,7 +362,7 @@ def _add_zero_height_anchor_paragraph(doc: DocxDocument) -> etree._Element:
     return p_elem
 
 
-def _add_page_break_paragraph(doc: DocxDocument) -> None:
+def _add_page_break_paragraph(doc: DocxDocument) -> etree._Element:
     """Insert a clean explicit page break between consecutive same-size pages."""
     p = doc.add_paragraph()
     p_elem = p._p
@@ -337,6 +377,7 @@ def _add_page_break_paragraph(doc: DocxDocument) -> None:
     br.set(qn("w:type"), "page")
     r.append(br)
     p_elem.append(r)
+    return p_elem
 
 
 # ---------------------------------------------------------------------------
@@ -1781,10 +1822,13 @@ def convert_exact(
             eff_h_twips = _clamp_twips(int(round(eff_h_pt * PT_TO_TWIPS)))
             eff_land = eff_w_twips > eff_h_twips
 
+            page_owns_section = False
+            page_brk_p: etree._Element | None = None
             if page_idx == 0:
                 prev_section_sig = _configure_section_geometry(
                     doc.sections[0], eff_w_pt, eff_h_pt, geom
                 )
+                page_owns_section = True
             else:
                 assert prev_section_sig is not None
                 dims_changed = (
@@ -1797,8 +1841,9 @@ def convert_exact(
                     prev_section_sig = _configure_section_geometry(
                         new_sec, eff_w_pt, eff_h_pt, geom
                     )
+                    page_owns_section = True
                 else:
-                    _add_page_break_paragraph(doc)
+                    page_brk_p = _add_page_break_paragraph(doc)
 
             anchor_p = _add_zero_height_anchor_paragraph(doc)
             z_base = 251658240
@@ -1872,6 +1917,35 @@ def convert_exact(
                             stats.warnings.extend(ocr_res.warnings)
 
                         if not ocr_res.is_empty:
+                            orient_deg = int(getattr(ocr_res, "orientation_deg", 0) or 0)
+                            if orient_deg in (90, 270):
+                                eff_w_pt, eff_h_pt = eff_h_pt, eff_w_pt
+                                eff_geom = _rotate_exact_page_geometry_cw(geom, orient_deg)
+                                eff_w_twips = _clamp_twips(int(round(eff_w_pt * PT_TO_TWIPS)))
+                                eff_h_twips = _clamp_twips(int(round(eff_h_pt * PT_TO_TWIPS)))
+                                eff_land = eff_w_twips > eff_h_twips
+                                if page_owns_section:
+                                    prev_section_sig = _configure_section_geometry(
+                                        doc.sections[-1], eff_w_pt, eff_h_pt, eff_geom
+                                    )
+                                else:
+                                    assert prev_section_sig is not None
+                                    if (
+                                        abs(eff_w_twips - prev_section_sig[0]) > 20
+                                        or abs(eff_h_twips - prev_section_sig[1]) > 20
+                                        or eff_land != prev_section_sig[2]
+                                    ):
+                                        body_el = doc._body._body
+                                        if page_brk_p is not None and page_brk_p.getparent() is body_el:
+                                            body_el.remove(page_brk_p)
+                                        if anchor_p.getparent() is body_el:
+                                            body_el.remove(anchor_p)
+                                        new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                                        prev_section_sig = _configure_section_geometry(
+                                            new_sec, eff_w_pt, eff_h_pt, eff_geom
+                                        )
+                                        anchor_p = _add_zero_height_anchor_paragraph(doc)
+
                             img_w = max(1, ocr_res.image_width or work_img.width)
                             img_h = max(1, ocr_res.image_height or work_img.height)
                             sx = eff_w_pt / float(img_w)
