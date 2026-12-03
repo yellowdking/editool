@@ -1,0 +1,63 @@
+name: Merge Stage Chunks (v16fix2)
+
+on:
+  push:
+    branches: ["stage/v16fix2-go"]
+
+permissions:
+  contents: write
+
+jobs:
+  merge-stage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reassemble v16fix2 chunks onto main and clean up
+        run: |
+          set -euo pipefail
+          git fetch origin "+refs/heads/stage/v16fix2-*:refs/remotes/origin/stage/v16fix2-*"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B main origin/main
+
+          python3 - <<'PY'
+          import pathlib, subprocess
+
+          branches = subprocess.check_output(
+              ["git", "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/stage/v16fix2-*"],
+              text=True,
+          ).splitlines()
+          chunk_branches = sorted(b for b in branches if b != "origin/stage/v16fix2-go")
+          assembled = {}
+          for br in chunk_branches:
+              files = subprocess.check_output(
+                  ["git", "ls-tree", "-r", "--name-only", br, "--", "_v16fix2_chunks"],
+                  text=True,
+              ).splitlines()
+              for fpath in sorted(files):
+                  name = pathlib.Path(fpath).name
+                  _, enc = name.split("__", 1)
+                  rel = enc.replace("__SLASH__", "/")
+                  data = subprocess.check_output(["git", "show", f"{br}:{fpath}"])
+                  assembled.setdefault(rel, []).append(data)
+
+          for rel, parts in assembled.items():
+              out = pathlib.Path(rel)
+              out.parent.mkdir(parents=True, exist_ok=True)
+              out.write_bytes(b"".join(parts))
+              print(f"Wrote {rel} ({sum(len(p) for p in parts)} bytes from {len(parts)} chunks)")
+          PY
+
+          rm -rf _v16fix2_chunks _v16fix2_go.txt .github/workflows/merge-stage.yml
+          git add -A
+          git commit -m "chore(v1.6.0): merge macOS CI fix round 2"
+          git push origin HEAD:main
+
+          for ref in $(git for-each-ref --format="%(refname:short)" "refs/remotes/origin/stage/v16fix2-*"); do
+              short="${ref#origin/}"
+              git push origin --delete "$short" || true
+          done
