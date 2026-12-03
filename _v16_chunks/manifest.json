@@ -1,0 +1,216 @@
+{
+  "packaging/build_macos.sh": [
+    "_v16_chunks/packaging__build_macos.sh.p001"
+  ],
+  "packaging/entitlements.plist": [
+    "_v16_chunks/packaging__entitlements.plist.p001"
+  ],
+  "packaging/icon_gen.py": [
+    "_v16_chunks/packaging__icon_gen.py.p001"
+  ],
+  "packaging/inkflow.spec": [
+    "_v16_chunks/packaging__inkflow.spec.p001",
+    "_v16_chunks/packaging__inkflow.spec.p002"
+  ],
+  "pyproject.toml": [
+    "_v16_chunks/pyproject.toml.p001"
+  ],
+  "requirements-dev.txt": [
+    "_v16_chunks/requirements-dev.txt.p001"
+  ],
+  "requirements.txt": [
+    "_v16_chunks/requirements.txt.p001"
+  ],
+  "src/inkflow_pdf/__init__.py": [
+    "_v16_chunks/src__inkflow_pdf____init__.py.p001"
+  ],
+  "src/inkflow_pdf/cli.py": [
+    "_v16_chunks/src__inkflow_pdf__cli.py.p001"
+  ],
+  "src/inkflow_pdf/core/fs_utils.py": [
+    "_v16_chunks/src__inkflow_pdf__core__fs_utils.py.p001",
+    "_v16_chunks/src__inkflow_pdf__core__fs_utils.py.p002",
+    "_v16_chunks/src__inkflow_pdf__core__fs_utils.py.p003"
+  ],
+  "src/inkflow_pdf/core/presets.py": [
+    "_v16_chunks/src__inkflow_pdf__core__presets.py.p001"
+  ],
+  "src/inkflow_pdf/engine/cjk_fonts.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p001",
+    "_v16_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p002",
+    "_v16_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p003",
+    "_v16_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p004"
+  ],
+  "src/inkflow_pdf/engine/ocr/__init__.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__ocr____init__.py.p001"
+  ],
+  "src/inkflow_pdf/engine/ocr/base.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__base.py.p001"
+  ],
+  "src/inkflow_pdf/engine/ocr/ocr_hub.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p001",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p002",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p003",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p004",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p005",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__ocr_hub.py.p006"
+  ],
+  "src/inkflow_pdf/engine/ocr/vision_ocr.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__vision_ocr.py.p001",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__vision_ocr.py.p002"
+  ],
+  "src/inkflow_pdf/engine/ocr/winrt_ocr.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__winrt_ocr.py.p001",
+    "_v16_chunks/src__inkflow_pdf__engine__ocr__winrt_ocr.py.p002"
+  ],
+  "src/inkflow_pdf/engine/ooxml_sanitizer.py": [
+    "_v16_chunks/src__inkflow_pdf__engine__ooxml_sanitizer.py.p001",
+    "_v16_chunks/src__inkflow_pdf__engine__ooxml_sanitizer.py.p002",
+    "_v16_chunks/src__inkflow_pdf__engine__ooxml_sanitizer.py.p003",
+    "_v16_chunks/src__inkflow_pdf__engine__ooxml_sanitizer.py.p004",
+    "_v16_chunks/src__inkflow_pdf__engine__ooxml_sanitizer.py.p005",
+    "_v16_chunks/src__inkflow_pdf__engine__ooxml_sanitizer.py.p006"
+  ],
+  "src/inkflow_pdf/ipc/worker_manager.py": [
+    "_v16_chunks/src__inkflow_pdf__ipc__worker_manager.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ipc__worker_manager.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ipc__worker_manager.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ipc__worker_manager.py.p004"
+  ],
+  "src/inkflow_pdf/main.py": [
+    "_v16_chunks/src__inkflow_pdf__main.py.p001",
+    "_v16_chunks/src__inkflow_pdf__main.py.p002"
+  ],
+  "src/inkflow_pdf/ui/capture_harness.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__capture_harness.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__capture_harness.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__capture_harness.py.p003"
+  ],
+  "src/inkflow_pdf/ui/main_window.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__main_window.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__main_window.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__main_window.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ui__main_window.py.p004",
+    "_v16_chunks/src__inkflow_pdf__ui__main_window.py.p005"
+  ],
+  "src/inkflow_pdf/ui/pages/history_page.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__pages__history_page.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__history_page.py.p002"
+  ],
+  "src/inkflow_pdf/ui/pages/settings_page.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p004",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__settings_page.py.p005"
+  ],
+  "src/inkflow_pdf/ui/pages/workbench_page.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p004",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p005",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p006",
+    "_v16_chunks/src__inkflow_pdf__ui__pages__workbench_page.py.p007"
+  ],
+  "src/inkflow_pdf/ui/theme.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__theme.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__theme.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__theme.py.p003"
+  ],
+  "src/inkflow_pdf/ui/widgets/config_panel.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__config_panel.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__config_panel.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__config_panel.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__config_panel.py.p004"
+  ],
+  "src/inkflow_pdf/ui/widgets/preview_panel.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p004",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p005",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p006",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p007",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p008",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p009",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__preview_panel.py.p010"
+  ],
+  "src/inkflow_pdf/ui/widgets/queue_list.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__queue_list.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__queue_list.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__queue_list.py.p003",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__queue_list.py.p004",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__queue_list.py.p005",
+    "_v16_chunks/src__inkflow_pdf__ui__widgets__queue_list.py.p006"
+  ],
+  "src/inkflow_pdf/ui/win32_style.py": [
+    "_v16_chunks/src__inkflow_pdf__ui__win32_style.py.p001",
+    "_v16_chunks/src__inkflow_pdf__ui__win32_style.py.p002",
+    "_v16_chunks/src__inkflow_pdf__ui__win32_style.py.p003"
+  ],
+  "src/inkflow_pdf/worker_entry.py": [
+    "_v16_chunks/src__inkflow_pdf__worker_entry.py.p001",
+    "_v16_chunks/src__inkflow_pdf__worker_entry.py.p002"
+  ],
+  "tests/benchmark/generate_suite.py": [
+    "_v16_chunks/tests__benchmark__generate_suite.py.p001",
+    "_v16_chunks/tests__benchmark__generate_suite.py.p002",
+    "_v16_chunks/tests__benchmark__generate_suite.py.p003",
+    "_v16_chunks/tests__benchmark__generate_suite.py.p004",
+    "_v16_chunks/tests__benchmark__generate_suite.py.p005",
+    "_v16_chunks/tests__benchmark__generate_suite.py.p006",
+    "_v16_chunks/tests__benchmark__generate_suite.py.p007"
+  ],
+  "tests/benchmark/test_e2e_benchmark.py": [
+    "_v16_chunks/tests__benchmark__test_e2e_benchmark.py.p001",
+    "_v16_chunks/tests__benchmark__test_e2e_benchmark.py.p002",
+    "_v16_chunks/tests__benchmark__test_e2e_benchmark.py.p003",
+    "_v16_chunks/tests__benchmark__test_e2e_benchmark.py.p004"
+  ],
+  "tests/e2e/test_gui_smoke_and_capture.py": [
+    "_v16_chunks/tests__e2e__test_gui_smoke_and_capture.py.p001",
+    "_v16_chunks/tests__e2e__test_gui_smoke_and_capture.py.p002"
+  ],
+  "tests/e2e/test_packaging_verify.py": [
+    "_v16_chunks/tests__e2e__test_packaging_verify.py.p001",
+    "_v16_chunks/tests__e2e__test_packaging_verify.py.p002",
+    "_v16_chunks/tests__e2e__test_packaging_verify.py.p003"
+  ],
+  "tests/unit/test_core_ipc.py": [
+    "_v16_chunks/tests__unit__test_core_ipc.py.p001",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p002",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p003",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p004",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p005",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p006",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p007",
+    "_v16_chunks/tests__unit__test_core_ipc.py.p008"
+  ],
+  "tests/unit/test_flowing_tables.py": [
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p001",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p002",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p003",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p004",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p005",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p006",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p007",
+    "_v16_chunks/tests__unit__test_flowing_tables.py.p008"
+  ],
+  "tests/unit/test_preflight_ocr.py": [
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p001",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p002",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p003",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p004",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p005",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p006",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p007",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p008",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p009",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p010",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p011",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p012",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p013",
+    "_v16_chunks/tests__unit__test_preflight_ocr.py.p014"
+  ]
+}
