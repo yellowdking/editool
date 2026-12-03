@@ -253,10 +253,10 @@ def _build_fallback_chinese_pdf(target_path: Path) -> tuple[Path, list[str]]:
     if font_file is None:
         font_candidates = (
             [
-                Path("/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"),
-                Path("/System/Library/Fonts/PingFang.ttc"),
                 Path("/System/Library/Fonts/STHeiti Medium.ttc"),
                 Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+                Path("/System/Library/Fonts/PingFang.ttc"),
+                Path("/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"),
             ]
             if sys.platform == "darwin"
             else [

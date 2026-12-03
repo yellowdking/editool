@@ -2218,6 +2218,7 @@ def test_font_table_bidirectional_alt_name_and_find_system_font(
 
     monkeypatch.setattr(cjk_fonts.sys, "platform", "darwin")
     monkeypatch.setattr(real_fitz, "Font", _FakeFitzFont)
+    monkeypatch.setattr(cjk_fonts, "_can_pil_render_glyphs", lambda *_a, **_kw: True)
 
     # When only Sequoia Reserved/PingFangUI.ttc is present, lock PingFangSC-Regular (idx 3)
     monkeypatch.setattr(
@@ -2245,5 +2246,4 @@ def test_font_table_bidirectional_alt_name_and_find_system_font(
     assert mac_extb is not None
     assert mac_extb[0].name == "Songti.ttc"
     assert mac_extb[1] == 2  # Songti SC Regular with Ext-B glyph!
-
 

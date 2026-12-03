@@ -352,6 +352,24 @@ def test_preflight_garbled_channel2_missing_tounicode(tmp_path: Path) -> None:
     assert pa.has_missing_tounicode_fonts
     assert pa.missing_tounicode_char_ratio > 0.10
 
+    # Also verify Type0 /BaseFont mismatch with #20 escape still matches via DescendantFonts/FontDescriptor
+    pdf_path2 = tmp_path / "missing_tounicode_tampered.pdf"
+    doc2 = pymupdf.open(str(pdf_path))
+    for font_info in doc2[0].get_fonts(full=True):
+        xref = int(font_info[0])
+        sub_t, sub_v = doc2.xref_get_key(xref, "Subtype")
+        if sub_t == "name" and sub_v == "/Type0":
+            doc2.xref_set_key(xref, "BaseFont", "/UnrelatedFamily#20Medium")
+    pdf_path2.write_bytes(doc2.tobytes())
+    doc2.close()
+
+    pf2 = analyze_pdf(pdf_path2, full_scan=True)
+    assert pf2.is_ok
+    assert pf2.doc_kind == DocKind.GARBLED
+    assert pf2.page_analyses[0].page_type == PageType.GARBLED
+    assert pf2.page_analyses[0].has_missing_tounicode_fonts is True
+    assert pf2.page_analyses[0].missing_tounicode_char_ratio > 0.10
+
 
 # ---------------------------------------------------------------------------
 # 3. Preprocessor Tests: Geometry, CropBox Trap, Watermark, H/F, Meta, Vectors
@@ -3043,9 +3061,22 @@ def test_v14_ocr_hub_v05_orientation_unrotate_skew_guard_and_converters(tmp_path
                 if route == "/v1/ocr":
                     with Image.open(io.BytesIO(body)) as im:
                         w_px, h_px = im.size
-                    with lock:
-                        ang = angle_seq[seq_state["idx"] % len(angle_seq)]
-                        seq_state["idx"] += 1
+                        gray_arr = np.asarray(im.convert("L"), dtype=np.float32)
+                    if len(angle_seq) == 1:
+                        ang = angle_seq[0]
+                    elif len(angle_seq) > 1 and set(angle_seq) <= {0, 90, 180}:
+                        if w_px > h_px:
+                            ang = 90
+                        elif float(gray_arr[h_px // 2 :, :].mean()) + 0.05 < float(
+                            gray_arr[: h_px // 2, :].mean()
+                        ):
+                            ang = 180
+                        else:
+                            ang = 0
+                    else:
+                        with lock:
+                            ang = angle_seq[seq_state["idx"] % len(angle_seq)]
+                            seq_state["idx"] += 1
                     up_w_req, up_h_req = (h_px, w_px) if ang in (90, 270) else (w_px, h_px)
                     up_lines = [
                         ("第一行：测试标题", (up_w_req * 0.11, up_h_req * 0.12, up_w_req * 0.65, up_h_req * 0.145)),
@@ -4413,7 +4444,6 @@ def test_load_pil_font_skips_blank_ttc_and_falls_back_to_china_s(
     im_fb = Image.new("L", (120, 48), 255)
     ImageDraw.ImageDraw(im_fb).text((4, 8), "中文测试", fill=0, font=fb_font)
     assert im_fb.getextrema()[0] < 200
-
 
 
 

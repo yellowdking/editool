@@ -179,11 +179,26 @@ def _normalize_font_key(name: str) -> str:
     return cleaned
 
 
+_PDF_NAME_HEX_RE = re.compile(r"(?:#([0-9A-Fa-f]{2}))+")
+
+
+def _unescape_pdf_name(raw: str) -> str:
+    """Strip leading '/' and decode PDF ``#XX`` hex escapes (e.g. ``/Microsoft#20YaHei``)."""
+    s = str(raw or "").strip().lstrip("/")
+    if "#" not in s:
+        return s
+    return _PDF_NAME_HEX_RE.sub(
+        lambda m: bytes.fromhex(m.group(0).replace("#", "")).decode("utf-8", errors="latin1"),
+        s,
+    )
+
+
 def _find_missing_tounicode_fonts(doc: pymupdf.Document, page: pymupdf.Page) -> set[str]:
     """Identify fonts on this page lacking /ToUnicode with a non-standard encoding.
 
     Returns a set of normalized font identifiers (basefont, unprefixed basefont,
-    normalized PS key, resource name) for matching against PyMuPDF spans & texttrace.
+    normalized PS key, resource name, descendant CIDFont/FontDescriptor names)
+    for matching against PyMuPDF spans & texttrace.
     """
     flagged: set[str] = set()
     try:
@@ -196,8 +211,8 @@ def _find_missing_tounicode_fonts(doc: pymupdf.Document, page: pymupdf.Page) -> 
             continue
         xref = int(font_tuple[0])
         ftype = str(font_tuple[2] or "")
-        basefont = str(font_tuple[3] or "").lstrip("/")
-        res_name = str(font_tuple[4] or "").lstrip("/")
+        basefont = _unescape_pdf_name(str(font_tuple[3] or ""))
+        res_name = _unescape_pdf_name(str(font_tuple[4] or ""))
         enc_label = str(font_tuple[5] or "").lstrip("/")
 
         if xref <= 0:
@@ -223,7 +238,7 @@ def _find_missing_tounicode_fonts(doc: pymupdf.Document, page: pymupdf.Page) -> 
             sub_type, sub_val = "null", "null"
             bf_type, bf_val = "null", "null"
 
-        dict_basefont = bf_val.lstrip("/") if bf_type == "name" else ""
+        dict_basefont = _unescape_pdf_name(bf_val) if bf_type == "name" else ""
         subtype_name = sub_val.lstrip("/") if sub_type == "name" else ftype
         enc_name = enc_val.lstrip("/") if enc_type == "name" else enc_label
 
@@ -261,13 +276,74 @@ def _find_missing_tounicode_fonts(doc: pymupdf.Document, page: pymupdf.Page) -> 
 
         # Standard simple TrueType/Type1 with WinAnsi/MacRoman/Standard encoding is safe
         if not is_standard:
-            for raw_key in (
+            collected_names: list[str] = [
                 basefont,
                 basefont.split("+", 1)[-1],
                 dict_basefont,
                 dict_basefont.split("+", 1)[-1],
                 res_name,
-            ):
+            ]
+
+            fd_xrefs: list[int] = []
+            try:
+                fd_type, fd_val = doc.xref_get_key(xref, "FontDescriptor")
+                if fd_type != "null" and fd_val:
+                    for ref_s in re.findall(r"(\d+)\s+\d+\s+R", fd_val):
+                        fd_xrefs.append(int(ref_s))
+            except Exception:
+                pass
+
+            try:
+                desc_type, desc_val = doc.xref_get_key(xref, "DescendantFonts")
+                desc_refs: list[str] = []
+                if desc_type != "null" and desc_val:
+                    desc_refs = re.findall(r"(\d+)\s+\d+\s+R", desc_val)
+                    if desc_type == "xref" and len(desc_refs) == 1:
+                        try:
+                            desc_obj = doc.xref_object(int(desc_refs[0]), compressed=False)
+                            nested_refs = re.findall(r"(\d+)\s+\d+\s+R", desc_obj or "")
+                            if nested_refs:
+                                desc_refs = nested_refs
+                        except Exception:
+                            pass
+                for cid_s in desc_refs:
+                    cid_xref = int(cid_s)
+                    try:
+                        c_bf_t, c_bf_v = doc.xref_get_key(cid_xref, "BaseFont")
+                        if c_bf_t == "name" and c_bf_v:
+                            c_bf = _unescape_pdf_name(c_bf_v)
+                            collected_names.extend((c_bf, c_bf.split("+", 1)[-1]))
+                        c_fd_t, c_fd_v = doc.xref_get_key(cid_xref, "FontDescriptor")
+                        if c_fd_t != "null" and c_fd_v:
+                            for ref_s in re.findall(r"(\d+)\s+\d+\s+R", c_fd_v):
+                                fd_xrefs.append(int(ref_s))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+            seen_fds: set[int] = set()
+            for fd_xref in fd_xrefs:
+                if fd_xref in seen_fds or fd_xref <= 0:
+                    continue
+                seen_fds.add(fd_xref)
+                try:
+                    fn_t, fn_v = doc.xref_get_key(fd_xref, "FontName")
+                    if fn_t == "name" and fn_v:
+                        fn = _unescape_pdf_name(fn_v)
+                        collected_names.extend((fn, fn.split("+", 1)[-1]))
+                    ff_t, ff_v = doc.xref_get_key(fd_xref, "FontFamily")
+                    if ff_t != "null" and ff_v:
+                        ff_raw = ff_v.strip()
+                        if ff_raw.startswith("(") and ff_raw.endswith(")"):
+                            ff_raw = ff_raw[1:-1]
+                        ff = _unescape_pdf_name(ff_raw)
+                        if ff:
+                            collected_names.extend((ff, ff.split("+", 1)[-1]))
+                except Exception:
+                    continue
+
+            for raw_key in collected_names:
                 if raw_key:
                     flagged.add(raw_key)
                     flagged.add(raw_key.lower())

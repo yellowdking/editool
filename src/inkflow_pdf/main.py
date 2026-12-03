@@ -8,7 +8,7 @@ Cold-start iron rule:
     - ``--smoke-test`` -> fast headless GUI build + layout clipping check (<=3s)
     - ``--capture-dir <dir>`` -> renders 12 dual-theme 1200x760 PNG screenshots
     - default -> desktop GUI with High-DPI scaling, Win32 single-instance mutex,
-      and global uncaught exception logging to ``%LOCALAPPDATA%\EdiTool\crash.log``.
+      and global uncaught exception logging to ``%LOCALAPPDATA%\\EdiTool\\crash.log``.
 """
 
 from __future__ import annotations
@@ -241,7 +241,7 @@ def _write_crash_log(exc_type: Any, exc_value: Any, exc_tb: Any) -> Path:
 
 
 def _install_crash_handler() -> None:
-    """Persist uncaught exceptions to ``%LOCALAPPDATA%\EdiTool\crash.log``."""
+    """Persist uncaught exceptions to ``%LOCALAPPDATA%\\EdiTool\\crash.log``."""
 
     def _handle_exception(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
