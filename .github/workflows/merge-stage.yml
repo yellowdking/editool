@@ -1,7 +1,7 @@
 name: Merge Staged Branches
 
 on:
-  create:
+  push:
     branches:
       - "stage/v15fix-go"
 
@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   merge-stages:
+    if: github.ref == 'refs/heads/stage/v15fix-go'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +65,7 @@ jobs:
           git push origin HEAD:main
 
       - name: Delete stage branches
-        if: always()
+        if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
