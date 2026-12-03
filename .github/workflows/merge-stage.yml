@@ -1,0 +1,92 @@
+name: Merge Staged Branches
+
+on:
+  create:
+    branches:
+      - "stage/v15fix-go"
+
+permissions:
+  contents: write
+
+jobs:
+  merge-stages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch all stage branches and apply files
+        run: |
+          set -e
+          git fetch --prune origin '+refs/heads/stage/*:refs/remotes/origin/stage/*'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          branches=$(git for-each-ref --format='%(refname:short)' refs/remotes/origin/stage/ | grep -v 'stage/v15fix-go$' | sort)
+          if [ -z "$branches" ]; then
+            echo "No stage branches found"
+            exit 1
+          fi
+
+          for br in $branches; do
+            echo "Applying $br..."
+            files=$(git diff --name-only origin/main "$br")
+            for f in $files; do
+              mkdir -p "$(dirname "$f")"
+              git show "$br:$f" > "$f"
+            done
+          done
+
+          python3 - <<'PY'
+          import json, pathlib, shutil
+          manifest_path = pathlib.Path("_v15fix_chunks/manifest.json")
+          if manifest_path.is_file():
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              for target_rel, part_paths in manifest.items():
+                  out_path = pathlib.Path(target_rel)
+                  out_path.parent.mkdir(parents=True, exist_ok=True)
+                  chunks = []
+                  for p in part_paths:
+                      pp = pathlib.Path(p)
+                      if not pp.is_file():
+                          raise SystemExit(f"Missing chunk: {p}")
+                      chunks.append(pp.read_text(encoding="utf-8"))
+                  out_path.write_text("".join(chunks), encoding="utf-8")
+              shutil.rmtree("_v15fix_chunks", ignore_errors=True)
+          PY
+
+          git rm -f --ignore-unmatch .github/workflows/merge-stage.yml || true
+          rm -f .github/workflows/merge-stage.yml
+
+          git add -A
+          git commit -m "fix(v1.5.0): reassemble exact_converter.py cleanly on main"
+          git push origin HEAD:main
+
+      - name: Delete stage branches
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/git/matching-refs/heads/stage/", headers=headers), timeout=20) as resp:
+              refs = json.loads(resp.read().decode("utf-8"))
+          for r in refs:
+              ref = r.get("ref", "")
+              if ref.startswith("refs/heads/stage/"):
+                  suf = urllib.parse.quote(ref.removeprefix("refs/"), safe="/")
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/git/refs/{suf}", headers=headers, method="DELETE")
+                  try:
+                      urllib.request.urlopen(req, timeout=20)
+                  except Exception as exc:
+                      print("Del warn:", ref, exc)
+          PY
