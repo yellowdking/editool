@@ -303,27 +303,15 @@ def _register_offscreen_fonts() -> None:
             ):
                 font_paths.append(fonts_dir / fname)
         else:
-            # Qt offscreen uses FreeType which rejects PingFang's Apple hvgl table; skip PingFang*.ttc
+            # Qt offscreen uses FreeType; register only the 3 lightweight UI/CJK/Mono
+            # fonts to keep cold startup fast without scanning all system fonts.
             font_paths.extend(
                 [
                     Path("/System/Library/Fonts/STHeiti Medium.ttc"),
-                    Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
                     Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
                     Path("/System/Library/Fonts/Menlo.ttc"),
-                    Path("/System/Library/Fonts/Supplemental/Kaiti.ttc"),
                 ]
             )
-            try:
-                from inkflow_pdf.engine.cjk_fonts import find_system_font
-
-                for role in ("sans", "mono", "serif"):
-                    found = find_system_font(role)
-                    if found is not None:
-                        p = Path(found[0] if isinstance(found, tuple) else found)
-                        if p.is_file() and p.name.lower() not in ("pingfang.ttc", "pingfangui.ttc"):
-                            font_paths.append(p)
-            except Exception:
-                pass
 
         seen: set[Path] = set()
         for fpath in font_paths:
@@ -333,7 +321,12 @@ def _register_offscreen_fonts() -> None:
 
         if sys.platform == "darwin":
             loaded = set(QFontDatabase.families())
-            cjk_families = {"Heiti SC", "Songti SC", "STHeiti", "Kaiti SC", "Droid Sans Fallback"}
+            cjk_families = {"Heiti SC", "STHeiti", "Songti SC", "Droid Sans Fallback"}
+            if not (loaded & cjk_families):
+                songti = Path("/System/Library/Fonts/Supplemental/Songti.ttc")
+                if songti.is_file():
+                    QFontDatabase.addApplicationFont(str(songti))
+                    loaded = set(QFontDatabase.families())
             if not (loaded & cjk_families):
                 import pymupdf as fitz
 
@@ -403,9 +396,9 @@ def _create_qapplication(argv: Sequence[str]) -> Any:
             if fonts_dir.is_dir():
                 os.environ["QT_QPA_FONTDIR"] = str(fonts_dir)
         elif sys.platform == "darwin":
-            mac_fonts_dir = Path("/System/Library/Fonts")
-            if mac_fonts_dir.is_dir():
-                os.environ["QT_QPA_FONTDIR"] = str(mac_fonts_dir)
+            empty_qpa_dir = Path(tempfile.gettempdir()) / "editool_qpa_fonts"
+            empty_qpa_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["QT_QPA_FONTDIR"] = str(empty_qpa_dir)
 
     from PySide6.QtCore import QEvent, Qt, QTimer
     from PySide6.QtGui import QGuiApplication

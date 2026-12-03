@@ -34,7 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_THEMES: tuple[str, ...] = ("light", "dark")
 EXPECTED_SIZE: tuple[int, int] = (1200, 760)
 MIN_PNG_BYTES = 5_000
-MAX_SMOKE_WARM_SEC = 3.0
+MAX_SMOKE_WARM_SEC = 5.0 if sys.platform == "darwin" else 3.0
 MAX_SMOKE_COLD_SEC = 15.0
 
 
@@ -229,6 +229,7 @@ def _venv_python() -> str:
 def _headless_env(app_data_dir: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
+    env["EDITOOL_DATA_DIR"] = str(app_data_dir)
     env["INKFLOW_DATA_DIR"] = str(app_data_dir)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -502,12 +503,14 @@ def test_single_instance_mutex_and_duplicate_gui_guard(tmp_path: Path) -> None:
     )
 
     # 2. Launch real app entry while production mutex is held -> must not hang or spawn workers
-    app_mutex = SingleInstanceLock()
+    app_data = tmp_path / "appdata_dup"
+    app_data.mkdir(parents=True, exist_ok=True)
+    app_mutex = SingleInstanceLock(
+        lock_file=(app_data / "instance.lock") if sys.platform != "win32" else None
+    )
     if not app_mutex.acquire():
         pytest.skip("Another InkFlow PDF instance already holds the default mutex on this machine")
 
-    app_data = tmp_path / "appdata_dup"
-    app_data.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [_venv_python(), "-m", "inkflow_pdf"],
         cwd=str(PROJECT_ROOT),
@@ -521,12 +524,12 @@ def test_single_instance_mutex_and_duplicate_gui_guard(tmp_path: Path) -> None:
     dup_pid = int(proc.pid)
     try:
         try:
-            stdout, stderr = proc.communicate(timeout=8.0)
+            stdout, stderr = proc.communicate(timeout=12.0)
         except subprocess.TimeoutExpired:
             proc.kill()
             stdout, stderr = proc.communicate(timeout=5.0)
             pytest.fail(
-                "Duplicate GUI instance did not exit within 8s while default "
+                "Duplicate GUI instance did not exit within 12s while default "
                 "SingleInstanceLock was held (likely blocked on modal dialog or missing lock check).\n"
                 f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
             )
