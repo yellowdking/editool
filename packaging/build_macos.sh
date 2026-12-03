@@ -78,7 +78,7 @@ if [[ ! -d "$APP_BUNDLE" || ! -x "$APP_EXEC" ]]; then
   exit 1
 fi
 
-# 2. Thin all universal2 Mach-O binaries inside .app to single target arch & strip -x
+# 2. Thin all universal2 Mach-O binaries inside .app to single target arch & strip -x (skipping main executable)
 echo "[build_macos] Thinning universal2 Mach-O binaries to $LIPO_ARCH and running strip -x..."
 while IFS= read -r -d '' bin_file; do
   if file -b "$bin_file" | grep -q "Mach-O"; then
@@ -94,9 +94,11 @@ while IFS= read -r -d '' bin_file; do
         rm -f "$tmp_thin"
       fi
     fi
-    strip -x "$bin_file" 2>/dev/null || true
+    if [[ "$bin_file" != "$APP_EXEC" ]]; then
+      strip -x "$bin_file" 2>/dev/null || true
+    fi
   fi
-done < <(find "$APP_BUNDLE" -type f -print0)
+done < <(find "$APP_BUNDLE/Contents" -type f ! -type l -print0)
 
 # 3. Verify no forbidden multi-arch Mach-O or bloated binaries leaked into .app
 bad_libs="$(find "$APP_BUNDLE" \( -name "*opencv*" -o -name "*cv2*" -o -name "*_rust*" -o -name "*_cffi_backend*" \) -print -quit)"
@@ -108,7 +110,6 @@ fi
 # 4. Inside-out code signing ($0 Ad-hoc default; Developer ID only when APPLE_CERTIFICATE_P12_BASE64 is non-empty)
 SIGN_MODE="adhoc"
 SIGN_IDENTITY="-"
-EXTRA_SIGN_FLAGS=()
 if [[ -n "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
   if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     echo "[build_macos] APPLE_CERTIFICATE_P12_BASE64 is set but APPLE_SIGNING_IDENTITY is empty." >&2
@@ -116,19 +117,29 @@ if [[ -n "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
   fi
   SIGN_MODE="developer-id"
   SIGN_IDENTITY="$APPLE_SIGNING_IDENTITY"
-  EXTRA_SIGN_FLAGS=(--options runtime --timestamp)
 fi
 echo "[build_macos] Signing mode: $SIGN_MODE"
 
 sign_one() {
   local target="$1"
   local use_entitlements="${2:-0}"
-  if [[ "$use_entitlements" == "1" ]]; then
-    codesign --force "${EXTRA_SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_IDENTITY" "$target"
+  if [[ "$SIGN_MODE" == "developer-id" ]]; then
+    if [[ "$use_entitlements" == "1" ]]; then
+      codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_IDENTITY" "$target"
+    else
+      codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target"
+    fi
   else
-    codesign --force "${EXTRA_SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$target"
+    if [[ "$use_entitlements" == "1" ]]; then
+      codesign --force --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_IDENTITY" "$target"
+    else
+      codesign --force --sign "$SIGN_IDENTITY" "$target"
+    fi
   fi
 }
+
+# Remove files that can break nested bundle seals before signing
+find "$APP_BUNDLE" -type f \( -name "*.prl" -o -name ".DS_Store" \) -delete
 
 # 4a. Sign all Mach-O regular files under Contents/ (excluding main executable)
 while IFS= read -r -d '' bin_file; do
@@ -140,12 +151,20 @@ while IFS= read -r -d '' bin_file; do
   fi
 done < <(find "$APP_BUNDLE/Contents" -type f ! -type l -print0)
 
-# 4b. Sign embedded *.framework bundles at any depth (deepest first)
+# 4b. Sign embedded *.framework bundles at any depth (deepest first, Versions/* before outer .framework)
 if [[ -d "$APP_BUNDLE/Contents" ]]; then
   while IFS= read -r fw_dir; do
-    [[ -n "$fw_dir" ]] && sign_one "$fw_dir" 0
+    [[ -z "$fw_dir" ]] && continue
+    if [[ -d "${fw_dir}/Versions" ]]; then
+      for ver_dir in "${fw_dir}/Versions/"*; do
+        if [[ -d "$ver_dir" && ! -L "$ver_dir" ]]; then
+          sign_one "$ver_dir" 0
+        fi
+      done
+    fi
+    sign_one "$fw_dir" 0
   done < <(
-    find "$APP_BUNDLE/Contents" -type d -name "*.framework" | \
+    find "$APP_BUNDLE/Contents" -type d ! -type l -name "*.framework" | \
       awk '{ print length($0) "\t" $0 }' | sort -rn | cut -f2-
   )
 fi
