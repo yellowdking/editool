@@ -208,6 +208,8 @@ ICON_NAMES: tuple[str, ...] = (
     "chevron-left",
     "chevron-right",
     "chevrons-up-down",
+    # Region Selection
+    "crop",
 )
 
 
@@ -222,17 +224,20 @@ class PreviewKind(str, Enum):
     QUEUE_THUMB = "queue_thumb"  # <= 120px
     PAGE_THUMB = "page_thumb"    # <= 160px
     CANVAS = "canvas"            # <= 1600px
+    SILHOUETTE = "silhouette"    # <= 800px
 
 
 PREVIEW_MAX_EDGE_THUMB: int = 120
 PREVIEW_MAX_EDGE_SELECT: int = 160
 PREVIEW_MAX_EDGE_CANVAS: int = 1600
+PREVIEW_MAX_EDGE_SILHOUETTE: int = 800
 PREVIEW_CACHE_MAX_PAGES: int = 60
 
 PREVIEW_KIND_MAX_EDGE: dict[PreviewKind, int] = {
     PreviewKind.QUEUE_THUMB: PREVIEW_MAX_EDGE_THUMB,
     PreviewKind.PAGE_THUMB: PREVIEW_MAX_EDGE_SELECT,
     PreviewKind.CANVAS: PREVIEW_MAX_EDGE_CANVAS,
+    PreviewKind.SILHOUETTE: PREVIEW_MAX_EDGE_SILHOUETTE,
 }
 
 
@@ -327,6 +332,7 @@ class QueueItemState:
     output_path: str = ""
     error_code: ErrorCode | str = field(default_factory=_default_error_code)
     error_message: str = ""
+    zones: Optional[Any] = None
 
     def __post_init__(self) -> None:
         if not self.file_name and self.file_path:
@@ -393,6 +399,12 @@ class QueueItemState:
                     task_opts.ocr_mode = OCRMode.FORCE
                 except Exception:
                     pass
+            if (
+                self.zones is not None
+                and getattr(self.zones, "enabled", False)
+                and hasattr(task_opts, "zones")
+            ):
+                task_opts.zones = deepcopy(self.zones)
         return QueueTaskSpec(
             item_id=self.item_id,
             file_path=self.file_path,

@@ -17,6 +17,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 import hashlib
@@ -34,7 +35,7 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import urllib.parse
 
 from PIL import Image
@@ -67,6 +68,18 @@ CLIENT_NAME = "ocr-hub-sdk/1"
 _TICKET_REFRESH_MARGIN_S = 60.0
 _OFFLINE_NEGATIVE_TTL_S = 15.0
 _DEFAULT_429_BACKOFF: tuple[float, ...] = (1.2, 2.0, 2.2, 2.5, 3.0)
+_BATCH_MAX_SIZE = 16
+_ULTRA_LONG_ASPECT_RATIO = 2.8
+_ULTRA_LONG_SHORT_SIDE_MAX = 1800
+_ULTRA_LONG_LONG_SIDE_MAX = 12000
+_RESCUE_CONF_MIN = 0.42
+_RESCUE_CONF_MAX = 0.76
+_RESCUE_MIN_TEXT_LEN = 2
+_RESCUE_MIN_BOX_H = 8.0
+_RESCUE_MAX_BOX_H = 180.0
+_RESCUE_MAX_LINES = 12
+_RESCUE_PAD_PX = 4
+_RESCUE_CONF_GAIN = 0.02
 
 _STRIP_PATH_SUFFIXES: tuple[str, ...] = (
     "/v1/ocr/batch",
@@ -469,9 +482,44 @@ class _OHPSessionClient:
         self._lock = threading.RLock()
         self._ticket_state: _TicketState | None = None
         self._transport = _KeepAliveTransport(self.scheme, self.host, self.port)
+        self._transport_pool: list[_KeepAliveTransport] = [self._transport]
+        self._pool_busy: list[bool] = [False]
+        self._pool_cond = threading.Condition()
+        self._max_pool_slots = 2
+
+    @contextlib.contextmanager
+    def _acquire_transport(self) -> Iterator[_KeepAliveTransport]:
+        slot_idx = -1
+        with self._pool_cond:
+            while True:
+                for idx, busy in enumerate(self._pool_busy):
+                    if not busy:
+                        self._pool_busy[idx] = True
+                        slot_idx = idx
+                        break
+                if slot_idx >= 0:
+                    break
+                if len(self._transport_pool) < self._max_pool_slots:
+                    extra = _KeepAliveTransport(self.scheme, self.host, self.port)
+                    self._transport_pool.append(extra)
+                    self._pool_busy.append(True)
+                    slot_idx = len(self._transport_pool) - 1
+                    break
+                self._pool_cond.wait(timeout=0.5)
+            transport = self._transport_pool[slot_idx]
+        try:
+            yield transport
+        finally:
+            with self._pool_cond:
+                if 0 <= slot_idx < len(self._pool_busy):
+                    self._pool_busy[slot_idx] = False
+                self._pool_cond.notify_all()
 
     def close(self) -> None:
-        self._transport.close()
+        with self._pool_cond:
+            transports = list(self._transport_pool)
+        for t in transports:
+            t.close()
         with self._lock:
             self._ticket_state = None
 
@@ -482,13 +530,14 @@ class _OHPSessionClient:
         read_timeout: float = 0.45,
     ) -> bool:
         """Unauthenticated fast liveness check against ``GET {base_path}/health``."""
-        status, _, raw = self._transport.request(
-            "GET",
-            f"{self.base_path}/health",
-            headers={"Accept": "application/json"},
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
-        )
+        with self._acquire_transport() as transport:
+            status, _, raw = transport.request(
+                "GET",
+                f"{self.base_path}/health",
+                headers={"Accept": "application/json"},
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+            )
         if status != 200:
             return False
         obj = _parse_json_dict(raw)
@@ -525,18 +574,19 @@ class _OHPSessionClient:
                     separators=(",", ":"),
                 ).encode("utf-8")
 
-                status, _, resp_bytes = self._transport.request(
-                    "POST",
-                    f"{self.base_path}/v1/handshake",
-                    body=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "X-OCR-Proof": proof,
-                    },
-                    connect_timeout=cto,
-                    read_timeout=rto,
-                )
+                with self._acquire_transport() as transport:
+                    status, _, resp_bytes = transport.request(
+                        "POST",
+                        f"{self.base_path}/v1/handshake",
+                        body=body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/json",
+                            "X-OCR-Proof": proof,
+                        },
+                        connect_timeout=cto,
+                        read_timeout=rto,
+                    )
 
                 if status == 409 and skew_attempt == 0:
                     err_obj = _parse_json_dict(resp_bytes)
@@ -628,6 +678,7 @@ class _OHPSessionClient:
                     req_hdrs.update(headers)
 
                 if self.api_key:
+                    ticket_used = ""
                     req_hdrs.update(
                         sign_request_headers(self.api_key, method, norm_path, body)
                     )
@@ -642,6 +693,7 @@ class _OHPSessionClient:
                         connect_timeout=cto,
                         read_timeout=min(rto, 10.0),
                     )
+                    ticket_used = st.ticket
                     ts = int(time.time() + st.clock_offset_s)
                     req_hdrs.update(
                         sign_request_headers(
@@ -654,18 +706,20 @@ class _OHPSessionClient:
                         )
                     )
 
-                status, ctype, resp_bytes = self._transport.request(
-                    method,
-                    wire_path,
-                    body=body,
-                    headers=req_hdrs,
-                    connect_timeout=cto,
-                    read_timeout=rto,
-                )
+                with self._acquire_transport() as transport:
+                    status, ctype, resp_bytes = transport.request(
+                        method,
+                        wire_path,
+                        body=body,
+                        headers=req_hdrs,
+                        connect_timeout=cto,
+                        read_timeout=rto,
+                    )
 
                 if status == 401 and not self.api_key and auth_attempt == 0:
                     with self._lock:
-                        self._ticket_state = None
+                        if self._ticket_state is not None and self._ticket_state.ticket == ticket_used:
+                            self._ticket_state = None
                     continue
                 break
 
@@ -937,12 +991,228 @@ def _detect_and_unrotate_v05_lines(
     return ocr_lines, up_w, up_h, orientation_deg
 
 
+def _prepare_hub_jpeg(
+    pil_img: Image.Image,
+    max_image_dimension: int,
+) -> tuple[bytes, int, int, float, float, list[str], Image.Image]:
+    """Convert ``pil_img`` to RGB JPEG bytes, preserving short side on ultra-long strips."""
+    orig_w, orig_h = pil_img.size
+    rgb_img = _pil_to_rgb_white_bg(pil_img)
+    warnings: list[str] = []
+    work_img = rgb_img
+
+    long_side = max(orig_w, orig_h)
+    short_side = max(1, min(orig_w, orig_h))
+    if long_side / float(short_side) >= _ULTRA_LONG_ASPECT_RATIO:
+        if short_side > _ULTRA_LONG_SHORT_SIDE_MAX or long_side > _ULTRA_LONG_LONG_SIDE_MAX:
+            scale = min(
+                _ULTRA_LONG_SHORT_SIDE_MAX / float(short_side),
+                _ULTRA_LONG_LONG_SIDE_MAX / float(long_side),
+            )
+            new_w = max(1, int(round(orig_w * scale)))
+            new_h = max(1, int(round(orig_h * scale)))
+            work_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            warnings.append(
+                f"OCR 超长图像 ({orig_w}x{orig_h})，已按短边上限降采样至 {new_w}x{new_h} 后反算坐标。"
+            )
+    else:
+        max_dim = int(max_image_dimension)
+        if orig_w > max_dim or orig_h > max_dim:
+            scale = min(max_dim / float(orig_w), max_dim / float(orig_h))
+            new_w = max(1, int(round(orig_w * scale)))
+            new_h = max(1, int(round(orig_h * scale)))
+            work_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            warnings.append(
+                f"OCR 图像超限 ({orig_w}x{orig_h})，已降采样至 {new_w}x{new_h} 后反算坐标。"
+            )
+
+    work_w, work_h = work_img.size
+    inv_sx = orig_w / float(max(1, work_w))
+    inv_sy = orig_h / float(max(1, work_h))
+
+    buf = io.BytesIO()
+    work_img.save(buf, format="JPEG", quality=88, subsampling=0)
+    return buf.getvalue(), orig_w, orig_h, inv_sx, inv_sy, warnings, rgb_img
+
+
+def _build_multipart_form_data(files: Sequence[tuple[str, bytes]]) -> tuple[bytes, str]:
+    """Encode raw JPEG payloads as ``multipart/form-data`` with field name ``files``."""
+    boundary = f"----InkFlowOCRBatch{secrets.token_hex(12)}"
+    parts: list[bytes] = []
+    for filename, payload in files:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files"; filename="{filename}"\r\n'
+                f"Content-Type: image/jpeg\r\n\r\n"
+            ).encode("utf-8")
+        )
+        parts.append(payload)
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), boundary
+
+
+def _extract_batch_results(data: dict[str, Any] | None) -> list[Any] | None:
+    """Extract per-image result list from ``results`` / ``items`` / ``pages``."""
+    if data is None:
+        return None
+    for key in ("items", "results", "pages"):
+        val = data.get(key)
+        if isinstance(val, list):
+            return val
+    return None
+
+
+def _index_batch_items(raw_list: Sequence[Any], expected_count: int) -> list[Any]:
+    """Align ``/v1/ocr/batch`` items by explicit ``index`` when present, else positional order."""
+    aligned: list[Any] = [None] * expected_count
+    unindexed: list[Any] = []
+    for pos, item in enumerate(raw_list):
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("index"), int)
+            and not isinstance(item.get("index"), bool)
+        ):
+            idx = int(item["index"])
+            if 0 <= idx < expected_count and aligned[idx] is None:
+                aligned[idx] = item
+                continue
+        if pos < expected_count and aligned[pos] is None:
+            aligned[pos] = item
+        else:
+            unindexed.append(item)
+    if unindexed:
+        u_iter = iter(unindexed)
+        for i in range(expected_count):
+            if aligned[i] is None:
+                nxt = next(u_iter, None)
+                if nxt is None:
+                    break
+                aligned[i] = nxt
+    return aligned
+
+
+def _unwrap_batch_item_payload(item_obj: Any) -> tuple[dict[str, Any] | None, str]:
+    """Unwrap real ``ocr-hub`` ``{"ok": ..., "result": {...}, "error": ...}`` or flat item dict."""
+    if not isinstance(item_obj, dict):
+        return (None, "OCR 批处理返回项缺失。")
+    if item_obj.get("ok") is False:
+        err = str(item_obj.get("error") or "OCR 批处理识别失败。").strip()
+        return (None, err or "OCR 批处理识别失败。")
+    inner = item_obj.get("result")
+    if isinstance(inner, dict):
+        return (inner, str(item_obj.get("error") or "").strip())
+    if item_obj.get("error") and not isinstance(item_obj.get("lines"), list):
+        return (None, str(item_obj.get("error")).strip())
+    return (item_obj, "")
+
+
+def _upright_rgb_for_orientation(rgb_img: Image.Image, orientation_deg: int) -> Image.Image:
+    """Rotate original RGB image to match unrotated ``OCRPageResult`` coordinates."""
+    if orientation_deg == 90:
+        return rgb_img.transpose(Image.Transpose.ROTATE_270)
+    if orientation_deg == 180:
+        return rgb_img.transpose(Image.Transpose.ROTATE_180)
+    if orientation_deg == 270:
+        return rgb_img.transpose(Image.Transpose.ROTATE_90)
+    return rgb_img
+
+
+def _collect_rescue_candidates(
+    rgb_img: Image.Image,
+    page_result: OCRPageResult,
+) -> list[tuple[OCRLine, bytes]]:
+    """Collect 1..12 low-confidence lines (0.42 <= conf < 0.76) as padded tight JPEG crops."""
+    matched: list[OCRLine] = []
+    for line in page_result.lines:
+        conf = float(line.confidence)
+        if not (_RESCUE_CONF_MIN <= conf < _RESCUE_CONF_MAX):
+            continue
+        if len(line.text.strip()) < _RESCUE_MIN_TEXT_LEN:
+            continue
+        x0, y0, x1, y1 = line.bbox
+        box_w = float(x1) - float(x0)
+        box_h = float(y1) - float(y0)
+        if box_w < 4.0 or not (_RESCUE_MIN_BOX_H <= box_h <= _RESCUE_MAX_BOX_H):
+            continue
+        matched.append(line)
+
+    if not (1 <= len(matched) <= _RESCUE_MAX_LINES):
+        return []
+
+    upright_img = _upright_rgb_for_orientation(rgb_img, page_result.orientation_deg)
+    up_w, up_h = upright_img.size
+    if up_w <= 0 or up_h <= 0:
+        return []
+
+    candidates: list[tuple[OCRLine, bytes]] = []
+    for line in matched:
+        x0, y0, x1, y1 = line.bbox
+        cx0 = max(0, int(math.floor(x0)) - _RESCUE_PAD_PX)
+        cy0 = max(0, int(math.floor(y0)) - _RESCUE_PAD_PX)
+        cx1 = min(up_w, int(math.ceil(x1)) + _RESCUE_PAD_PX)
+        cy1 = min(up_h, int(math.ceil(y1)) + _RESCUE_PAD_PX)
+        if cx1 <= cx0 or cy1 <= cy0:
+            continue
+        crop = upright_img.crop((cx0, cy0, cx1, cy1))
+        buf = io.BytesIO()
+        crop.save(buf, format="JPEG", quality=90, subsampling=0)
+        candidates.append((line, buf.getvalue()))
+    return candidates
+
+
+def _extract_rescued_text_and_score(item_obj: Any) -> tuple[str, float]:
+    """Parse cleaned text and confidence score from one ``/v1/ocr/batch`` result item."""
+    payload, _ = _unwrap_batch_item_payload(item_obj)
+    if payload is None:
+        return ("", 0.0)
+
+    item_lines = payload.get("lines")
+    if isinstance(item_lines, list) and item_lines:
+        texts: list[str] = []
+        weighted_sum = 0.0
+        total_weight = 0
+        for li in item_lines:
+            if not isinstance(li, dict):
+                continue
+            raw_t = str(li.get("text") or "").strip()
+            clean_t = clean_cjk_fake_spaces(raw_t, preserve_toc_spaces=True).strip()
+            if not clean_t:
+                continue
+            raw_s = li.get("score")
+            if raw_s is None:
+                raw_s = payload.get("score")
+            try:
+                sc = float(0.0 if raw_s is None else raw_s)
+            except (TypeError, ValueError):
+                sc = 0.0
+            texts.append(clean_t)
+            w = max(1, len(clean_t))
+            weighted_sum += sc * w
+            total_weight += w
+        if texts and total_weight > 0:
+            joined = clean_cjk_fake_spaces(" ".join(texts), preserve_toc_spaces=True).strip()
+            return (joined, weighted_sum / float(total_weight))
+
+    raw_text = str(payload.get("text") or "").strip()
+    clean_text = clean_cjk_fake_spaces(raw_text, preserve_toc_spaces=True).strip()
+    if not clean_text:
+        return ("", 0.0)
+    try:
+        score = float(payload.get("score") or 0.0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return (clean_text, score)
+
+
 class OCRHubBackend(OCRBackend):
     """Remote / local ``ocr-hub`` PP-OCRv6 backend over persistent HTTP/1.1 Keep-Alive."""
 
     needs_stroke_enhancement: bool = False
     preferred_dpi: int = 220
     max_image_dimension: int = 3840
+    adaptive_accurate_rescue: bool = True
 
     def __init__(
         self,
@@ -954,14 +1224,17 @@ class OCRHubBackend(OCRBackend):
         read_timeout: float = 60.0,
         backoff_schedule: Sequence[float] = _DEFAULT_429_BACKOFF,
         cancel_event: threading.Event | None = None,
+        adaptive_accurate_rescue: bool = True,
     ) -> None:
         self._raw_url = url
         self._model = "accurate" if str(model or "").strip().lower() == "accurate" else "fast"
+        self.adaptive_accurate_rescue = bool(adaptive_accurate_rescue)
         self._lock = threading.RLock()
         self._closed = False
         self._probed = False
         self._available = False
         self._unavailable_reason = ""
+        self._batch_unsupported = False
         self._client: _OHPSessionClient | None = None
 
         try:
@@ -1044,6 +1317,78 @@ class OCRHubBackend(OCRBackend):
                 self._probe_ready()
             return self._unavailable_reason
 
+    def _snapshot_client(self) -> tuple[_OHPSessionClient, str, bool]:
+        with self._lock:
+            if self._closed or self._client is None:
+                raise _OCRHubTransportError(
+                    "未连接" if self._closed else "地址无效",
+                    kind="closed",
+                )
+            return self._client, self._model, self._batch_unsupported
+
+    def _mark_available_ok(self) -> None:
+        with self._lock:
+            self._probed = True
+            self._available = True
+            self._unavailable_reason = ""
+
+    def _apply_adaptive_accurate_rescue(
+        self,
+        client: _OHPSessionClient,
+        model: str,
+        page_pairs: Sequence[tuple[Image.Image, OCRPageResult]],
+    ) -> None:
+        """Silently refine 1..12 low-confidence lines per page via a single ``accurate`` micro-batch."""
+        if not self.adaptive_accurate_rescue or model != "fast":
+            return
+        with self._lock:
+            if self._closed or self._batch_unsupported:
+                return
+
+        candidates: list[tuple[OCRLine, bytes]] = []
+        for rgb_img, page_result in page_pairs:
+            candidates.extend(_collect_rescue_candidates(rgb_img, page_result))
+        if not candidates:
+            return
+
+        rescue_path = "/v1/ocr/batch?format=json&model=accurate&preprocess=false&sort=false"
+        rescue_rto = min(client.read_timeout, 15.0)
+        for offset in range(0, len(candidates), _BATCH_MAX_SIZE):
+            chunk = candidates[offset : offset + _BATCH_MAX_SIZE]
+            mp_files = [(f"rescue_{idx}.jpg", jpg) for idx, (_, jpg) in enumerate(chunk)]
+            mp_body, boundary = _build_multipart_form_data(mp_files)
+            try:
+                _, _, resp_bytes = client.request_signed(
+                    "POST",
+                    rescue_path,
+                    body=mp_body,
+                    headers={
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Accept": "application/json",
+                    },
+                    read_timeout=rescue_rto,
+                    retry_429=False,
+                )
+            except _OCRHubTransportError as exc:
+                if exc.status_code in (404, 405, 501):
+                    with self._lock:
+                        self._batch_unsupported = True
+                return
+            except Exception:
+                return
+
+            raw_list = _extract_batch_results(_parse_json_dict(resp_bytes))
+            if not raw_list:
+                return
+
+            aligned_list = _index_batch_items(raw_list, len(chunk))
+            for (line, _), item_obj in zip(chunk, aligned_list):
+                new_text, new_score = _extract_rescued_text_and_score(item_obj)
+                if new_text and new_score > float(line.confidence) + _RESCUE_CONF_GAIN:
+                    line.text = new_text
+                    line.confidence = new_score
+                    line.words = [OCRWord(text=new_text, bbox=line.bbox, confidence=new_score)]
+
     def recognize_or_raise(self, image: Any, lang_hint: str = "zh-Hans") -> OCRPageResult:
         """Recognize ``image`` via ``POST /v1/ocr``, raising ``_OCRHubTransportError`` on failure."""
         t0 = time.perf_counter()
@@ -1059,76 +1404,189 @@ class OCRHubBackend(OCRBackend):
                 warnings=["输入图像尺寸无效（宽或高为 0）。"],
             )
 
-        with self._lock:
-            if self._closed or self._client is None:
-                raise _OCRHubTransportError(
-                    "未连接" if self._closed else "地址无效",
-                    kind="closed",
+        client, model, _ = self._snapshot_client()
+        jpeg_bytes, orig_w, orig_h, inv_sx, inv_sy, warnings, rgb_img = _prepare_hub_jpeg(
+            pil_img, self.max_image_dimension
+        )
+
+        query_path = f"/v1/ocr?format=json&model={model}&preprocess=true&sort=true"
+        _, _, resp_bytes = client.request_signed(
+            "POST",
+            query_path,
+            body=jpeg_bytes,
+            headers={
+                "Content-Type": "image/jpeg",
+                "Accept": "application/json",
+            },
+            retry_429=True,
+        )
+
+        data = _parse_json_dict(resp_bytes)
+        if data is None or not isinstance(data.get("lines", []), list):
+            raise _OCRHubTransportError("服务异常", status_code=200)
+
+        self._mark_available_ok()
+
+        ocr_lines, up_w, up_h, orientation_deg = _detect_and_unrotate_v05_lines(
+            data.get("lines") or [],
+            inv_sx,
+            inv_sy,
+            orig_w,
+            orig_h,
+        )
+
+        result = OCRPageResult(
+            lines=ocr_lines,
+            image_width=up_w,
+            image_height=up_h,
+            language=lang_hint or "zh-Hans",
+            angle_deg=0.0,
+            orientation_deg=orientation_deg,
+            backend_name=self.name,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            warnings=warnings,
+        )
+        self._apply_adaptive_accurate_rescue(client, model, [(rgb_img, result)])
+        result.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return result
+
+    def _recognize_batch_fallback_or_raise(
+        self,
+        images: Sequence[Any],
+        lang_hint: str = "zh-Hans",
+    ) -> list[OCRPageResult]:
+        """Fallback for older servers without ``/v1/ocr/batch`` using 2-slot Keep-Alive concurrency."""
+        img_list = list(images)
+        if not img_list:
+            return []
+        if len(img_list) == 1:
+            return [self.recognize_or_raise(img_list[0], lang_hint=lang_hint)]
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ocr-hub-fb") as pool:
+            futs = [pool.submit(self.recognize_or_raise, img, lang_hint) for img in img_list]
+            return [fut.result() for fut in futs]
+
+    def recognize_batch_or_raise(
+        self,
+        images: Sequence[Any],
+        lang_hint: str = "zh-Hans",
+    ) -> list[OCRPageResult]:
+        """Recognize ``images`` via ``POST /v1/ocr/batch`` (multipart JPEG), auto-chunked <= 16."""
+        img_list = list(images)
+        if not img_list:
+            return []
+
+        all_results: list[OCRPageResult] = []
+        for offset in range(0, len(img_list), _BATCH_MAX_SIZE):
+            chunk = img_list[offset : offset + _BATCH_MAX_SIZE]
+            client, model, batch_unsupported = self._snapshot_client()
+            if batch_unsupported:
+                all_results.extend(self._recognize_batch_fallback_or_raise(chunk, lang_hint=lang_hint))
+                continue
+
+            t0 = time.perf_counter()
+            chunk_out: list[OCRPageResult | None] = [None] * len(chunk)
+            valid_entries: list[tuple[int, bytes, int, int, float, float, list[str], Image.Image]] = []
+
+            for idx, img in enumerate(chunk):
+                pil_img = _to_pil_image(img)
+                orig_w, orig_h = pil_img.size
+                if orig_w <= 0 or orig_h <= 0:
+                    chunk_out[idx] = OCRPageResult(
+                        lines=[],
+                        image_width=orig_w,
+                        image_height=orig_h,
+                        backend_name=self.name,
+                        warnings=["输入图像尺寸无效（宽或高为 0）。"],
+                    )
+                    continue
+                jpg, ow, oh, inv_sx, inv_sy, warns, rgb_img = _prepare_hub_jpeg(
+                    pil_img, self.max_image_dimension
                 )
+                valid_entries.append((idx, jpg, ow, oh, inv_sx, inv_sy, warns, rgb_img))
 
-            rgb_img = _pil_to_rgb_white_bg(pil_img)
-            warnings: list[str] = []
-            work_img = rgb_img
-            max_dim = int(self.max_image_dimension)
-            if orig_w > max_dim or orig_h > max_dim:
-                scale = min(max_dim / float(orig_w), max_dim / float(orig_h))
-                new_w = max(1, int(round(orig_w * scale)))
-                new_h = max(1, int(round(orig_h * scale)))
-                work_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                warnings.append(
-                    f"OCR 图像超限 ({orig_w}x{orig_h})，已降采样至 {new_w}x{new_h} 后反算坐标。"
+            if valid_entries:
+                mp_files = [(f"page_{i}.jpg", entry[1]) for i, entry in enumerate(valid_entries)]
+                mp_body, boundary = _build_multipart_form_data(mp_files)
+                batch_path = (
+                    f"/v1/ocr/batch?format=json&model={model}&preprocess=true&sort=true"
                 )
+                try:
+                    _, _, resp_bytes = client.request_signed(
+                        "POST",
+                        batch_path,
+                        body=mp_body,
+                        headers={
+                            "Content-Type": f"multipart/form-data; boundary={boundary}",
+                            "Accept": "application/json",
+                        },
+                        retry_429=True,
+                    )
+                except _OCRHubTransportError as exc:
+                    if exc.status_code in (404, 405, 501):
+                        with self._lock:
+                            self._batch_unsupported = True
+                        all_results.extend(
+                            self._recognize_batch_fallback_or_raise(chunk, lang_hint=lang_hint)
+                        )
+                        continue
+                    raise
 
-            work_w, work_h = work_img.size
-            inv_sx = orig_w / float(max(1, work_w))
-            inv_sy = orig_h / float(max(1, work_h))
+                data = _parse_json_dict(resp_bytes)
+                raw_list = _extract_batch_results(data)
+                if data is None or raw_list is None:
+                    raise _OCRHubTransportError("服务异常", status_code=200)
 
-            buf = io.BytesIO()
-            work_img.save(buf, format="JPEG", quality=88, subsampling=0)
-            jpeg_bytes = buf.getvalue()
+                self._mark_available_ok()
 
-            query_path = (
-                f"/v1/ocr?format=json&model={self._model}&preprocess=true&sort=true"
-            )
-            _, _, resp_bytes = self._client.request_signed(
-                "POST",
-                query_path,
-                body=jpeg_bytes,
-                headers={
-                    "Content-Type": "image/jpeg",
-                    "Accept": "application/json",
-                },
-                retry_429=True,
-            )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                aligned_list = _index_batch_items(raw_list, len(valid_entries))
+                rescue_pairs: list[tuple[Image.Image, OCRPageResult]] = []
+                for pos, (orig_idx, _, ow, oh, inv_sx, inv_sy, warns, rgb_img) in enumerate(
+                    valid_entries
+                ):
+                    payload, err_msg = _unwrap_batch_item_payload(aligned_list[pos])
+                    if payload is None:
+                        chunk_out[orig_idx] = OCRPageResult(
+                            lines=[],
+                            image_width=ow,
+                            image_height=oh,
+                            language=lang_hint or "zh-Hans",
+                            backend_name=self.name,
+                            elapsed_ms=elapsed_ms,
+                            warnings=list(warns) + [err_msg],
+                        )
+                        continue
 
-            data = _parse_json_dict(resp_bytes)
-            if data is None or not isinstance(data.get("lines", []), list):
-                raise _OCRHubTransportError("服务异常", status_code=200)
+                    item_lines = payload.get("lines")
+                    ocr_lines, up_w, up_h, orientation_deg = _detect_and_unrotate_v05_lines(
+                        item_lines if isinstance(item_lines, list) else [],
+                        inv_sx,
+                        inv_sy,
+                        ow,
+                        oh,
+                    )
+                    res_obj = OCRPageResult(
+                        lines=ocr_lines,
+                        image_width=up_w,
+                        image_height=up_h,
+                        language=lang_hint or "zh-Hans",
+                        angle_deg=0.0,
+                        orientation_deg=orientation_deg,
+                        backend_name=self.name,
+                        elapsed_ms=elapsed_ms,
+                        warnings=list(warns),
+                    )
+                    chunk_out[orig_idx] = res_obj
+                    rescue_pairs.append((rgb_img, res_obj))
 
-            self._probed = True
-            self._available = True
-            self._unavailable_reason = ""
+                if rescue_pairs:
+                    self._apply_adaptive_accurate_rescue(client, model, rescue_pairs)
 
-            ocr_lines, up_w, up_h, orientation_deg = _detect_and_unrotate_v05_lines(
-                data.get("lines") or [],
-                inv_sx,
-                inv_sy,
-                orig_w,
-                orig_h,
-            )
+            for item in chunk_out:
+                if item is not None:
+                    all_results.append(item)
 
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return OCRPageResult(
-                lines=ocr_lines,
-                image_width=up_w,
-                image_height=up_h,
-                language=lang_hint or "zh-Hans",
-                angle_deg=0.0,
-                orientation_deg=orientation_deg,
-                backend_name=self.name,
-                elapsed_ms=round(elapsed_ms, 2),
-                warnings=warnings,
-            )
+        return all_results
 
     def recognize(self, image: Any, lang_hint: str = "zh-Hans") -> OCRPageResult:
         pil_img = _to_pil_image(image)
@@ -1146,6 +1604,35 @@ class OCRHubBackend(OCRBackend):
                 backend_name=self.name,
                 warnings=[self._unavailable_reason],
             )
+
+    def recognize_batch(
+        self,
+        images: Sequence[Any],
+        lang_hint: str = "zh-Hans",
+    ) -> list[OCRPageResult]:
+        img_list = list(images)
+        if not img_list:
+            return []
+        try:
+            return self.recognize_batch_or_raise(img_list, lang_hint=lang_hint)
+        except _OCRHubTransportError as exc:
+            with self._lock:
+                self._available = False
+                self._unavailable_reason = f"OCR Hub 不可用（{exc.short_message}）"
+                reason = self._unavailable_reason
+            out: list[OCRPageResult] = []
+            for img in img_list:
+                pil_img = _to_pil_image(img)
+                out.append(
+                    OCRPageResult(
+                        lines=[],
+                        image_width=pil_img.size[0],
+                        image_height=pil_img.size[1],
+                        backend_name=self.name,
+                        warnings=[reason],
+                    )
+                )
+            return out
 
     def close(self) -> None:
         with self._lock:
@@ -1263,6 +1750,71 @@ class AutoFallbackOCRBackend(OCRBackend):
 
                 work_image = enhance_scan_for_ocr(image)
         return local.recognize(work_image, lang_hint=lang_hint)
+
+    def recognize_batch(
+        self,
+        images: Sequence[Any],
+        lang_hint: str = "zh-Hans",
+    ) -> list[OCRPageResult]:
+        img_list = list(images)
+        if not img_list:
+            return []
+
+        results: list[OCRPageResult] = []
+        offset = 0
+        transitioned_from_hub = False
+
+        while offset < len(img_list):
+            chunk = img_list[offset : offset + _BATCH_MAX_SIZE]
+            with self._lock:
+                use_hub = not self._hub_failed
+            if not use_hub:
+                break
+
+            try:
+                results.extend(self._hub.recognize_batch_or_raise(chunk, lang_hint=lang_hint))
+                offset += len(chunk)
+            except _OCRHubTransportError as exc:
+                if exc.kind == "cancelled":
+                    for rem_img in img_list[offset:]:
+                        pil_img = _to_pil_image(rem_img)
+                        results.append(
+                            OCRPageResult(
+                                lines=[],
+                                image_width=pil_img.size[0],
+                                image_height=pil_img.size[1],
+                                backend_name=self._hub.name,
+                            )
+                        )
+                    return results
+                logger.warning(
+                    "OCR Hub batch disconnected mid-run (%s); smoothly falling back to local OCR for %d remaining images.",
+                    exc.short_message,
+                    len(img_list) - offset,
+                )
+                transitioned_from_hub = True
+                with self._lock:
+                    self._hub_failed = True
+                    if self._cache_key is not None:
+                        _mark_negative_cache(self._cache_key)
+                self._hub.close()
+                break
+
+        if offset < len(img_list):
+            local = self._active_local()
+            need_enhance = transitioned_from_hub and bool(
+                getattr(local, "needs_stroke_enhancement", False)
+            )
+            for rem_img in img_list[offset:]:
+                work_image = rem_img
+                if need_enhance:
+                    with contextlib.suppress(Exception):
+                        from .image_enhance import enhance_scan_for_ocr
+
+                        work_image = enhance_scan_for_ocr(rem_img)
+                results.append(local.recognize(work_image, lang_hint=lang_hint))
+
+        return results
 
     def close(self) -> None:
         # Close owned OCRHubBackend socket, never the process-wide singleton WinRT backend!

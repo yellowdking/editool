@@ -919,3 +919,225 @@ def test_exact_converter_rich_styles_column_split_and_smart_jpeg_compression(tmp
                     ar_err = abs((w_px / h_px) - 1.5) / 1.5
                     assert ar_err < 0.002, f"Aspect ratio error {ar_err:.4%} >= 0.2%"
 
+
+def test_v15_exact_native_and_ocr_zones_separate_font_and_headers(tmp_path: Path, monkeypatch):
+    import pymupdf
+    from PIL import ImageDraw
+    from inkflow_pdf.core.models import (
+        ConvertMode,
+        ConvertOptions,
+        HeaderFooterMode,
+        OCRMode,
+        RecognitionZones,
+        ZoneExtractPolicy,
+        ZoneRect,
+    )
+    from inkflow_pdf.engine.ocr.base import OCRLine, OCRPageResult
+    from inkflow_pdf.engine.pipeline import run_conversion
+
+    def _cjk_kw() -> dict[str, str]:
+        return {"fontname": "china-ss"}
+
+    # (A) Native 3-page PDF: 8.5pt header, 14pt body, outside margin note
+    nat_pdf = tmp_path / "exact_native_zones.pdf"
+    nd = pymupdf.open()
+    for i in range(3):
+        pg = nd.new_page(width=420.0, height=595.0)
+        pg.insert_text((45.0, 32.0), "企业架构规范", fontsize=8.5, **_cjk_kw())
+        pg.insert_text((345.0, 32.0), str(i + 1), fontsize=8.5, **_cjk_kw())
+        pg.insert_text((50.0, 140.0), f"第{i + 1}页大号正文段落标题", fontsize=14.0, **_cjk_kw())
+        pg.insert_text((5.0, 260.0), "框外装订批注", fontsize=8.0, **_cjk_kw())
+        pg.insert_text((195.0, 566.0), f"第 {i + 1} 页", fontsize=8.0, **_cjk_kw())
+    nd.save(str(nat_pdf))
+    nd.close()
+
+    zones_sep = RecognitionZones(
+        enabled=True,
+        body=ZoneRect(x0=0.09, y0=0.11, x1=0.92, y1=0.89),
+        header=ZoneRect(x0=0.09, y0=0.02, x1=0.92, y1=0.09),
+        footer=ZoneRect(x0=0.09, y0=0.91, x1=0.92, y1=0.98),
+        header_policy=ZoneExtractPolicy.SEPARATE,
+        footer_policy=ZoneExtractPolicy.SEPARATE,
+    )
+
+    # A1. Repeating header/footer + NATIVE mode -> emitted to word/header*.xml & word/footer*.xml
+    out_nat_native = tmp_path / "exact_zones_native_hf.docx"
+    rep_nn = run_conversion(
+        nat_pdf,
+        out_nat_native,
+        ConvertOptions(
+            mode=ConvertMode.EXACT,
+            hf_mode=HeaderFooterMode.NATIVE,
+            zones=zones_sep,
+        ),
+    )
+    assert rep_nn.is_success
+    assert _load_layer1_checker()(out_nat_native).passed
+    with zipfile.ZipFile(out_nat_native, "r") as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+        assert "大号正文段落标题" in doc_xml
+        assert "框外装订批注" not in doc_xml
+        assert "企业架构规范" not in doc_xml
+        hdr_xmls = "\n".join(
+            zf.read(n).decode("utf-8", errors="ignore")
+            for n in zf.namelist()
+            if n.startswith("word/header") and n.endswith(".xml")
+        )
+        assert "企业架构规范" in hdr_xmls
+
+    # A2. Non-NATIVE (KEEP_BODY) -> in-place <mc:AlternateContent> boxes preserving small 8.5pt font size
+    out_nat_inplace = tmp_path / "exact_zones_inplace_hf.docx"
+    rep_ni = run_conversion(
+        nat_pdf,
+        out_nat_inplace,
+        ConvertOptions(
+            mode=ConvertMode.EXACT,
+            hf_mode=HeaderFooterMode.KEEP_BODY,
+            zones=zones_sep,
+        ),
+    )
+    assert rep_ni.is_success
+    assert _load_layer1_checker()(out_nat_inplace).passed
+    with zipfile.ZipFile(out_nat_inplace, "r") as zf:
+        root_ni = etree.fromstring(zf.read("word/document.xml"))
+        hdr_sz: list[int] = []
+        body_sz: list[int] = []
+        for choice in root_ni.findall(f".//{MC}Choice"):
+            txt = "".join(t.text or "" for t in choice.findall(f".//{W}t"))
+            sz_el = choice.find(f".//{W}rPr/{W}sz")
+            if sz_el is None:
+                continue
+            val = int(sz_el.get(f"{W}val", "0"))
+            if "企业架构规范" in txt:
+                hdr_sz.append(val)
+            if "大号正文段落标题" in txt:
+                body_sz.append(val)
+        assert hdr_sz and body_sz
+        assert max(hdr_sz) <= 20  # <= 10pt, NOT snapped up to 14pt!
+        assert min(body_sz) >= 26  # >= 13pt
+
+    # (B) OCR 2-page exact PDF via OCRPagePrefetchScheduler with unique headers -> in-place small box
+    ocr_pdf = tmp_path / "exact_ocr_zones.pdf"
+    od = pymupdf.open()
+    for _ in range(2):
+        im = Image.new("RGB", (840, 1190), (255, 255, 255))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle([80, 180, 720, 420], fill=(20, 20, 20))
+        dr.rectangle([80, 40, 320, 62], fill=(20, 20, 20))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        pg = od.new_page(width=420.0, height=595.0)
+        pg.insert_image(pg.rect, stream=buf.getvalue())
+    od.save(str(ocr_pdf))
+    od.close()
+
+    class _ExactZonedMockOCR(_MockOCRBackend):
+        def __init__(self) -> None:
+            self.batch_calls = 0
+            self._h_idx = 0
+
+        def recognize_batch(self, images, lang_hint="zh-Hans"):
+            self.batch_calls += 1
+            outs = []
+            for img in images:
+                iw, ih = img.size
+                if ih > 400:
+                    outs.append(
+                        OCRPageResult(
+                            lines=[OCRLine(text="精确扫描大字正文段落", bbox=(40.0, 80.0, 520.0, 164.0), confidence=0.98)],
+                            image_width=iw,
+                            image_height=ih,
+                            backend_name="exact_zoned_mock",
+                        )
+                    )
+                else:
+                    tag = ["特刊甲篇", "附录乙篇"][self._h_idx % 2]
+                    self._h_idx += 1
+                    outs.append(
+                        OCRPageResult(
+                            lines=[OCRLine(text=tag, bbox=(20.0, 10.0, 180.0, 30.0), confidence=0.98)],
+                            image_width=iw,
+                            image_height=ih,
+                            backend_name="exact_zoned_mock",
+                        )
+                    )
+            return outs
+
+    z_hdr_only = RecognitionZones(
+        enabled=True,
+        body=ZoneRect(x0=0.06, y0=0.12, x1=0.94, y1=0.92),
+        header=ZoneRect(x0=0.06, y0=0.02, x1=0.94, y1=0.09),
+        header_policy=ZoneExtractPolicy.SEPARATE,
+        footer_policy=ZoneExtractPolicy.IGNORE,
+    )
+    ocr_mock = _ExactZonedMockOCR()
+    monkeypatch.setattr("inkflow_pdf.engine.pipeline.resolve_ocr_backend", lambda *a, **kw: ocr_mock)
+    out_ocr = tmp_path / "exact_ocr_zones.docx"
+    rep_ocr = run_conversion(
+        ocr_pdf,
+        out_ocr,
+        ConvertOptions(
+            mode=ConvertMode.EXACT,
+            ocr_mode=OCRMode.FORCE,
+            hf_mode=HeaderFooterMode.NATIVE,
+            zones=z_hdr_only,
+        ),
+    )
+    assert rep_ocr.is_success
+    assert ocr_mock.batch_calls >= 1
+    assert _load_layer1_checker()(out_ocr).passed
+    with zipfile.ZipFile(out_ocr, "r") as zf:
+        root_ocr = etree.fromstring(zf.read("word/document.xml"))
+        h_sizes: list[int] = []
+        b_sizes: list[int] = []
+        for choice in root_ocr.findall(f".//{MC}Choice"):
+            txt = "".join(t.text or "" for t in choice.findall(f".//{W}t"))
+            sz_el = choice.find(f".//{W}rPr/{W}sz")
+            if sz_el is None:
+                continue
+            val = int(sz_el.get(f"{W}val", "0"))
+            if "特刊甲篇" in txt or "附录乙篇" in txt:
+                h_sizes.append(val)
+            if "精确扫描大字正文段落" in txt:
+                b_sizes.append(val)
+        assert h_sizes and b_sizes
+        assert max(h_sizes) <= 22
+        assert min(b_sizes) >= 26
+
+
+def test_v15_pipeline_single_cjk_typography_call(tmp_path: Path, monkeypatch):
+    import pymupdf
+    import inkflow_pdf.engine.cjk_fonts as cjk_fonts
+    import inkflow_pdf.engine.ooxml_sanitizer as ooxml_san
+    from inkflow_pdf.core.models import ConvertOptions, RecognitionZones, ZoneRect
+    from inkflow_pdf.engine.pipeline import run_conversion
+
+    pdf_path = tmp_path / "pipeline_cjk_once.pdf"
+    pd = pymupdf.open()
+    pg = pd.new_page(width=420.0, height=595.0)
+    pg.insert_text((50.0, 120.0), "流水线端到端字体规范验证文本。", fontsize=11.0, fontname="china-ss")
+    pd.save(str(pdf_path))
+    pd.close()
+
+    call_count = 0
+    orig_detailed = cjk_fonts.apply_cjk_typography_detailed
+
+    def _spy_detailed(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_detailed(*args, **kwargs)
+
+    monkeypatch.setattr(cjk_fonts, "apply_cjk_typography_detailed", _spy_detailed)
+    monkeypatch.setattr(ooxml_san, "apply_cjk_typography_detailed", _spy_detailed)
+
+    out_docx = tmp_path / "pipeline_cjk_once.docx"
+    rep = run_conversion(
+        pdf_path,
+        out_docx,
+        ConvertOptions(zones=RecognitionZones(enabled=True, body=ZoneRect(0.05, 0.08, 0.95, 0.92))),
+    )
+    assert rep.is_success
+    assert _load_layer1_checker()(out_docx).passed
+    assert call_count == 1
+
+

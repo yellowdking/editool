@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 # (x0, y0, x1, y1) in input image pixel coordinates, top-left origin
 PixelBBox = tuple[float, float, float, float]
@@ -95,6 +95,14 @@ class OCRBackend(ABC):
     @abstractmethod
     def recognize(self, image: Any, lang_hint: str = "zh-Hans") -> OCRPageResult:
         """Run OCR on a PIL Image, numpy ndarray, or encoded image bytes."""
+
+    def recognize_batch(
+        self,
+        images: Sequence[Any],
+        lang_hint: str = "zh-Hans",
+    ) -> list[OCRPageResult]:
+        """Run OCR on a sequence of images, defaulting to sequential ``recognize`` calls."""
+        return [self.recognize(img, lang_hint=lang_hint) for img in images]
 
     def close(self) -> None:
         """Release any long-lived runtime resources (safe to call multiple times)."""

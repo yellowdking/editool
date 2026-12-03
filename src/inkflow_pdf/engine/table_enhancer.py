@@ -287,9 +287,60 @@ def _match_cell_bg_color(
     return best_hex
 
 
-def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
-    """Extract all visible non-empty text spans clipped strictly to page.rect."""
-    rect = fitz_page.rect
+def _resolve_clip_rect(
+    fitz_page: pymupdf.Page,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
+    *,
+    pad_pt: float = 0.0,
+) -> pymupdf.Rect:
+    """Resolve optional clip_bbox into a clamped ``pymupdf.Rect`` inside ``fitz_page.rect``."""
+    page_rect = fitz_page.rect
+    if clip_bbox is None:
+        return page_rect
+    cr = pymupdf.Rect(clip_bbox)
+    if pad_pt > 0.0:
+        cr = pymupdf.Rect(cr.x0 - pad_pt, cr.y0 - pad_pt, cr.x1 + pad_pt, cr.y1 + pad_pt)
+    return cr & page_rect
+
+
+def _extract_drawings(
+    fitz_page: pymupdf.Page,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
+) -> list[dict[str, Any]]:
+    """Extract page vector drawings optionally filtered to ``clip_bbox``."""
+    try:
+        drawings = fitz_page.get_drawings() or []
+    except Exception:
+        return []
+    if clip_bbox is None:
+        return drawings
+    clip_r = _resolve_clip_rect(fitz_page, clip_bbox)
+    if clip_r.is_empty:
+        return []
+    out: list[dict[str, Any]] = []
+    for d in drawings:
+        r_raw = d.get("rect")
+        if r_raw is not None:
+            dr = pymupdf.Rect(r_raw)
+            if (
+                dr.x1 < clip_r.x0 - 0.5
+                or dr.x0 > clip_r.x1 + 0.5
+                or dr.y1 < clip_r.y0 - 0.5
+                or dr.y0 > clip_r.y1 + 0.5
+            ):
+                continue
+        out.append(d)
+    return out
+
+
+def _extract_page_spans(
+    fitz_page: pymupdf.Page,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
+) -> list[dict[str, Any]]:
+    """Extract all visible non-empty text spans clipped strictly to ``clip_bbox`` (or ``page.rect``)."""
+    rect = _resolve_clip_rect(fitz_page, clip_bbox)
+    if rect.is_empty:
+        return []
     spans_out: list[dict[str, Any]] = []
     try:
         tdict = fitz_page.get_text("dict", clip=rect, flags=_FAST_TEXT_DICT_FLAGS)
@@ -316,6 +367,10 @@ def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
                 sr = pymupdf.Rect(sb) & rect
                 if sr.is_empty:
                     continue
+                cx = (float(sr.x0) + float(sr.x1)) * 0.5
+                cy = (float(sr.y0) + float(sr.y1)) * 0.5
+                if not (rect.x0 <= cx <= rect.x1 and rect.y0 <= cy <= rect.y1):
+                    continue
                 raw_font = str(sp.get("font") or "")
                 font_name = strip_subset_prefix(raw_font)
                 flags = int(sp.get("flags", 0))
@@ -326,8 +381,8 @@ def _extract_page_spans(fitz_page: pymupdf.Page) -> list[dict[str, Any]]:
                     {
                         "text": txt,
                         "bbox": (float(sr.x0), float(sr.y0), float(sr.x1), float(sr.y1)),
-                        "cx": (float(sr.x0) + float(sr.x1)) * 0.5,
-                        "cy": (float(sr.y0) + float(sr.y1)) * 0.5,
+                        "cx": cx,
+                        "cy": cy,
                         "size": float(sp.get("size", 10.0) or 10.0),
                         "bold": is_bold,
                         "font": font_name,
@@ -405,14 +460,16 @@ def _extract_cell_content(
     return full_text, is_bold, avg_fs, alignment, bg_color, color_hex, font_name
 
 
-def _extract_fill_rects(fitz_page: pymupdf.Page) -> list[tuple[BBox, str]]:
+def _extract_fill_rects(
+    fitz_page: pymupdf.Page,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
+) -> list[tuple[BBox, str]]:
     """Extract non-white filled rectangles for cell shading preservation."""
-    rect = fitz_page.rect
+    rect = _resolve_clip_rect(fitz_page, clip_bbox)
+    if rect.is_empty:
+        return []
     fills: list[tuple[BBox, str]] = []
-    try:
-        drawings = fitz_page.get_drawings()
-    except Exception:
-        return fills
+    drawings = _extract_drawings(fitz_page, clip_bbox=rect)
     page_area = max(float(rect.width * rect.height), 1.0)
     for d in drawings:
         fill = d.get("fill")
@@ -813,12 +870,20 @@ def _detect_lattice_tables_pymupdf(
     page_index: int,
     page_spans: list[dict[str, Any]],
     fill_rects: list[tuple[BBox, str]],
+    *,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
 ) -> list[EnhancedTable]:
     """Primary fast, zero-bloat lattice detector powered by PyMuPDF C engine."""
     results: list[EnhancedTable] = []
-    page_rect = fitz_page.rect
+    page_rect = _resolve_clip_rect(fitz_page, clip_bbox)
+    if page_rect.is_empty:
+        return results
     try:
-        finder = fitz_page.find_tables(strategy="lines_strict")
+        finder = (
+            fitz_page.find_tables(strategy="lines_strict", clip=page_rect)
+            if clip_bbox is not None
+            else fitz_page.find_tables(strategy="lines_strict")
+        )
         for ft in (finder.tables if finder else []):
             tb_bbox = tuple(float(v) for v in ft.bbox)
             if any(_bbox_overlap_min(tb_bbox, existing.bbox) > 0.45 for existing in results):
@@ -901,15 +966,18 @@ def _detect_lattice_tables_pdfplumber(
 def _extract_horizontal_rules(
     fitz_page: pymupdf.Page,
     exclude_bboxes: Sequence[BBox],
+    *,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
 ) -> list[tuple[float, float, float, float]]:
     """Extract merged horizontal rule segments (x0, y, x1, thickness) from page drawings."""
-    rect = fitz_page.rect
+    rect = _resolve_clip_rect(fitz_page, clip_bbox)
+    if rect.is_empty:
+        return []
     page_w = max(float(rect.width), 1.0)
     raw_segs: list[tuple[float, float, float, float]] = []
 
-    try:
-        drawings = fitz_page.get_drawings()
-    except Exception:
+    drawings = _extract_drawings(fitz_page, clip_bbox=rect)
+    if not drawings:
         return []
 
     for d in drawings:
@@ -929,9 +997,10 @@ def _extract_horizontal_rules(
                 x0, y0 = float(p1.x), float(p1.y)
                 x1, y1 = float(p2.x), float(p2.y)
                 if abs(y1 - y0) <= 2.0 and abs(x1 - x0) >= 20.0:
-                    lx0, lx1 = min(x0, x1), max(x0, x1)
+                    lx0, lx1 = max(float(rect.x0), min(x0, x1)), min(float(rect.x1), max(x0, x1))
                     ly = (y0 + y1) * 0.5
-                    raw_segs.append((lx0, ly, lx1, max(0.4, stroke_w)))
+                    if lx1 - lx0 >= 20.0 and rect.y0 <= ly <= rect.y1:
+                        raw_segs.append((lx0, ly, lx1, max(0.4, stroke_w)))
             elif op == "re" and len(item) >= 2:
                 r = pymupdf.Rect(item[1]) & rect
                 if not r.is_empty and r.height <= 4.0 and r.width >= 20.0:
@@ -1141,11 +1210,15 @@ def _detect_three_line_tables(
     page_spans: list[dict[str, Any]],
     fill_rects: list[tuple[BBox, str]],
     existing_tables: Sequence[EnhancedTable],
+    *,
+    clip_bbox: BBox | pymupdf.Rect | None = None,
 ) -> list[EnhancedTable]:
     """Detect three-line (三线表) tables using horizontal rules + vertical column projection."""
-    page_rect = fitz_page.rect
+    page_rect = _resolve_clip_rect(fitz_page, clip_bbox)
+    if page_rect.is_empty:
+        return []
     page_h = max(float(page_rect.height), 1.0)
-    rules = _extract_horizontal_rules(fitz_page, [t.bbox for t in existing_tables])
+    rules = _extract_horizontal_rules(fitz_page, [t.bbox for t in existing_tables], clip_bbox=page_rect)
     if len(rules) < 3:
         return []
 
@@ -1922,12 +1995,14 @@ def _detect_shaded_borderless_tables(
 # ---------------------------------------------------------------------------
 
 
-def _page_has_table_cues(fitz_page: pymupdf.Page, page_spans: list[dict[str, Any]]) -> tuple[bool, bool]:
+def _page_has_table_cues(
+    fitz_page: pymupdf.Page,
+    page_spans: list[dict[str, Any]],
+    clip_bbox: BBox | pymupdf.Rect | None = None,
+) -> tuple[bool, bool]:
     """Quickly check whether a page has (drawing_table_cues, text_stream_cues) to save time on 120p docs."""
-    try:
-        drawings = fitz_page.get_drawings()
-    except Exception:
-        drawings = []
+    clip_r = _resolve_clip_rect(fitz_page, clip_bbox)
+    drawings = _extract_drawings(fitz_page, clip_bbox=clip_r) if not clip_r.is_empty else []
 
     horiz_count = 0
     vert_count = 0
@@ -1939,12 +2014,20 @@ def _page_has_table_cues(fitz_page: pymupdf.Page, page_spans: list[dict[str, Any
             op = item[0]
             if op == "l" and len(item) >= 3:
                 p1, p2 = item[1], item[2]
+                lx0, lx1 = min(float(p1.x), float(p2.x)), max(float(p1.x), float(p2.x))
+                ly0, ly1 = min(float(p1.y), float(p2.y)), max(float(p1.y), float(p2.y))
+                if clip_bbox is not None and (
+                    lx1 < clip_r.x0 or lx0 > clip_r.x1 or ly1 < clip_r.y0 or ly0 > clip_r.y1
+                ):
+                    continue
                 if abs(p2.y - p1.y) <= 2.5 and abs(p2.x - p1.x) >= 15.0:
                     horiz_count += 1
                 elif abs(p2.x - p1.x) <= 2.5 and abs(p2.y - p1.y) >= 12.0:
                     vert_count += 1
             elif op == "re" and len(item) >= 2:
-                r = item[1]
+                r = pymupdf.Rect(item[1]) & clip_r
+                if r.is_empty:
+                    continue
                 if r.width >= 15.0 and r.height >= 8.0:
                     rect_count += 1
                 elif r.width >= 40.0 and r.height <= 4.0:
@@ -2011,6 +2094,7 @@ def detect_and_enhance_tables(
     fitz_doc: pymupdf.Document | None = None,
     plumber_doc: Any | None = None,
     plumber_factory: Any | None = None,
+    clip_bbox: BBox | None = None,
 ) -> list[EnhancedTable]:
     """Detect and enhance all tables on ``page_index`` of an in-memory PDF.
 
@@ -2036,24 +2120,34 @@ def detect_and_enhance_tables(
             return []
 
         fitz_page = fitz_doc.load_page(page_index)
-        page_spans = _extract_page_spans(fitz_page)
+        eff_clip: pymupdf.Rect | None = None
+        if clip_bbox is not None:
+            eff_clip = _resolve_clip_rect(fitz_page, clip_bbox, pad_pt=2.0)
+            if eff_clip.is_empty or eff_clip.width < 10.0 or eff_clip.height < 10.0:
+                return []
+
+        page_spans = _extract_page_spans(fitz_page, clip_bbox=eff_clip)
         if len(page_spans) < 2:
             return []
 
-        has_drawing_cues, has_stream_cues = _page_has_table_cues(fitz_page, page_spans)
+        has_drawing_cues, has_stream_cues = _page_has_table_cues(fitz_page, page_spans, clip_bbox=eff_clip)
         if not has_drawing_cues and not has_stream_cues:
             return []
 
-        fill_rects = _extract_fill_rects(fitz_page)
+        fill_rects = _extract_fill_rects(fitz_page, clip_bbox=eff_clip)
         tables: list[EnhancedTable] = []
 
         # 1 & 2. Zero-bloat PyMuPDF lattice + three-line detectors first
         if has_drawing_cues:
             tables.extend(
-                _detect_lattice_tables_pymupdf(fitz_page, page_index, page_spans, fill_rects)
+                _detect_lattice_tables_pymupdf(
+                    fitz_page, page_index, page_spans, fill_rects, clip_bbox=eff_clip
+                )
             )
             tables.extend(
-                _detect_three_line_tables(fitz_page, page_index, page_spans, fill_rects, tables)
+                _detect_three_line_tables(
+                    fitz_page, page_index, page_spans, fill_rects, tables, clip_bbox=eff_clip
+                )
             )
 
         # Decide whether pdfplumber is genuinely needed on this page
@@ -2078,6 +2172,18 @@ def detect_and_enhance_tables(
                 try:
                     if 0 <= page_index < len(active_plumber.pages):
                         plumber_page = active_plumber.pages[page_index]
+                        if eff_clip is not None and plumber_page is not None:
+                            pb = plumber_page.bbox
+                            crop_box = (
+                                max(float(pb[0]), float(eff_clip.x0)),
+                                max(float(pb[1]), float(eff_clip.y0)),
+                                min(float(pb[2]), float(eff_clip.x1)),
+                                min(float(pb[3]), float(eff_clip.y1)),
+                            )
+                            if crop_box[2] > crop_box[0] + 4.0 and crop_box[3] > crop_box[1] + 4.0:
+                                plumber_page = plumber_page.crop(crop_box)
+                            else:
+                                plumber_page = None
                 except Exception:
                     plumber_page = None
 
@@ -2339,4 +2445,3 @@ __all__ = [
     "detect_and_enhance_tables",
     "merge_cross_page_tables",
 ]
-

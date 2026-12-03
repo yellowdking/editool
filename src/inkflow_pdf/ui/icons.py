@@ -370,6 +370,11 @@ _ICON_SPECS: dict[str, list[tuple[Any, ...]]] = {
         ("P", [(7.5, 9), (12, 4.5), (16.5, 9)], False),
         ("P", [(7.5, 15), (12, 19.5), (16.5, 15)], False),
     ],
+    # Region Selection
+    "crop": [
+        ("D", "M 6.5 2.5 L 6.5 16.0 C 6.5 16.8 7.2 17.5 8.0 17.5 L 21.5 17.5"),
+        ("D", "M 17.5 21.5 L 17.5 8.0 C 17.5 7.2 16.8 6.5 16.0 6.5 L 2.5 6.5"),
+    ],
 }
 
 # Friendly aliases for convenience without duplicating vector specs

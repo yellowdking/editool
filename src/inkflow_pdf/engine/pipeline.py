@@ -425,21 +425,6 @@ def run_conversion(
         tmp_path = make_temp_output_path(target_path)
 
         cjk_warnings: list[str] = []
-        try:
-            from inkflow_pdf.engine.cjk_fonts import apply_cjk_typography  # type: ignore[import-not-found]
-
-            res_w = apply_cjk_typography(doc)
-            if isinstance(res_w, list):
-                cjk_warnings.extend(str(w) for w in res_w)
-        except ImportError:
-            pass
-        except Exception as cjk_exc:
-            logger.warning("apply_cjk_typography warning: %s", cjk_exc)
-            cjk_warnings.append(f"CJK 排印增强警告: {cjk_exc}")
-
-        if _is_cancelled():
-            return _cancelled(total_pages=total_selected)
-
         sanitize_report: SanitizeReport | None = None
         try:
             from inkflow_pdf.engine.ooxml_sanitizer import sanitize_and_finalize  # type: ignore[import-not-found]
@@ -447,6 +432,17 @@ def run_conversion(
             sanitize_report = sanitize_and_finalize(doc, pre.meta, opts, tmp_path)
         except ImportError:
             # Graceful fallback only if ooxml_sanitizer is not yet installed in partial test envs
+            try:
+                from inkflow_pdf.engine.cjk_fonts import apply_cjk_typography  # type: ignore[import-not-found]
+
+                res_w = apply_cjk_typography(doc, default_cjk_font=opts.cjk_font)
+                if isinstance(res_w, list):
+                    cjk_warnings.extend(str(w) for w in res_w)
+            except ImportError:
+                pass
+            except Exception as cjk_exc:
+                logger.warning("apply_cjk_typography warning: %s", cjk_exc)
+                cjk_warnings.append(f"CJK 排印增强警告: {cjk_exc}")
             doc.save(str(tmp_path))
             sanitize_report = SanitizeReport(
                 ok=True,

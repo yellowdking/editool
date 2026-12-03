@@ -54,7 +54,10 @@ from inkflow_pdf.core.models import (
     PageType,
     PresetId,
     QueueItemStatus,
+    RecognitionZones,
     VALID_OCR_HUB_MODELS,
+    ZoneExtractPolicy,
+    ZoneRect,
     error_message_zh,
     normalize_ocr_hub_model,
 )
@@ -1174,7 +1177,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.4.0 brand/version constants, lean manifests, icon_gen, and version_info."""
+    """Verify v1.5.0 brand/version constants, lean manifests, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1191,12 +1194,12 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.4.0"
+    assert inkflow_pdf.__version__ == "1.5.0"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.4.0"
+    assert pyproj["project"]["version"] == "1.5.0"
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
@@ -1216,10 +1219,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.4.0"
-    assert version_info.parse_version_quad(ver_str) == (1, 4, 0, 0)
+    assert ver_str == "1.5.0"
+    assert version_info.parse_version_quad(ver_str) == (1, 5, 0, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.4.0.0" in ver_content
+    assert "1.5.0.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1697,7 +1700,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "1.4.0"
+    assert data1["version"] == "1.5.0"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -2125,6 +2128,117 @@ def test_v130_rthook_stub_crypto_pdfplumber_table_extract() -> None:
         check=True,
     )
     assert "CRYPTO_STUB_TABLE_OK" in proc.stdout
+
+
+def test_v150_recognition_zones_ipc_roundtrip_and_contracts() -> None:
+    """Verify ZoneRect clamping/transforms, RecognitionZones & ConvertOptions IPC roundtrip."""
+    # ZoneRect clamping, min span enforcement, 4-decimal rounding
+    clamped = ZoneRect(-0.5, 0.999, 0.01, 1.4)
+    assert clamped.x0 == 0.0
+    assert clamped.x1 == 0.05
+    assert clamped.y0 == 0.985
+    assert clamped.y1 == 1.0
+
+    precise = ZoneRect(0.081234, 0.10555, 0.959876, 0.89444)
+    assert precise == ZoneRect(0.0812, 0.1056, 0.9599, 0.8944)
+    mirrored = precise.mirrored_x()
+    assert mirrored == ZoneRect(0.0401, 0.1056, 0.9188, 0.8944)
+    assert mirrored.mirrored_x() == precise
+
+    assert precise.to_pt_bbox(500.0, 1000.0) == pytest.approx((40.6, 105.6, 479.95, 894.4))
+    px_box = precise.to_px_bbox(1000, 2000)
+    assert px_box == (81, 211, 960, 1789)
+    assert ZoneRect.from_dict(precise.to_dict()) == precise
+
+    zones = RecognitionZones(
+        enabled=True,
+        body=ZoneRect(0.08, 0.11, 0.94, 0.89),
+        header_policy=ZoneExtractPolicy.SEPARATE,
+        header=ZoneRect(0.08, 0.03, 0.94, 0.08),
+        footer_policy=ZoneExtractPolicy.IGNORE,
+        footer=None,
+        mirror_even_pages=True,
+        anchor_page_parity=1,
+    )
+    assert RecognitionZones.from_dict(zones.to_dict()) == zones
+
+    # ConvertOptions with zones=None stays None
+    opts_none = ConvertOptions(zones=None)
+    assert opts_none.to_dict()["zones"] is None
+    assert ConvertOptions.from_dict(opts_none.to_dict()).zones is None
+
+    # ConvertOptions with zones=RecognitionZones roundtrips cleanly through IPC wire
+    opts_with_zones = ConvertOptions(
+        mode=ConvertMode.FLOWING,
+        ocr_mode=OCRMode.FORCE,
+        zones=zones,
+    )
+    opts_rt = ConvertOptions.from_dict(opts_with_zones.to_dict())
+    assert opts_rt == opts_with_zones
+    assert isinstance(opts_rt.zones, RecognitionZones)
+    assert opts_rt.zones == zones
+
+    req = make_convert_request(
+        task_id="t-zones",
+        pdf_path=r"C:\docs\book_scan.pdf",
+        output_path=r"C:\docs\book_scan.docx",
+        options=opts_with_zones,
+    )
+    decoded = decode_line(encode_message(req))
+    assert decoded is not None
+    decoded_opts = ConvertOptions.from_dict(decoded.payload["options"])
+    assert decoded_opts == opts_with_zones
+    assert decoded_opts.zones == zones
+    assert decoded_opts.zones is not None
+    assert decoded_opts.zones.header_policy == ZoneExtractPolicy.SEPARATE
+
+    # IR backward-compatible extensions
+    from inkflow_pdf.engine.ir import HeaderFooterSpec, PageGeometry, PageIR
+
+    hf = HeaderFooterSpec()
+    assert hf.odd_even_different is False
+    assert hf.different_first_page is False
+    assert hf.page_num_start is None
+    assert hf.has_header_rule is False
+    assert hf.even_header_left == ""
+    page_ir = PageIR(page_index=0, geometry=PageGeometry(page_index=0))
+    assert page_ir.has_page_header is True
+
+    # UI contract extensions
+    from inkflow_pdf.ui.contracts import (
+        ICON_NAMES,
+        PREVIEW_KIND_MAX_EDGE,
+        PREVIEW_MAX_EDGE_SILHOUETTE,
+        PreviewKind,
+        QueueItemState,
+    )
+
+    assert ICON_NAMES[-1] == "crop"
+    assert PreviewKind.SILHOUETTE.value == "silhouette"
+    assert PREVIEW_MAX_EDGE_SILHOUETTE == 800
+    assert PREVIEW_KIND_MAX_EDGE[PreviewKind.SILHOUETTE] == 800
+
+    global_opts = ConvertOptions()
+    item_disabled = QueueItemState(
+        item_id="i-off",
+        file_path="C:/a.pdf",
+        zones=RecognitionZones(enabled=False),
+    )
+    spec_off = item_disabled.to_task_spec(global_opts)
+    assert spec_off.options is not None
+    assert spec_off.options.zones is None
+
+    item_enabled = QueueItemState(
+        item_id="i-on",
+        file_path="C:/b.pdf",
+        zones=zones,
+    )
+    spec_on = item_enabled.to_task_spec(global_opts)
+    assert spec_on.options is not None
+    assert spec_on.options.zones == zones
+    assert spec_on.options.zones is not zones
+    assert global_opts.zones is None
+
 
 
 

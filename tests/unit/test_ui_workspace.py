@@ -1702,3 +1702,255 @@ def test_v13_minimal_copy_compliance_and_ocr_hub_options_passthrough(
     finally:
         wb.close()
         svc.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 11. V1.5.0 Minimal Custom Recognition Zones, 3-Zone Canvas, Broadcast & Zero-Clipping
+# ---------------------------------------------------------------------------
+
+
+def test_v15_zone_canvas_drag_pills_snap_anti_overlap_and_zero_native_handles(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from inkflow_pdf.core.models import RecognitionZones, ZoneExtractPolicy, ZoneRect
+
+    pdf = _create_pdf(tmp_path / "v15_zones.pdf", num_pages=6)
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+
+    try:
+        toasts: list[tuple[str, str]] = []
+        wb.toast_requested.connect(lambda msg, tone: toasts.append((msg, tone)))
+
+        ids = wb.add_files([str(pdf)])
+        wb.update_item_preflight(
+            ids[0],
+            FilePreflight(file_path=str(pdf), page_count=6, doc_kind=DocKind.NATIVE),
+        )
+        _pump(30)
+
+        # ConfigPanel "crop" icon button next to HeaderFooterCombo jumps to Preview + Zone Edit Mode
+        wb.config_panel.advanced_section.set_expanded(True, emit=True)
+        wb.config_panel.open_zones_button.click()
+        _pump(35)
+
+        pp = wb.preview_panel
+        assert wb.current_right_tab() == "preview"
+        assert pp.current_subtab == "pages"
+        assert pp.is_zone_edit_mode() is True
+        assert pp.zone_bar.isVisible() is True
+        assert pp.zone_bar.height() == 28
+
+        canvas = pp.zone_canvas
+        # Zero child widgets / zero WA_NativeWindow on pure QPainter PdfZoneCanvas
+        assert canvas.findChildren(QWidget) == []
+        assert not canvas.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+
+        # Ensure deterministic page image & initial body-only zone for interactive geometry testing
+        canvas_img = svc.render_page_sync(pdf, 0, kind=PreviewKind.CANVAS)
+        pp.inject_rendered_pages(canvas_page_index=0, canvas_image=canvas_img)
+        init_zones = RecognitionZones(
+            enabled=True,
+            body=ZoneRect(0.08, 0.14, 0.92, 0.86),
+        )
+        canvas.set_zones(init_zones)
+        _pump(25)
+
+        # Click "+ 页眉" pure-QPainter pill
+        hdr_pill = canvas.add_header_pill_rect()
+        assert not hdr_pill.isNull()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, hdr_pill.center().toPoint())
+        _pump(20)
+        item = wb.get_item(ids[0])
+        assert item is not None and item.zones is not None
+        assert item.zones.header_policy == ZoneExtractPolicy.SEPARATE
+        assert item.zones.header is not None
+
+        # Click "+ 页脚" pure-QPainter pill
+        ftr_pill = canvas.add_footer_pill_rect()
+        assert not ftr_pill.isNull()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, ftr_pill.center().toPoint())
+        _pump(20)
+        assert item.zones.footer_policy == ZoneExtractPolicy.SEPARATE
+        assert item.zones.footer is not None
+
+        # Drag body top handle upward past header.y1 -> anti-overlap must enforce >= 0.004 gap
+        top_handle = canvas.handle_rects("body")["t"].center().toPoint()
+        above_hdr = QPoint(top_handle.x(), 2)
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, top_handle)
+        QTest.mouseMove(canvas, above_hdr)
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, above_hdr)
+        _pump(20)
+        assert item.zones.body.y0 >= item.zones.header.y1 + 0.004 - 1e-4
+
+        # Drag body bottom handle downward past footer.y0 -> anti-overlap must enforce >= 0.004 gap
+        bot_handle = canvas.handle_rects("body")["b"].center().toPoint()
+        below_ftr = QPoint(bot_handle.x(), canvas.height() - 2)
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, bot_handle)
+        QTest.mouseMove(canvas, below_ftr)
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, below_ftr)
+        _pump(20)
+        assert item.zones.body.y1 <= item.zones.footer.y0 - 0.004 + 1e-4
+
+        # Click "页眉 ×" micro-close rect on canvas
+        assert not canvas.grab().isNull()
+        close_hdr = canvas.close_tag_rect("header")
+        assert not close_hdr.isNull()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, close_hdr.center().toPoint())
+        _pump(20)
+        assert item.zones.header_policy == ZoneExtractPolicy.IGNORE
+        assert item.zones.header is None
+
+        # Select body & keyboard nudge (Shift+Right) & Esc exits edit mode
+        body_center = canvas.zone_rect_px("body").center().toPoint()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, body_center)
+        _pump(15)
+        old_x0 = item.zones.body.x0
+        canvas.setFocus()
+        QTest.keyClick(canvas, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        _pump(15)
+        assert item.zones.body.x0 != old_x0 or item.zones.body.x1 == 1.0
+
+        # Reset button clears zones & emits "已重置" toast
+        pp._btn_zone_reset.click()
+        _pump(20)
+        assert item.zones is None
+        assert any(msg == "已重置" for msg, _ in toasts)
+
+        # Esc exits zone edit mode cleanly
+        QTest.keyClick(canvas, Qt.Key.Key_Escape)
+        _pump(15)
+        assert pp.is_zone_edit_mode() is False
+        assert pp.zone_bar.isVisible() is False
+    finally:
+        wb.close()
+        svc.shutdown()
+
+
+def test_v15_apply_zones_to_all_broadcast_isolation_and_queue_card(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from inkflow_pdf.core.models import RecognitionZones, ZoneExtractPolicy, ZoneRect
+
+    pdf_a = _create_pdf(tmp_path / "broadcast_a.pdf", num_pages=4)
+    pdf_b = _create_pdf(tmp_path / "broadcast_b.pdf", num_pages=5)
+    svc = PreviewService()
+    wb = WorkbenchPage(preview_service=svc, theme=LIGHT_TOKENS)
+    wb.resize(1144, 760)
+    wb.show()
+
+    try:
+        toasts: list[tuple[str, str]] = []
+        wb.toast_requested.connect(lambda msg, tone: toasts.append((msg, tone)))
+
+        ids = wb.add_files([str(pdf_a), str(pdf_b)])
+        wb.update_item_preflight(
+            ids[0], FilePreflight(file_path=str(pdf_a), page_count=4, doc_kind=DocKind.NATIVE)
+        )
+        wb.update_item_preflight(
+            ids[1], FilePreflight(file_path=str(pdf_b), page_count=5, doc_kind=DocKind.SCANNED)
+        )
+        _pump(30)
+
+        wb._open_zones_for_item(ids[0])
+        _pump(25)
+        pp = wb.preview_panel
+        assert pp._btn_zone_apply_all.isVisible() is True
+
+        custom = RecognitionZones(
+            enabled=True,
+            body=ZoneRect(0.08, 0.12, 0.92, 0.88),
+            header_policy=ZoneExtractPolicy.SEPARATE,
+            header=ZoneRect(0.08, 0.03, 0.92, 0.09),
+        )
+        pp.zone_canvas.set_zones(custom)
+        pp._btn_zone_apply_all.click()
+        _pump(25)
+
+        it0 = wb.get_item(ids[0])
+        it1 = wb.get_item(ids[1])
+        assert it0 is not None and it1 is not None
+        assert it0.zones is not None and it1.zones is not None
+        assert it0.zones == custom and it1.zones == custom
+        assert it0.zones is not it1.zones
+        # Mutating one does not mutate the other (deep copy isolation)
+        it0.zones.body = ZoneRect(0.15, 0.15, 0.85, 0.85)
+        assert it1.zones.body == custom.body
+        assert any(msg == "已应用到 2 个文件" for msg, _ in toasts)
+
+        # Context menu includes "识别区域"
+        menu = wb.queue_view.build_context_menu(it1)
+        act_keys = [a.data() for a in menu.actions() if a.data()]
+        assert "edit_zones" in act_keys
+        menu.close()
+
+        # Queue view paints card row 2 with "· 区域" in Light & Dark without error
+        assert not wb.queue_view.grab().isNull()
+        wb.apply_theme(DARK_TOKENS)
+        _pump(20)
+        assert not wb.queue_view.grab().isNull()
+    finally:
+        wb.close()
+        svc.shutdown()
+
+
+def test_v15_zone_edit_dual_theme_zero_clipping_1200x760_and_960x640(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from inkflow_pdf.core.config import ConfigManager
+    from inkflow_pdf.core.history import HistoryStore
+    from inkflow_pdf.core.models import RecognitionZones, ZoneRect
+
+    pdf1 = _create_pdf(tmp_path / "clip_1.pdf", num_pages=6)
+    pdf2 = _create_pdf(tmp_path / "clip_2.pdf", num_pages=4)
+    cfg_mgr = ConfigManager(tmp_path / "cfg_v15.json")
+    hist_store = HistoryStore(tmp_path / "hist_v15.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+    svc = PreviewService()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        preview_service=svc,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    try:
+        win.show()
+        wb = win.workbench_page
+        ids = wb.add_files([str(pdf1), str(pdf2)])
+        wb.update_item_preflight(
+            ids[0], FilePreflight(file_path=str(pdf1), page_count=6, doc_kind=DocKind.NATIVE)
+        )
+        wb.update_item_preflight(
+            ids[1], FilePreflight(file_path=str(pdf2), page_count=4, doc_kind=DocKind.NATIVE)
+        )
+        wb._open_zones_for_item(ids[0])
+        wb.preview_panel.zone_canvas.set_zones(
+            RecognitionZones(enabled=True, body=ZoneRect(0.08, 0.12, 0.92, 0.88))
+        )
+        _pump(30)
+
+        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(mode, force_emit=True)
+            for width, height in ((1200, 760), (960, 640)):
+                win.resize(width, height)
+                _pump(35)
+                tag = f"v15_zone_edit_{mode.value}_{width}x{height}"
+                assert wb.preview_panel.zone_bar.isVisible() is True
+                assert wb.preview_panel._btn_zone_apply_all.isVisible() is True
+                assert audit_layout_clipping(win, scene_label=tag) == []
+                _assert_no_clipped_controls(wb, tag)
+                _assert_quickbar_zero_overlap(wb, tag)
+                native_kids = [
+                    f"{type(w).__name__}({w.objectName()})"
+                    for w in win.findChildren(QWidget)
+                    if w.testAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+                ]
+                assert native_kids == [], f"[{tag}] Unexpected WA_NativeWindow: {native_kids}"
+    finally:
+        win.close()
+        win.cleanup()

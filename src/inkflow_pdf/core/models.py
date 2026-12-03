@@ -6,6 +6,7 @@ persistence round-tripping without any third-party dependency.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
@@ -195,6 +196,225 @@ def error_message_zh(code: ErrorCode | str) -> str:
     return _ERROR_MESSAGES_ZH.get(ec, "未知错误")
 
 
+def _clamp01(value: Any, default: float = 0.0) -> float:
+    """Parse float and clamp into [0.0, 1.0], falling back on non-finite inputs."""
+    if value is None:
+        return default
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.0, min(1.0, val))
+
+
+class ZoneExtractPolicy(str, Enum):
+    """Handling policy for custom header/footer recognition zones."""
+
+    IGNORE = "ignore"
+    SEPARATE = "separate"
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneRect:
+    """Normalized page region rectangle in [0.0, 1.0] top-left coordinates."""
+
+    x0: float = 0.0
+    y0: float = 0.0
+    x1: float = 1.0
+    y1: float = 1.0
+
+    def __post_init__(self) -> None:
+        min_w = 0.05
+        min_h = 0.015
+        x0 = _clamp01(self.x0, 0.0)
+        y0 = _clamp01(self.y0, 0.0)
+        x1 = _clamp01(self.x1, 1.0)
+        y1 = _clamp01(self.y1, 1.0)
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+
+        x0 = round(x0, 4)
+        y0 = round(y0, 4)
+        x1 = round(x1, 4)
+        y1 = round(y1, 4)
+
+        if round(x1 - x0, 6) < min_w:
+            if x0 + min_w <= 1.0 + 1e-9:
+                x1 = round(min(1.0, x0 + min_w), 4)
+            else:
+                x1 = 1.0
+                x0 = round(1.0 - min_w, 4)
+
+        if round(y1 - y0, 6) < min_h:
+            if y0 + min_h <= 1.0 + 1e-9:
+                y1 = round(min(1.0, y0 + min_h), 4)
+            else:
+                y1 = 1.0
+                y0 = round(1.0 - min_h, 4)
+
+        object.__setattr__(self, "x0", x0)
+        object.__setattr__(self, "y0", y0)
+        object.__setattr__(self, "x1", x1)
+        object.__setattr__(self, "y1", y1)
+
+    def mirrored_x(self) -> ZoneRect:
+        """Return horizontally mirrored rectangle for opposite-parity book pages."""
+        return ZoneRect(
+            x0=round(1.0 - self.x1, 4),
+            y0=self.y0,
+            x1=round(1.0 - self.x0, 4),
+            y1=self.y1,
+        )
+
+    def to_pt_bbox(self, w_pt: float, h_pt: float) -> tuple[float, float, float, float]:
+        """Convert normalized zone to PDF points bbox (x0, y0, x1, y1)."""
+        w = max(0.0, float(w_pt))
+        h = max(0.0, float(h_pt))
+        return (self.x0 * w, self.y0 * h, self.x1 * w, self.y1 * h)
+
+    def to_px_bbox(self, w_px: int, h_px: int) -> tuple[int, int, int, int]:
+        """Convert normalized zone to integer-safe pixel crop box (x0, y0, x1, y1)."""
+        w = int(w_px)
+        h = int(h_px)
+        if w <= 0 or h <= 0:
+            return (0, 0, 0, 0)
+        px0 = max(0, min(w - 1, int(round(self.x0 * w))))
+        py0 = max(0, min(h - 1, int(round(self.y0 * h))))
+        px1 = max(px0 + 1, min(w, int(round(self.x1 * w))))
+        py1 = max(py0 + 1, min(h, int(round(self.y1 * h))))
+        return (px0, py0, px1, py1)
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "x1": float(self.x1),
+            "y1": float(self.y1),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | ZoneRect | None) -> ZoneRect:
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, Mapping):
+            return cls()
+        return cls(
+            x0=_clamp01(data.get("x0"), 0.0),
+            y0=_clamp01(data.get("y0"), 0.0),
+            x1=_clamp01(data.get("x1"), 1.0),
+            y1=_clamp01(data.get("y1"), 1.0),
+        )
+
+
+@dataclass
+class RecognitionZones:
+    """User-defined normalized recognition zones (body, optional header/footer)."""
+
+    enabled: bool = False
+    body: ZoneRect = field(default_factory=lambda: ZoneRect(0.06, 0.10, 0.94, 0.90))
+    header_policy: ZoneExtractPolicy = ZoneExtractPolicy.IGNORE
+    header: ZoneRect | None = None
+    footer_policy: ZoneExtractPolicy = ZoneExtractPolicy.IGNORE
+    footer: ZoneRect | None = None
+    mirror_even_pages: bool = False
+    anchor_page_parity: int = 0
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if isinstance(self.body, Mapping):
+            self.body = ZoneRect.from_dict(self.body)
+        elif not isinstance(self.body, ZoneRect):
+            self.body = ZoneRect(0.06, 0.10, 0.94, 0.90)
+
+        self.header_policy = _enum_from(
+            ZoneExtractPolicy, self.header_policy, ZoneExtractPolicy.IGNORE
+        )
+        if isinstance(self.header, Mapping):
+            self.header = ZoneRect.from_dict(self.header)
+        elif self.header is not None and not isinstance(self.header, ZoneRect):
+            self.header = None
+
+        self.footer_policy = _enum_from(
+            ZoneExtractPolicy, self.footer_policy, ZoneExtractPolicy.IGNORE
+        )
+        if isinstance(self.footer, Mapping):
+            self.footer = ZoneRect.from_dict(self.footer)
+        elif self.footer is not None and not isinstance(self.footer, ZoneRect):
+            self.footer = None
+
+        self.mirror_even_pages = bool(self.mirror_even_pages)
+        try:
+            self.anchor_page_parity = int(self.anchor_page_parity) % 2
+        except (TypeError, ValueError):
+            self.anchor_page_parity = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "body": self.body.to_dict(),
+            "header_policy": _enum_from(
+                ZoneExtractPolicy, self.header_policy, ZoneExtractPolicy.IGNORE
+            ).value,
+            "header": self.header.to_dict() if self.header is not None else None,
+            "footer_policy": _enum_from(
+                ZoneExtractPolicy, self.footer_policy, ZoneExtractPolicy.IGNORE
+            ).value,
+            "footer": self.footer.to_dict() if self.footer is not None else None,
+            "mirror_even_pages": bool(self.mirror_even_pages),
+            "anchor_page_parity": int(self.anchor_page_parity) % 2,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, data: Mapping[str, Any] | RecognitionZones | None
+    ) -> RecognitionZones:
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, Mapping):
+            return cls()
+        raw_body = data.get("body")
+        body = (
+            ZoneRect.from_dict(raw_body)
+            if isinstance(raw_body, (Mapping, ZoneRect))
+            else ZoneRect(0.06, 0.10, 0.94, 0.90)
+        )
+        raw_header = data.get("header")
+        header = (
+            ZoneRect.from_dict(raw_header)
+            if isinstance(raw_header, (Mapping, ZoneRect))
+            else None
+        )
+        raw_footer = data.get("footer")
+        footer = (
+            ZoneRect.from_dict(raw_footer)
+            if isinstance(raw_footer, (Mapping, ZoneRect))
+            else None
+        )
+        raw_parity = data.get("anchor_page_parity", 0)
+        try:
+            parity = int(raw_parity) % 2
+        except (TypeError, ValueError):
+            parity = 0
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            body=body,
+            header_policy=_enum_from(
+                ZoneExtractPolicy, data.get("header_policy"), ZoneExtractPolicy.IGNORE
+            ),
+            header=header,
+            footer_policy=_enum_from(
+                ZoneExtractPolicy, data.get("footer_policy"), ZoneExtractPolicy.IGNORE
+            ),
+            footer=footer,
+            mirror_even_pages=bool(data.get("mirror_even_pages", False)),
+            anchor_page_parity=parity,
+        )
+
+
 @dataclass
 class ConvertOptions:
     """Conversion parameters.
@@ -231,6 +451,7 @@ class ConvertOptions:
     cjk_font: str = ""
     body_only: bool = False
     body_only_keep_toc: bool = False
+    zones: RecognitionZones | None = None
 
     def __post_init__(self) -> None:
         self.ocr_provider = _enum_from(
@@ -239,6 +460,10 @@ class ConvertOptions:
         self.ocr_hub_url = sanitize_ocr_hub_url(self.ocr_hub_url)
         self.ocr_hub_key = "" if self.ocr_hub_key is None else str(self.ocr_hub_key)
         self.ocr_hub_model = normalize_ocr_hub_model(self.ocr_hub_model)
+        if isinstance(self.zones, Mapping):
+            self.zones = RecognitionZones.from_dict(self.zones)
+        elif self.zones is not None and not isinstance(self.zones, RecognitionZones):
+            self.zones = None
 
     def copy(self, **overrides: Any) -> ConvertOptions:
         """Return a shallow copy with optional field overrides."""
@@ -279,6 +504,7 @@ class ConvertOptions:
             "cjk_font": self.cjk_font,
             "body_only": bool(self.body_only),
             "body_only_keep_toc": bool(self.body_only_keep_toc),
+            "zones": self.zones.to_dict() if self.zones is not None else None,
         }
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -299,6 +525,13 @@ class ConvertOptions:
         hub_url = sanitize_ocr_hub_url(raw_hub_url)
         raw_hub_key = data.get("ocr_hub_key", "")
         hub_key = "" if raw_hub_key is None else str(raw_hub_key)
+        raw_zones = data.get("zones")
+        if isinstance(raw_zones, RecognitionZones):
+            zones: RecognitionZones | None = raw_zones
+        elif isinstance(raw_zones, Mapping):
+            zones = RecognitionZones.from_dict(raw_zones)
+        else:
+            zones = None
         return cls(
             mode=_enum_from(ConvertMode, data.get("mode"), ConvertMode.FLOWING),
             preset=_enum_from(PresetId, data.get("preset"), PresetId.GENERAL),
@@ -333,6 +566,7 @@ class ConvertOptions:
             cjk_font=str(data.get("cjk_font", "")),
             body_only=bool(data.get("body_only", False)),
             body_only_keep_toc=bool(data.get("body_only_keep_toc", False)),
+            zones=zones,
         )
 
 
@@ -794,7 +1028,10 @@ __all__ = [
     "PageType",
     "PresetId",
     "QueueItemStatus",
+    "RecognitionZones",
     "VALID_OCR_HUB_MODELS",
+    "ZoneExtractPolicy",
+    "ZoneRect",
     "error_message_zh",
     "normalize_ocr_hub_model",
     "sanitize_ocr_hub_url",

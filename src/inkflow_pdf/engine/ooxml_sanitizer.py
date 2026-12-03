@@ -417,6 +417,149 @@ def _append_page_number_field(p_elem: etree._Element, size_pt: float = 9.0) -> N
     p_elem.append(r_end)
 
 
+def _insert_ppr_element(
+    p_elem: etree._Element,
+    new_el: etree._Element,
+    after_tags: set[str],
+) -> None:
+    """Insert a child element into ``<w:pPr>`` respecting ECMA-376 CT_PPr schema order."""
+    ppr = p_elem.find(f"{W}pPr")
+    if ppr is None:
+        ppr = OxmlElement("w:pPr")
+        p_elem.insert(0, ppr)
+    for old in list(ppr.findall(new_el.tag)):
+        ppr.remove(old)
+    for idx, ch in enumerate(ppr):
+        if ch.tag in after_tags:
+            ppr.insert(idx, new_el)
+            return
+    ppr.append(new_el)
+
+
+def _attach_hf_right_tab(p_elem: etree._Element, printable_twips: int) -> None:
+    tabs_el = OxmlElement("w:tabs")
+    tab_el = OxmlElement("w:tab")
+    tab_el.set(qn("w:val"), "right")
+    tab_el.set(qn("w:pos"), str(max(1440, int(printable_twips))))
+    tabs_el.append(tab_el)
+    after_tabs = {
+        f"{W}suppressAutoHyphens",
+        f"{W}kinsoku",
+        f"{W}wordWrap",
+        f"{W}overflowPunct",
+        f"{W}topLinePunct",
+        f"{W}autoSpaceDE",
+        f"{W}autoSpaceDN",
+        f"{W}bidi",
+        f"{W}adjustRightInd",
+        f"{W}snapToGrid",
+        f"{W}spacing",
+        f"{W}ind",
+        f"{W}contextualSpacing",
+        f"{W}mirrorIndents",
+        f"{W}suppressOverlap",
+        f"{W}jc",
+        f"{W}textDirection",
+        f"{W}textAlignment",
+        f"{W}textboxTightWrap",
+        f"{W}outlineLvl",
+        f"{W}divId",
+        f"{W}cnfStyle",
+        f"{W}rPr",
+        f"{W}sectPr",
+        f"{W}pPrChange",
+    }
+    _insert_ppr_element(p_elem, tabs_el, after_tabs)
+
+
+def _attach_hf_bottom_border(p_elem: etree._Element) -> None:
+    pbdr = OxmlElement("w:pBdr")
+    bot = OxmlElement("w:bottom")
+    bot.set(qn("w:val"), "single")
+    bot.set(qn("w:sz"), "6")
+    bot.set(qn("w:space"), "4")
+    bot.set(qn("w:color"), "444444")
+    pbdr.append(bot)
+    after_pbdr = {
+        f"{W}shd",
+        f"{W}tabs",
+        f"{W}suppressAutoHyphens",
+        f"{W}kinsoku",
+        f"{W}wordWrap",
+        f"{W}overflowPunct",
+        f"{W}topLinePunct",
+        f"{W}autoSpaceDE",
+        f"{W}autoSpaceDN",
+        f"{W}bidi",
+        f"{W}adjustRightInd",
+        f"{W}snapToGrid",
+        f"{W}spacing",
+        f"{W}ind",
+        f"{W}contextualSpacing",
+        f"{W}mirrorIndents",
+        f"{W}suppressOverlap",
+        f"{W}jc",
+        f"{W}textDirection",
+        f"{W}textAlignment",
+        f"{W}textboxTightWrap",
+        f"{W}outlineLvl",
+        f"{W}divId",
+        f"{W}cnfStyle",
+        f"{W}rPr",
+        f"{W}sectPr",
+        f"{W}pPrChange",
+    }
+    _insert_ppr_element(p_elem, pbdr, after_pbdr)
+
+
+def _set_section_pgnum_start(section: Any, start_num: int) -> None:
+    """Set ``<w:pgNumType w:start="..."/>`` on ``section._sectPr`` in CT_SectPr order."""
+    sect_pr = section._sectPr
+    for old in list(sect_pr.findall(f"{W}pgNumType")):
+        sect_pr.remove(old)
+    pg_num = OxmlElement("w:pgNumType")
+    pg_num.set(qn("w:start"), str(max(1, int(start_num))))
+    after_tags = {
+        f"{W}cols",
+        f"{W}formProt",
+        f"{W}vAlign",
+        f"{W}noEndnote",
+        f"{W}titlePg",
+        f"{W}textDirection",
+        f"{W}bidi",
+        f"{W}rtlGutter",
+        f"{W}docGrid",
+        f"{W}printerSettings",
+        f"{W}sectPrChange",
+    }
+    for idx, ch in enumerate(sect_pr):
+        if ch.tag in after_tags:
+            sect_pr.insert(idx, pg_num)
+            return
+    sect_pr.append(pg_num)
+
+
+def _emit_hf_segment(p: Any, segment: str, *, size_pt: float = 9.0) -> bool:
+    """Emit ``segment`` replacing ``{PAGE}`` tokens with native Word ``{ PAGE }`` fields.
+
+    Returns True if a ``{ PAGE }`` field was emitted.
+    """
+    if not segment:
+        return False
+    emitted_field = False
+    parts = re.split(r"(\{PAGE\})", segment)
+    for part in parts:
+        if not part:
+            continue
+        if part == "{PAGE}":
+            _append_page_number_field(p._p, size_pt=size_pt)
+            emitted_field = True
+        else:
+            run = p.add_run(part)
+            run.font.size = Pt(size_pt)
+    return emitted_field
+
+
 def _populate_hf_container(
     container: Any,
     text: str,
@@ -425,13 +568,20 @@ def _populate_hf_container(
     include_page_field: bool,
     prefix: str = "",
     suffix: str = "",
+    left_text: str = "",
+    right_text: str = "",
+    printable_twips: int = 9026,
+    bottom_border: bool = False,
 ) -> bool:
-    """Populate a python-docx header/footer container cleanly with optional ``{ PAGE }`` field."""
+    """Populate a python-docx header/footer container cleanly with optional ``{ PAGE }`` field & tab."""
     clean_text, _ = strip_invalid_xml_chars((text or "").strip())
+    clean_left, _ = strip_invalid_xml_chars((left_text or "").strip())
+    clean_right, _ = strip_invalid_xml_chars((right_text or "").strip())
     clean_pre, _ = strip_invalid_xml_chars(prefix or "")
     clean_suf, _ = strip_invalid_xml_chars(suffix or "")
 
-    if not clean_text and not include_page_field:
+    has_tab_pair = bool(clean_left or clean_right or ("\t" in clean_text))
+    if not clean_text and not clean_left and not clean_right and not include_page_field:
         return False
 
     container.is_linked_to_previous = False
@@ -440,31 +590,59 @@ def _populate_hf_container(
         if child.tag != f"{W}pPr":
             p._p.remove(child)
 
-    p.alignment = _ALIGN_MAP.get((alignment or "center").lower(), WD_ALIGN_PARAGRAPH.CENTER)
-
     def _add_hf_run(s: str) -> None:
         if not s:
             return
         run = p.add_run(s)
         run.font.size = Pt(9.0)
 
-    if include_page_field:
-        if clean_text and not (clean_pre or clean_suf):
-            m_num = re.search(r"(.*?)(?:\b\d+\b)(.*)", clean_text)
-            if m_num:
-                _add_hf_run(m_num.group(1))
-                _append_page_number_field(p._p, size_pt=9.0)
-                _add_hf_run(m_num.group(2))
-                return True
-        if clean_text:
-            _add_hf_run(clean_text + "  ")
-        if clean_pre:
-            _add_hf_run(clean_pre)
-        _append_page_number_field(p._p, size_pt=9.0)
-        if clean_suf:
-            _add_hf_run(clean_suf)
+    if has_tab_pair:
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        _attach_hf_right_tab(p._p, printable_twips)
+        if not clean_left and not clean_right and "\t" in clean_text:
+            l_part, r_part = clean_text.split("\t", 1)
+            clean_left, clean_right = l_part.strip(), r_part.strip()
+        emitted_page = False
+        if clean_left:
+            emitted_page = _emit_hf_segment(p, clean_left, size_pt=9.0) or emitted_page
+        tab_run = p.add_run("\t")
+        tab_run.font.size = Pt(9.0)
+        if clean_right:
+            emitted_page = _emit_hf_segment(p, clean_right, size_pt=9.0) or emitted_page
+        if include_page_field and not emitted_page:
+            if clean_right:
+                _add_hf_run("  ")
+            if clean_pre:
+                _add_hf_run(clean_pre)
+            _append_page_number_field(p._p, size_pt=9.0)
+            if clean_suf:
+                _add_hf_run(clean_suf)
     else:
-        _add_hf_run(clean_text)
+        p.alignment = _ALIGN_MAP.get((alignment or "center").lower(), WD_ALIGN_PARAGRAPH.CENTER)
+        if "{PAGE}" in clean_text:
+            _emit_hf_segment(p, clean_text, size_pt=9.0)
+        elif include_page_field:
+            if clean_text and not (clean_pre or clean_suf):
+                m_num = re.search(r"(.*?)(?:\b\d+\b)(.*)", clean_text)
+                if m_num:
+                    _add_hf_run(m_num.group(1))
+                    _append_page_number_field(p._p, size_pt=9.0)
+                    _add_hf_run(m_num.group(2))
+                    if bottom_border:
+                        _attach_hf_bottom_border(p._p)
+                    return True
+            if clean_text:
+                _add_hf_run(clean_text + "  ")
+            if clean_pre:
+                _add_hf_run(clean_pre)
+            _append_page_number_field(p._p, size_pt=9.0)
+            if clean_suf:
+                _add_hf_run(clean_suf)
+        else:
+            _add_hf_run(clean_text)
+
+    if bottom_border:
+        _attach_hf_bottom_border(p._p)
 
     return True
 
@@ -514,6 +692,20 @@ def _inject_headers_footers(
     hf = _resolve_header_footer_spec(meta)
     sec0 = doc.sections[0]
 
+    if getattr(hf, "odd_even_different", False):
+        doc.settings.odd_and_even_pages_header_footer = True
+    if getattr(hf, "different_first_page", False):
+        sec0.different_first_page_header_footer = True
+    page_num_start = getattr(hf, "page_num_start", None)
+    if page_num_start is not None and int(page_num_start) >= 1:
+        _set_section_pgnum_start(sec0, int(page_num_start))
+
+    w_tw = int(sec0.page_width.twips) if sec0.page_width else 11906
+    ml_tw = int(sec0.left_margin.twips) if sec0.left_margin else 1440
+    mr_tw = int(sec0.right_margin.twips) if sec0.right_margin else 1440
+    printable_twips = max(1440, w_tw - ml_tw - mr_tw)
+    has_rule = bool(getattr(hf, "has_header_rule", False))
+
     if hf.has_header or (hf.has_page_number and hf.page_number_in_header):
         if _populate_hf_container(
             sec0.header,
@@ -522,8 +714,30 @@ def _inject_headers_footers(
             include_page_field=bool(hf.has_page_number and hf.page_number_in_header),
             prefix=hf.page_number_prefix if hf.page_number_in_header else "",
             suffix=hf.page_number_suffix if hf.page_number_in_header else "",
+            left_text=getattr(hf, "header_left", ""),
+            right_text=getattr(hf, "header_right", ""),
+            printable_twips=printable_twips,
+            bottom_border=has_rule,
         ):
             report.headers_injected += 1
+
+        if getattr(hf, "odd_even_different", False) and (
+            getattr(hf, "even_header_text", "")
+            or getattr(hf, "even_header_left", "")
+            or getattr(hf, "even_header_right", "")
+        ):
+            _populate_hf_container(
+                sec0.even_page_header,
+                getattr(hf, "even_header_text", ""),
+                hf.header_alignment,
+                include_page_field=bool(hf.has_page_number and hf.page_number_in_header),
+                prefix=hf.page_number_prefix if hf.page_number_in_header else "",
+                suffix=hf.page_number_suffix if hf.page_number_in_header else "",
+                left_text=getattr(hf, "even_header_left", ""),
+                right_text=getattr(hf, "even_header_right", ""),
+                printable_twips=printable_twips,
+                bottom_border=has_rule,
+            )
 
     if hf.has_footer or (hf.has_page_number and hf.page_number_in_footer):
         if _populate_hf_container(
@@ -533,8 +747,44 @@ def _inject_headers_footers(
             include_page_field=bool(hf.has_page_number and hf.page_number_in_footer),
             prefix=hf.page_number_prefix if hf.page_number_in_footer else "",
             suffix=hf.page_number_suffix if hf.page_number_in_footer else "",
+            left_text=getattr(hf, "footer_left", ""),
+            right_text=getattr(hf, "footer_right", ""),
+            printable_twips=printable_twips,
+            bottom_border=False,
         ):
             report.footers_injected += 1
+
+        if getattr(hf, "different_first_page", False):
+            _populate_hf_container(
+                sec0.first_page_footer,
+                hf.footer_text,
+                hf.footer_alignment,
+                include_page_field=bool(hf.has_page_number and hf.page_number_in_footer),
+                prefix=hf.page_number_prefix if hf.page_number_in_footer else "",
+                suffix=hf.page_number_suffix if hf.page_number_in_footer else "",
+                left_text=getattr(hf, "footer_left", ""),
+                right_text=getattr(hf, "footer_right", ""),
+                printable_twips=printable_twips,
+                bottom_border=False,
+            )
+
+        if getattr(hf, "odd_even_different", False) and (
+            getattr(hf, "even_footer_text", "")
+            or getattr(hf, "even_footer_left", "")
+            or getattr(hf, "even_footer_right", "")
+        ):
+            _populate_hf_container(
+                sec0.even_page_footer,
+                getattr(hf, "even_footer_text", ""),
+                hf.footer_alignment,
+                include_page_field=bool(hf.has_page_number and hf.page_number_in_footer),
+                prefix=hf.page_number_prefix if hf.page_number_in_footer else "",
+                suffix=hf.page_number_suffix if hf.page_number_in_footer else "",
+                left_text=getattr(hf, "even_footer_left", ""),
+                right_text=getattr(hf, "even_footer_right", ""),
+                printable_twips=printable_twips,
+                bottom_border=False,
+            )
 
 
 def _apply_heading_style_to_p(doc: DocxDocument, p_elem: etree._Element, level: int) -> None:
@@ -1146,7 +1396,14 @@ def _preclean_doc_xml_text_nodes(doc: DocxDocument, report: SanitizeReport) -> N
     if doc.element is not None:
         roots.append(doc.element)
     for sec in doc.sections:
-        for attr in ("header", "footer", "first_page_header", "first_page_footer"):
+        for attr in (
+            "header",
+            "footer",
+            "first_page_header",
+            "first_page_footer",
+            "even_page_header",
+            "even_page_footer",
+        ):
             hf = getattr(sec, attr, None)
             if hf is not None and getattr(hf, "_element", None) is not None:
                 roots.append(hf._element)

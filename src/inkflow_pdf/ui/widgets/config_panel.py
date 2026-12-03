@@ -46,7 +46,7 @@ from inkflow_pdf.core.presets import PRESETS, apply_preset
 from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
 from inkflow_pdf.ui.icons import get_icon, render_icon_pixmap
 from inkflow_pdf.ui.theme import get_theme_manager, resolve_theme_tokens
-from inkflow_pdf.ui.widgets.common import CollapsibleSection, SegmentedControl, StatusBadge
+from inkflow_pdf.ui.widgets.common import CollapsibleSection, IconButton, SegmentedControl, StatusBadge
 
 
 def _repolish(widget: QWidget) -> None:
@@ -296,6 +296,7 @@ class ConfigPanel(QWidget):
     after_convert_action_changed = Signal(str)
     start_clicked = Signal()
     stop_clicked = Signal()
+    open_zones_requested = Signal()
 
     def __init__(
         self,
@@ -553,6 +554,17 @@ class ConfigPanel(QWidget):
             self._hf_combo.addItem(label, hf_val)
         self._hf_combo.currentIndexChanged.connect(self._on_control_edited)
         hf_row.addWidget(self._hf_combo, 1)
+        self._btn_open_zones = IconButton(
+            "crop",
+            tooltip="识别区域",
+            icon_size=14,
+            button_size=26,
+            theme=self._tokens,
+            parent=adv_host,
+        )
+        self._btn_open_zones.setObjectName("ConfigOpenZonesBtn")
+        self._btn_open_zones.clicked.connect(self.open_zones_requested.emit)
+        hf_row.addWidget(self._btn_open_zones, 0, Qt.AlignmentFlag.AlignVCenter)
         adv_lay.addLayout(hf_row)
 
         # Checkboxes
@@ -668,6 +680,10 @@ class ConfigPanel(QWidget):
     @property
     def body_only_sub_row(self) -> QFrame:
         return self._body_only_sub_row
+
+    @property
+    def open_zones_button(self) -> IconButton:
+        return self._btn_open_zones
 
     def after_convert_action(self) -> str:
         """Return active after-convert automation action key."""
@@ -1028,6 +1044,7 @@ class ConfigPanel(QWidget):
         self._refresh_preset_styles()
         self._output_seg.apply_theme(t)
         self._advanced_section.apply_theme(t)
+        self._btn_open_zones.apply_theme(t)
         self._btn_browse_dir.setIcon(
             get_icon("folder-open", 13, t.icon_default, theme=t)
         )

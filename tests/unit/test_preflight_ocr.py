@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import io
@@ -3178,6 +3179,865 @@ def test_v14_ocr_hub_v05_orientation_unrotate_skew_guard_and_converters(tmp_path
     finally:
         srv_ex.shutdown()
         srv_ex.server_close()
+
+
+def _parse_multipart_jpeg_parts(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
+    """Parse ``multipart/form-data`` request into ``[(filename, jpeg_bytes), ...]``."""
+    m = re.search(r"boundary=([^\s;]+)", content_type or "")
+    assert m is not None, f"Missing boundary in Content-Type: {content_type!r}"
+    boundary = m.group(1).strip('"').encode("utf-8")
+    delimiter = b"--" + boundary
+    parts: list[tuple[str, bytes]] = []
+    for raw_chunk in body.split(delimiter)[1:]:
+        if raw_chunk.startswith(b"--"):
+            break
+        chunk = raw_chunk
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        hdr_blob, sep, payload = chunk.partition(b"\r\n\r\n")
+        assert sep == b"\r\n\r\n"
+        hdr_text = hdr_blob.decode("utf-8", errors="replace")
+        assert 'name="files"' in hdr_text
+        assert "Content-Type: image/jpeg" in hdr_text
+        fn_m = re.search(r'filename="([^"]+)"', hdr_text)
+        assert fn_m is not None
+        parts.append((fn_m.group(1), payload))
+    return parts
+
+
+def _start_v15_batch_mock_server(
+    *,
+    batch_status: int = 200,
+    rescue_status: int = 200,
+    delay_s: float = 0.0,
+    fail_on_batch_call: int = 0,
+):
+    """Launch a real HTTP/1.1 mock ``ocr-hub v0.5.0`` server supporting ``/v1/ocr`` & ``/v1/ocr/batch``."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hmac as _hmac
+    import json as _json
+    import secrets as _secrets
+
+    from inkflow_pdf.engine.ocr.ocr_hub import (
+        OHP_VERSION,
+        compute_handshake_proof,
+        derive_session_key,
+    )
+
+    srv_secret = _secrets.token_bytes(32)
+    state_lock = threading.Lock()
+    stats: dict[str, object] = {
+        "accept_count": 0,
+        "handshake_count": 0,
+        "batch_calls": [],
+        "rescue_calls": [],
+        "single_calls": [],
+        "active_inflight": 0,
+        "max_inflight": 0,
+        "seen_nonces": set(),
+    }
+
+    class _CountingServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def get_request(self):
+            sock, addr = super().get_request()
+            with state_lock:
+                stats["accept_count"] = int(stats["accept_count"]) + 1
+            return sock, addr
+
+    class _V15Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return None
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> bytes:
+            cl = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(cl) if cl > 0 else b""
+
+        def _verify_ohp(self, body: bytes) -> bool:
+            ticket = (self.headers.get("X-OCR-Ticket") or "").strip()
+            parts = ticket.split(".")
+            if len(parts) != 5 or parts[0] != "v1":
+                self._send_json(401, {"detail": "需协议握手认证"})
+                return False
+            _, exp_s, c_nonce, s_nonce, mac = parts
+            payload = f"v1.{exp_s}.{c_nonce}.{s_nonce}"
+            exp_mac = _hmac.new(
+                srv_secret,
+                f"{payload}|v15".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not _hmac.compare_digest(exp_mac, mac.lower()):
+                self._send_json(401, {"detail": "票据无效"})
+                return False
+            ts_hdr = (self.headers.get("X-OCR-Timestamp") or "").strip()
+            nonce_hdr = (self.headers.get("X-OCR-Nonce") or "").strip()
+            sig_hdr = (self.headers.get("X-OCR-Signature") or "").strip().lower()
+            body_hash = hashlib.sha256(body).hexdigest()
+            canonical = f"{ts_hdr}\n{nonce_hdr}\n{self.command.upper()}\n{self.path}\n{body_hash}"
+            session_key = derive_session_key(c_nonce, s_nonce)
+            exp_sig = _hmac.new(
+                session_key.encode("utf-8"),
+                canonical.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not _hmac.compare_digest(exp_sig, sig_hdr):
+                self._send_json(401, {"detail": "签名无效"})
+                return False
+            replay_key = f"{ts_hdr}:{nonce_hdr}"
+            with state_lock:
+                seen = stats["seen_nonces"]
+                assert isinstance(seen, set)
+                if replay_key in seen:
+                    self._send_json(401, {"detail": "重放攻击"})
+                    return False
+                seen.add(replay_key)
+            return True
+
+        def do_GET(self) -> None:
+            self._read_body()
+            route = self.path.split("?", 1)[0]
+            if route == "/health":
+                self._send_json(200, {"status": "ok"})
+                return
+            if route == "/v1/models":
+                self._send_json(200, {"object": "list", "version": "0.5.0", "data": [{"id": "fast"}]})
+                return
+            self._send_json(404, {"detail": "not found"})
+
+        def do_POST(self) -> None:
+            body = self._read_body()
+            route, _, query = self.path.partition("?")
+
+            if route == "/v1/handshake":
+                req_obj = _json.loads(body.decode("utf-8"))
+                c_nonce = str(req_obj["client_nonce"])
+                ts_req = int(req_obj["ts"])
+                c_name = str(req_obj.get("client") or "ocr-hub-sdk/1")
+                proof = (self.headers.get("X-OCR-Proof") or "").strip().lower()
+                if not _hmac.compare_digest(compute_handshake_proof(ts_req, c_nonce, c_name), proof):
+                    self._send_json(401, {"detail": "握手证明无效"})
+                    return
+                s_nonce = _secrets.token_hex(16)
+                exp = ts_req + 600
+                payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
+                mac = _hmac.new(srv_secret, f"{payload}|v15".encode("utf-8"), hashlib.sha256).hexdigest()
+                with state_lock:
+                    stats["handshake_count"] = int(stats["handshake_count"]) + 1
+                self._send_json(
+                    200,
+                    {
+                        "protocol": OHP_VERSION,
+                        "ticket": f"{payload}.{mac}",
+                        "server_nonce": s_nonce,
+                        "server_time": ts_req,
+                        "expires_in": 600,
+                    },
+                )
+                return
+
+            if not self._verify_ohp(body):
+                return
+
+            if route == "/v1/ocr":
+                with Image.open(io.BytesIO(body)) as im:
+                    w_px, h_px = im.size
+                with state_lock:
+                    single_calls = stats["single_calls"]
+                    assert isinstance(single_calls, list)
+                    idx = len(single_calls)
+                    single_calls.append({"query": query, "size": (w_px, h_px)})
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                if "model=fast" in query and rescue_status != 0:
+                    # Include 1 low-conf candidate + 1 high-conf line + 1 out-of-range line
+                    lines = [
+                        {
+                            "text": "低置信识别待补救",
+                            "score": 0.58,
+                            "box": [[40, 40], [360, 40], [360, 76], [40, 76]],
+                        },
+                        {
+                            "text": "高置信正常正文行",
+                            "score": 0.96,
+                            "box": [[40, 100], [360, 100], [360, 136], [40, 136]],
+                        },
+                        {
+                            "text": "极低置信跳过",
+                            "score": 0.30,
+                            "box": [[40, 160], [280, 160], [280, 196], [40, 196]],
+                        },
+                    ]
+                else:
+                    lines = [
+                        {
+                            "text": f"单图识别结果_{w_px}",
+                            "score": 0.95,
+                            "box": [[20, 20], [320, 20], [320, 56], [20, 56]],
+                        }
+                    ]
+                self._send_json(200, {"lines": lines, "meta": {"width": w_px, "height": h_px}})
+                return
+
+            if route == "/v1/ocr/batch":
+                ctype = str(self.headers.get("Content-Type") or "")
+                parts = _parse_multipart_jpeg_parts(ctype, body)
+                sizes: list[tuple[int, int]] = []
+                for _, jpg_bytes in parts:
+                    assert jpg_bytes[:3] == b"\xff\xd8\xff", "Expected raw binary JPEG payload"
+                    with Image.open(io.BytesIO(jpg_bytes)) as im:
+                        sizes.append(im.size)
+
+                is_rescue = "model=accurate" in query and "preprocess=false" in query
+                if is_rescue:
+                    with state_lock:
+                        rescue_calls = stats["rescue_calls"]
+                        assert isinstance(rescue_calls, list)
+                        rescue_calls.append({"query": query, "sizes": sizes})
+                    if rescue_status != 200:
+                        self._send_json(rescue_status, {"detail": "rescue limited"})
+                        return
+                    items = [
+                        {
+                            "index": i,
+                            "filename": f"rescue_{i}.jpg",
+                            "ok": True,
+                            "result": {
+                                "text": "高精度补救后正文行",
+                                "lines": [
+                                    {
+                                        "text": "高精度补救后正文行",
+                                        "score": 0.94,
+                                        "box": [[4, 4], [max(20, sw - 4), 4], [max(20, sw - 4), max(20, sh - 4)], [4, max(20, sh - 4)]],
+                                    }
+                                ],
+                                "meta": {"model": "accurate", "width": sw, "height": sh},
+                            },
+                            "error": None,
+                        }
+                        for i, (sw, sh) in enumerate(sizes)
+                    ]
+                    self._send_json(200, {"items": items, "elapsed_ms": 9.5})
+                    return
+
+                with state_lock:
+                    batch_calls = stats["batch_calls"]
+                    assert isinstance(batch_calls, list)
+                    call_num = len(batch_calls) + 1
+                    batch_calls.append({"query": query, "sizes": sizes, "filenames": [fn for fn, _ in parts]})
+                    stats["active_inflight"] = int(stats["active_inflight"]) + 1
+                    stats["max_inflight"] = max(int(stats["max_inflight"]), int(stats["active_inflight"]))
+
+                try:
+                    if delay_s > 0:
+                        time.sleep(delay_s)
+                    if fail_on_batch_call and call_num >= fail_on_batch_call:
+                        import socket as _sock
+
+                        self.close_connection = True
+                        with contextlib.suppress(OSError):
+                            self.connection.shutdown(_sock.SHUT_RDWR)
+                        with contextlib.suppress(OSError):
+                            self.connection.close()
+                        return
+                    if batch_status != 200:
+                        self._send_json(batch_status, {"detail": "not implemented"})
+                        return
+                    items = [
+                        {
+                            "index": i,
+                            "filename": parts[i][0],
+                            "ok": True,
+                            "result": {
+                                "text": f"批处理图_{i}",
+                                "lines": [
+                                    {
+                                        "text": f"批处理图_{i}",
+                                        "score": 0.93,
+                                        "box": [[10, 15], [max(30, sw - 10), 15], [max(30, sw - 10), 45], [10, 45]],
+                                    }
+                                ],
+                                "meta": {"model": "fast", "width": sw, "height": sh},
+                            },
+                            "error": None,
+                        }
+                        for i, (sw, sh) in enumerate(sizes)
+                    ]
+                    self._send_json(200, {"items": items, "elapsed_ms": 18.4})
+                finally:
+                    with state_lock:
+                        stats["active_inflight"] = max(0, int(stats["active_inflight"]) - 1)
+                return
+
+            self._send_json(404, {"detail": "未找到"})
+
+    srv = _CountingServer(("127.0.0.1", 0), _V15Handler)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    return srv, stats
+
+
+def test_v15_ocr_hub_batch_multipart_concurrency_and_404_fallback() -> None:
+    """Verify binary multipart ``POST /v1/ocr/batch``, 2-slot Keep-Alive concurrency, >16 chunking, and 404 fallback."""
+    from concurrent.futures import ThreadPoolExecutor
+    from inkflow_pdf.engine.ocr import AutoFallbackOCRBackend, OCRHubBackend
+
+    # 1. Multipart batching + >16 auto-chunking + 2-slot zero-lock concurrency
+    srv, stats = _start_v15_batch_mock_server(batch_status=200, rescue_status=0, delay_s=0.06)
+    url = f"127.0.0.1:{srv.server_address[1]}"
+    try:
+        hub = OCRHubBackend(url, model="fast")
+        hub.adaptive_accurate_rescue = False
+        try:
+            imgs_18 = [Image.new("RGB", (200 + i * 2, 160), (255, 255, 255)) for i in range(18)]
+            res_18 = hub.recognize_batch(imgs_18)
+            assert len(res_18) == 18
+            assert [r.lines[0].text for r in res_18[:16]] == [f"批处理图_{i}" for i in range(16)]
+            assert [r.lines[0].text for r in res_18[16:]] == ["批处理图_0", "批处理图_1"]
+            batch_calls = stats["batch_calls"]
+            assert isinstance(batch_calls, list) and len(batch_calls) == 2
+            assert len(batch_calls[0]["sizes"]) == 16
+            assert len(batch_calls[1]["sizes"]) == 2
+            assert batch_calls[0]["filenames"][0] == "page_0.jpg"
+            assert "model=fast&preprocess=true&sort=true" in batch_calls[0]["query"]
+            assert stats["handshake_count"] == 1
+
+            # Concurrent 2-inflight batch calls share single handshake & open 2 parallel sockets
+            batch_a = [Image.new("RGB", (240, 180), (255, 255, 255)) for _ in range(3)]
+            batch_b = [Image.new("RGB", (240, 180), (255, 255, 255)) for _ in range(3)]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(hub.recognize_batch, batch_a)
+                fb = pool.submit(hub.recognize_batch, batch_b)
+                ra, rb = fa.result(), fb.result()
+            assert len(ra) == 3 and len(rb) == 3
+            assert int(stats["max_inflight"]) == 2
+            assert int(stats["accept_count"]) >= 2
+            assert stats["handshake_count"] == 1
+        finally:
+            hub.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. HTTP 404 on /v1/ocr/batch -> remembers _batch_unsupported=True and falls back to 2-worker /v1/ocr
+    srv_404, stats_404 = _start_v15_batch_mock_server(batch_status=404, rescue_status=0)
+    url_404 = f"127.0.0.1:{srv_404.server_address[1]}"
+    try:
+        hub_404 = OCRHubBackend(url_404, model="fast")
+        hub_404.adaptive_accurate_rescue = False
+        try:
+            imgs = [Image.new("RGB", (260 + i * 2, 180), (255, 255, 255)) for i in range(3)]
+            res_fb = hub_404.recognize_batch(imgs)
+            assert len(res_fb) == 3
+            assert hub_404._batch_unsupported is True
+            assert len(stats_404["batch_calls"]) == 1
+            assert len(stats_404["single_calls"]) == 3
+            assert [r.lines[0].text for r in res_fb] == ["单图识别结果_260", "单图识别结果_262", "单图识别结果_264"]
+
+            # Subsequent call goes straight to /v1/ocr without hitting /v1/ocr/batch again
+            res_fb2 = hub_404.recognize_batch(imgs[:2])
+            assert len(res_fb2) == 2
+            assert len(stats_404["batch_calls"]) == 1
+            assert len(stats_404["single_calls"]) == 5
+        finally:
+            hub_404.close()
+    finally:
+        srv_404.shutdown()
+        srv_404.server_close()
+
+    # 3. AutoFallbackOCRBackend.recognize_batch mid-run disconnect -> closes Hub & runs local enhance + fallback
+    srv_drop, _ = _start_v15_batch_mock_server(batch_status=200, rescue_status=0, fail_on_batch_call=2)
+    url_drop = f"127.0.0.1:{srv_drop.server_address[1]}"
+    local_calls: list[tuple[int, int]] = []
+
+    class _LocalFallback(NullOCRBackend):
+        needs_stroke_enhancement = True
+
+        @property
+        def name(self) -> str:
+            return "local_stub"
+
+        def is_available(self) -> bool:
+            return True
+
+        def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
+            im = image if isinstance(image, Image.Image) else Image.new("RGB", (100, 100))
+            local_calls.append(im.size)
+            return OCRPageResult(
+                lines=[OCRLine("本地兜底结果", (10.0, 10.0, 120.0, 36.0))],
+                image_width=im.size[0],
+                image_height=im.size[1],
+                backend_name=self.name,
+            )
+
+    try:
+        hub_drop = OCRHubBackend(url_drop, model="fast")
+        hub_drop.adaptive_accurate_rescue = False
+        auto_fb = AutoFallbackOCRBackend(hub_drop, fallback_factory=lambda: _LocalFallback())
+        try:
+            imgs_18 = [Image.new("RGB", (240, 180), (255, 255, 255)) for _ in range(18)]
+            out_18 = auto_fb.recognize_batch(imgs_18)
+            assert len(out_18) == 18
+            # First chunk (16 images) succeeded via Hub; remaining 2 fell back to local
+            assert out_18[0].lines[0].text == "批处理图_0"
+            assert out_18[15].lines[0].text == "批处理图_15"
+            assert out_18[16].lines[0].text == "本地兜底结果"
+            assert out_18[17].lines[0].text == "本地兜底结果"
+            assert len(local_calls) == 2
+            assert auto_fb._hub_failed is True
+            assert hub_drop._closed is True
+        finally:
+            auto_fb.close()
+    finally:
+        srv_drop.shutdown()
+        srv_drop.server_close()
+
+
+def test_v15_adaptive_accurate_rescue_and_ultra_long_short_side() -> None:
+    """Verify adaptive accurate rescue (success + silent 429 fallback) and 1200x4800 ultra-long preservation."""
+    from inkflow_pdf.engine.ocr import OCRHubBackend
+
+    # 1. Adaptive accurate rescue replaces 0.42..0.76 lines when score > old + 0.02
+    srv_ok, stats_ok = _start_v15_batch_mock_server(batch_status=200, rescue_status=200)
+    url_ok = f"127.0.0.1:{srv_ok.server_address[1]}"
+    try:
+        hub = OCRHubBackend(url_ok, model="fast")
+        try:
+            assert hub.adaptive_accurate_rescue is True
+            page_img = Image.new("RGB", (800, 1000), (255, 255, 255))
+            res = hub.recognize(page_img)
+            assert len(res.lines) == 3
+            # Line 0 (0.58) rescued -> 0.94
+            assert res.lines[0].text == "高精度补救后正文行"
+            assert res.lines[0].confidence == pytest.approx(0.94)
+            assert res.lines[0].words[0].text == "高精度补救后正文行"
+            # Line 1 (0.96) & Line 2 (0.30) untouched
+            assert res.lines[1].text == "高置信正常正文行"
+            assert res.lines[1].confidence == pytest.approx(0.96)
+            assert res.lines[2].text == "极低置信跳过"
+            assert res.lines[2].confidence == pytest.approx(0.30)
+            rescue_calls = stats_ok["rescue_calls"]
+            assert isinstance(rescue_calls, list) and len(rescue_calls) == 1
+            assert "model=accurate&preprocess=false&sort=false" in rescue_calls[0]["query"]
+            # Crop size = (360-40+8, 76-40+8) = (328, 44)
+            assert rescue_calls[0]["sizes"] == [(328, 44)]
+        finally:
+            hub.close()
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+
+    # 2. Rescue 429/error silently preserves original fast result without backoff stall
+    srv_429, _ = _start_v15_batch_mock_server(batch_status=200, rescue_status=429)
+    url_429 = f"127.0.0.1:{srv_429.server_address[1]}"
+    try:
+        hub_429 = OCRHubBackend(url_429, model="fast", backoff_schedule=(5.0, 5.0))
+        try:
+            t0 = time.perf_counter()
+            res_429 = hub_429.recognize(Image.new("RGB", (800, 1000), (255, 255, 255)))
+            assert (time.perf_counter() - t0) < 2.0
+            assert res_429.lines[0].text == "低置信识别待补救"
+            assert res_429.lines[0].confidence == pytest.approx(0.58)
+        finally:
+            hub_429.close()
+    finally:
+        srv_429.shutdown()
+        srv_429.server_close()
+
+    # 3. Ultra-long strip 1200x4800 keeps full resolution (no 3840 downscale); 2400x7200 caps short side to 1800;
+    #    normal 4800x3200 still caps at max_image_dimension=3840
+    srv_ul, stats_ul = _start_v15_batch_mock_server(batch_status=200, rescue_status=0)
+    url_ul = f"127.0.0.1:{srv_ul.server_address[1]}"
+    try:
+        hub_ul = OCRHubBackend(url_ul, model="fast")
+        hub_ul.adaptive_accurate_rescue = False
+        try:
+            r_1200 = hub_ul.recognize(Image.new("RGB", (1200, 4800), (255, 255, 255)))
+            assert r_1200.warnings == []
+            assert (r_1200.image_width, r_1200.image_height) == (1200, 4800)
+
+            r_2400 = hub_ul.recognize(Image.new("RGB", (2400, 7200), (255, 255, 255)))
+            assert (r_2400.image_width, r_2400.image_height) == (2400, 7200)
+            assert any("短边上限" in w for w in r_2400.warnings)
+
+            r_norm = hub_ul.recognize(Image.new("RGB", (4800, 3200), (255, 255, 255)))
+            assert (r_norm.image_width, r_norm.image_height) == (4800, 3200)
+
+            single_calls = stats_ul["single_calls"]
+            assert single_calls[0]["size"] == (1200, 4800)
+            assert single_calls[1]["size"] == (1800, 5400)
+            assert single_calls[2]["size"] == (3840, 2560)
+        finally:
+            hub_ul.close()
+    finally:
+        srv_ul.shutdown()
+        srv_ul.server_close()
+
+
+def test_v15_recognize_zoned_page_single_batch_blank_skip_and_coord_restore() -> None:
+    """Verify ``recognize_zoned_page`` packs non-blank zones into 1 batch, skips white header, and restores coords."""
+    from inkflow_pdf.core.models import ZoneRect
+    from inkflow_pdf.engine.ocr.base import OCRBackend
+    from inkflow_pdf.engine.ocr.scheduler import recognize_zoned_page
+
+    class _RecordingBatchOCR(OCRBackend):
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+            self.crop_dims: list[tuple[int, int]] = []
+
+        @property
+        def name(self) -> str:
+            return "rec_batch"
+
+        def is_available(self) -> bool:
+            return True
+
+        def available_languages(self) -> list[str]:
+            return ["zh-Hans"]
+
+        def unavailable_reason(self) -> str:
+            return ""
+
+        def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
+            raise AssertionError("recognize_zoned_page must call recognize_batch once, not recognize()")
+
+        def recognize_batch(self, images, lang_hint: str = "zh-Hans") -> list[OCRPageResult]:
+            self.batch_sizes.append(len(images))
+            out: list[OCRPageResult] = []
+            for idx, im in enumerate(images):
+                w, h = im.size
+                self.crop_dims.append((w, h))
+                w_box = (12.0, 8.0, 92.0, 28.0)
+                out.append(
+                    OCRPageResult(
+                        lines=[
+                            OCRLine(
+                                text=f"zone_{idx}",
+                                bbox=w_box,
+                                words=[OCRWord(text=f"zone_{idx}", bbox=w_box, confidence=0.95)],
+                                confidence=0.95,
+                            )
+                        ],
+                        image_width=w,
+                        image_height=h,
+                        backend_name=self.name,
+                    )
+                )
+            return out
+
+    W, H = 1000, 1200
+    body_rect = ZoneRect(0.10, 0.15, 0.90, 0.85)    # (100, 180, 900, 1020)
+    header_rect = ZoneRect(0.10, 0.02, 0.90, 0.10)  # (100, 24, 900, 120)
+    footer_rect = ZoneRect(0.10, 0.90, 0.90, 0.96)  # (100, 1080, 900, 1152)
+
+    # Case 1: Pure white header -> skipped! Only [body, footer] sent in 1 recognize_batch call
+    img_blank_hdr = Image.new("RGB", (W, H), (255, 255, 255))
+    d1 = ImageDraw.Draw(img_blank_hdr)
+    d1.rectangle([150, 220, 450, 260], fill=(15, 15, 15))     # body ink
+    d1.rectangle([450, 1100, 520, 1130], fill=(15, 15, 15))   # footer ink
+
+    ocr1 = _RecordingBatchOCR()
+    body_r1, hdr_r1, ftr_r1 = recognize_zoned_page(
+        ocr1,
+        img_blank_hdr,
+        body_rect,
+        header_rect,
+        footer_rect,
+    )
+    assert ocr1.batch_sizes == [2]
+    assert ocr1.crop_dims == [(800, 840), (800, 72)]
+    assert (body_r1.image_width, body_r1.image_height) == (W, H)
+    assert body_r1.lines[0].bbox == pytest.approx((112.0, 188.0, 192.0, 208.0))
+    assert body_r1.lines[0].words[0].bbox == pytest.approx((112.0, 188.0, 192.0, 208.0))
+    assert hdr_r1 is not None and hdr_r1.lines == []
+    assert (hdr_r1.image_width, hdr_r1.image_height) == (W, H)
+    assert ftr_r1 is not None and len(ftr_r1.lines) == 1
+    assert (ftr_r1.image_width, ftr_r1.image_height) == (W, H)
+    assert ftr_r1.lines[0].bbox == pytest.approx((112.0, 1088.0, 192.0, 1108.0))
+
+    # Case 2: All 3 zones non-blank -> packed into 1 recognize_batch([body, header, footer])
+    img_all = img_blank_hdr.copy()
+    ImageDraw.Draw(img_all).rectangle([150, 40, 450, 75], fill=(15, 15, 15))  # header ink
+    ocr2 = _RecordingBatchOCR()
+    body_r2, hdr_r2, ftr_r2 = recognize_zoned_page(ocr2, img_all, body_rect, header_rect, footer_rect)
+    assert ocr2.batch_sizes == [3]
+    assert hdr_r2 is not None and len(hdr_r2.lines) == 1
+    assert hdr_r2.lines[0].bbox == pytest.approx((112.0, 32.0, 192.0, 52.0))
+    assert hdr_r2.lines[0].words[0].bbox == pytest.approx((112.0, 32.0, 192.0, 52.0))
+    assert (hdr_r2.image_width, hdr_r2.image_height) == (W, H)
+
+
+def test_v15_prefetch_scheduler_out_of_order_batches_and_cancel() -> None:
+    """Verify ``OCRPagePrefetchScheduler`` strict 0..N-1 ordering under out-of-order batch completion and cancel."""
+    from inkflow_pdf.core.models import ZoneRect
+    from inkflow_pdf.engine.ocr.base import OCRBackend
+    from inkflow_pdf.engine.ocr.scheduler import OCRPagePrefetchScheduler, ZonedOCRTaskSpec
+
+    batch_lock = threading.Lock()
+    batch_log: list[int] = []
+    batch_release_first = threading.Event()
+
+    class _OutOfOrderOCR(OCRBackend):
+        @property
+        def name(self) -> str:
+            return "ooo_batch"
+
+        def is_available(self) -> bool:
+            return True
+
+        def available_languages(self) -> list[str]:
+            return ["zh-Hans"]
+
+        def unavailable_reason(self) -> str:
+            return ""
+
+        def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
+            raise AssertionError("Should use recognize_batch")
+
+        def recognize_batch(self, images, lang_hint: str = "zh-Hans") -> list[OCRPageResult]:
+            with batch_lock:
+                call_idx = len(batch_log)
+                batch_log.append(len(images))
+            # Force batch 0 (pages 0,1) to finish AFTER batch 1 (pages 2,3,4,5)
+            if call_idx == 0:
+                batch_release_first.wait(timeout=2.0)
+            elif call_idx == 1:
+                time.sleep(0.02)
+                batch_release_first.set()
+
+            results: list[OCRPageResult] = []
+            for im in images:
+                w, h = im.size
+                # Encode page marker via red channel intensity written into image
+                marker = int(im.getpixel((5, 5))[0])
+                results.append(
+                    OCRPageResult(
+                        lines=[OCRLine(f"p{marker}", (5.0, 5.0, 50.0, 25.0))],
+                        image_width=w,
+                        image_height=h,
+                        backend_name=self.name,
+                    )
+                )
+            return results
+
+    def _make_factory(idx: int):
+        def _build() -> ZonedOCRTaskSpec:
+            im = Image.new("RGB", (400, 500), (idx, 200, 200))
+            return ZonedOCRTaskSpec(
+                page_index=idx,
+                image=im,
+                body_rect=ZoneRect(0.1, 0.1, 0.9, 0.9),
+            )
+
+        return _build
+
+    # 6 pages: first batch = min(2, 6) = 2 pages, second batch = 4 pages
+    scheduler = OCRPagePrefetchScheduler(
+        _OutOfOrderOCR(),
+        [_make_factory(i) for i in range(6)],
+        max_prepare_workers=2,
+        max_inflight_batches=2,
+        batch_page_size=4,
+    )
+    outputs = list(scheduler.iter_results())
+    assert batch_log == [2, 4]
+    assert [o.page_index for o in outputs] == [0, 1, 2, 3, 4, 5]
+    assert [o.body_result.lines[0].text for o in outputs] == [f"p{i}" for i in range(6)]
+    for o in outputs:
+        assert o.error is None
+        assert (o.body_result.image_width, o.body_result.image_height) == (400, 500)
+        # Offset (40, 50) restored from ZoneRect(0.1, 0.1, 0.9, 0.9) on 400x500
+        assert o.body_result.lines[0].bbox == pytest.approx((45.0, 55.0, 90.0, 75.0))
+
+    # Cooperative cancellation aborts quickly and skips remaining factories
+    cancel_ev = threading.Event()
+    prepared_indices: list[int] = []
+    prep_lock = threading.Lock()
+
+    class _SlowBatchOCR(_OutOfOrderOCR):
+        def recognize_batch(self, images, lang_hint: str = "zh-Hans") -> list[OCRPageResult]:
+            time.sleep(0.08)
+            return [
+                OCRPageResult(lines=[], image_width=im.size[0], image_height=im.size[1])
+                for im in images
+            ]
+
+    def _tracked_factory(idx: int):
+        def _build() -> ZonedOCRTaskSpec:
+            with prep_lock:
+                prepared_indices.append(idx)
+            if idx >= 1:
+                time.sleep(0.05)
+            return ZonedOCRTaskSpec(
+                page_index=idx,
+                image=Image.new("RGB", (200, 200), (255, 255, 255)),
+                body_rect=ZoneRect(0.1, 0.1, 0.9, 0.9),
+            )
+
+        return _build
+
+    cancel_sched = OCRPagePrefetchScheduler(
+        _SlowBatchOCR(),
+        [_tracked_factory(i) for i in range(40)],
+        cancel_event=cancel_ev,
+        max_prepare_workers=2,
+        max_inflight_batches=2,
+        batch_page_size=4,
+    )
+    t_cancel0 = time.perf_counter()
+    yielded_before_cancel = []
+    for item in cancel_sched.iter_results():
+        yielded_before_cancel.append(item.page_index)
+        cancel_ev.set()
+    elapsed_cancel = time.perf_counter() - t_cancel0
+    assert elapsed_cancel < 1.0
+    assert len(yielded_before_cancel) <= 2
+    assert len(prepared_indices) < 40
+
+
+def test_v15_batch_item_index_alignment_and_nested_unwrap() -> None:
+    """Verify real ``{"items":[{"index":...,"ok":...,"result":{"lines":...}}]}`` unwrapping & index sorting."""
+    from inkflow_pdf.engine.ocr.ocr_hub import (
+        _extract_batch_results,
+        _extract_rescued_text_and_score,
+        _index_batch_items,
+        _unwrap_batch_item_payload,
+    )
+
+    real_payload = {
+        "items": [
+            {
+                "index": 1,
+                "filename": "page_1.jpg",
+                "ok": False,
+                "result": None,
+                "error": "图像解码失败",
+            },
+            {
+                "index": 0,
+                "filename": "page_0.jpg",
+                "ok": True,
+                "result": {
+                    "text": "第一页 识别 文本",
+                    "lines": [
+                        {
+                            "text": "第一页 识别 文本",
+                            "score": 0.96,
+                            "box": [[10, 20], [200, 20], [200, 50], [10, 50]],
+                        }
+                    ],
+                    "meta": {"width": 400, "height": 600},
+                },
+                "error": None,
+            },
+        ],
+        "elapsed_ms": 223.9,
+    }
+    raw_items = _extract_batch_results(real_payload)
+    assert raw_items is not None
+    aligned = _index_batch_items(raw_items, 2)
+    p0, err0 = _unwrap_batch_item_payload(aligned[0])
+    assert err0 == "" and p0 is not None
+    assert p0["lines"][0]["text"] == "第一页 识别 文本"
+    txt0, sc0 = _extract_rescued_text_and_score(aligned[0])
+    assert txt0 == "第一页识别文本"
+    assert sc0 == pytest.approx(0.96)
+
+    p1, err1 = _unwrap_batch_item_payload(aligned[1])
+    assert p1 is None and err1 == "图像解码失败"
+    assert _extract_rescued_text_and_score(aligned[1]) == ("", 0.0)
+
+
+def test_v15_narrow_band_blank_detector_preserves_single_digit_page_number() -> None:
+    """Verify ``_is_band_effectively_blank`` keeps a 1637x180 footer strip with single digit '1' while skipping dust/white."""
+    from inkflow_pdf.core.models import ZoneRect
+    from inkflow_pdf.engine.ocr.base import OCRBackend
+    from inkflow_pdf.engine.ocr.scheduler import _is_band_effectively_blank, recognize_zoned_page
+
+    # 1. Pure white -> blank
+    strip_white = Image.new("RGB", (1637, 180), (255, 255, 255))
+    assert _is_band_effectively_blank(strip_white) is True
+
+    # 2. Scattered 1px dust specks -> blank
+    strip_dust = Image.new("RGB", (1637, 180), (255, 255, 255))
+    dd = ImageDraw.Draw(strip_dust)
+    for k in range(25):
+        dd.point((100 + k * 55, 45 + (k % 7) * 12), fill=(25, 25, 25))
+    assert _is_band_effectively_blank(strip_dust) is True
+
+    # 3. Faint low-contrast smudge -> blank
+    strip_faint = Image.new("RGB", (1637, 180), (255, 255, 255))
+    ImageDraw.Draw(strip_faint).rectangle([600, 50, 950, 120], fill=(232, 232, 232))
+    assert _is_band_effectively_blank(strip_faint) is True
+
+    # 4. Single digit '1' centered in 1637x180 footer strip -> NOT blank, sent to OCR
+    strip_digit = Image.new("RGB", (1637, 180), (255, 255, 255))
+    ImageDraw.Draw(strip_digit).text((810, 72), "1", fill=(20, 20, 20), font=_load_pil_cjk_font(26))
+    assert _is_band_effectively_blank(strip_digit) is False
+
+    # End-to-end recognize_zoned_page with 1818x2573 page (220 DPI A4) & footer ZoneRect(0.05, 0.90, 0.95, 0.97)
+    full_page = Image.new("RGB", (1818, 2573), (255, 255, 255))
+    pd = ImageDraw.Draw(full_page)
+    pd.text((220, 420), "正文第一段", fill=(20, 20, 20), font=_load_pil_cjk_font(32))
+    pd.text((900, 2400), "1", fill=(20, 20, 20), font=_load_pil_cjk_font(26))
+
+    seen_crops: list[tuple[int, int]] = []
+
+    class _StubOCR(OCRBackend):
+        @property
+        def name(self) -> str:
+            return "stub"
+
+        def is_available(self) -> bool:
+            return True
+
+        def available_languages(self) -> list[str]:
+            return ["zh-Hans"]
+
+        def unavailable_reason(self) -> str:
+            return ""
+
+        def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
+            raise AssertionError("Should call recognize_batch")
+
+        def recognize_batch(self, images, lang_hint: str = "zh-Hans") -> list[OCRPageResult]:
+            for im in images:
+                seen_crops.append(im.size)
+            return [
+                OCRPageResult(
+                    lines=[OCRLine("1" if i == 1 else "正文第一段", (10.0, 10.0, 40.0, 36.0))],
+                    image_width=im.size[0],
+                    image_height=im.size[1],
+                )
+                for i, im in enumerate(images)
+            ]
+
+    body_res, hdr_res, ftr_res = recognize_zoned_page(
+        _StubOCR(),
+        full_page,
+        ZoneRect(0.06, 0.10, 0.94, 0.88),
+        ZoneRect(0.05, 0.03, 0.95, 0.09),
+        ZoneRect(0.05, 0.90, 0.95, 0.97),
+    )
+    assert len(seen_crops) == 2
+    assert hdr_res is not None and hdr_res.lines == []
+    assert ftr_res is not None and len(ftr_res.lines) == 1 and ftr_res.lines[0].text == "1"
+    assert body_res.lines[0].text == "正文第一段"
+
+
+
 
 
 

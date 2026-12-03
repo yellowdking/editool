@@ -24,6 +24,7 @@ Two integrated sub-views switched via a top ``SegmentedControl``:
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -32,6 +33,7 @@ from PySide6.QtCore import (
     QEvent,
     QModelIndex,
     QPoint,
+    QPointF,
     QRect,
     QRectF,
     QSize,
@@ -49,6 +51,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPaintEvent,
     QPen,
     QPixmap,
     QWheelEvent,
@@ -83,6 +86,9 @@ from inkflow_pdf.core.models import (
     PageType,
     PresetId,
     QueueItemStatus,
+    RecognitionZones,
+    ZoneExtractPolicy,
+    ZoneRect,
     error_message_zh,
 )
 from inkflow_pdf.core.page_range import PageRangeError, format_page_range, parse_page_range
@@ -307,18 +313,26 @@ class PageThumbDelegate(QStyledItemDelegate):
 
         if isinstance(pm, QPixmap) and not pm.isNull():
             inner = thumb_box.adjusted(1, 1, -1, -1)
+            dpr = max(1.0, float(painter.device().devicePixelRatioF()) if painter.device() is not None else 1.0)
+            phys_size = QSize(
+                max(1, int(round(inner.width() * dpr))),
+                max(1, int(round(inner.height() * dpr))),
+            )
             scaled = pm.scaled(
-                inner.size(),
+                phys_size,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            tx = inner.left() + (inner.width() - scaled.width()) // 2
-            ty = inner.top() + (inner.height() - scaled.height()) // 2
+            scaled.setDevicePixelRatio(dpr)
+            logical_w = int(round(scaled.width() / dpr))
+            logical_h = int(round(scaled.height() / dpr))
+            tx = inner.left() + (inner.width() - logical_w) // 2
+            ty = inner.top() + (inner.height() - logical_h) // 2
             clip = QPainterPath()
             clip.addRoundedRect(QRectF(inner), 3.0, 3.0)
             painter.save()
             painter.setClipPath(clip)
-            painter.drawPixmap(tx, ty, scaled)
+            painter.drawPixmap(QRect(tx, ty, logical_w, logical_h), scaled)
             painter.restore()
             if not checked:
                 # Subtle dim scrim for excluded pages
@@ -561,6 +575,820 @@ class _MetricTile(QFrame):
 
 
 # ---------------------------------------------------------------------------
+# Pure-QPainter Zone Selection Toggle & Canvas
+# ---------------------------------------------------------------------------
+
+_ZONE_GAP: float = 0.004
+_ZONE_MIN_W: float = 0.05
+_ZONE_MIN_H: float = 0.015
+_ZONE_SNAP_EPS: float = 0.008
+_HANDLE_RADIUS: float = 3.5
+_HANDLE_HIT_PAD: float = 7.0
+_EDGE_HIT_PAD: float = 5.0
+
+_HANDLE_CURSORS: dict[str, Qt.CursorShape] = {
+    "tl": Qt.CursorShape.SizeFDiagCursor,
+    "br": Qt.CursorShape.SizeFDiagCursor,
+    "tr": Qt.CursorShape.SizeBDiagCursor,
+    "bl": Qt.CursorShape.SizeBDiagCursor,
+    "t": Qt.CursorShape.SizeVerCursor,
+    "b": Qt.CursorShape.SizeVerCursor,
+    "l": Qt.CursorShape.SizeHorCursor,
+    "r": Qt.CursorShape.SizeHorCursor,
+    "move": Qt.CursorShape.SizeAllCursor,
+}
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    if hi < lo:
+        return lo
+    return max(lo, min(hi, val))
+
+
+class _ZoneTogglePill(QPushButton):
+    """Checkable compact pill button painting a tiny accent dot when zones are active."""
+
+    def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self._has_zones = False
+        self._dot_color = QColor("#4F46E5")
+
+    def set_has_zones(self, active: bool) -> None:
+        flag = bool(active)
+        if flag != self._has_zones:
+            self._has_zones = flag
+            self.update()
+
+    def set_dot_color(self, color: QColor | str) -> None:
+        col = QColor(color)
+        if col != self._dot_color:
+            self._dot_color = col
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        if self._has_zones and not self.isChecked():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(self._dot_color))
+            painter.drawEllipse(QPointF(self.width() - 5.5, 5.5), 2.8, 2.8)
+            painter.end()
+
+
+class PdfZoneCanvas(QWidget):
+    """Pure-QPainter page & interactive 3-zone recognition overlay canvas.
+
+    Zero native child handles (no child QWidgets, no ``winId()``, no ``WA_NativeWindow``).
+    Supports DPR-scaled pixmap rendering, non-edit subtle dashed preview, and
+    edit-mode scrim mask + draggable 8-handle boxes for ``正文``, ``页眉``, ``页脚``.
+    """
+
+    zones_committed = Signal(object)
+    edit_exit_requested = Signal()
+
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        theme: Optional[ThemeTokens | ThemeMode | str] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = _current_tokens(theme)
+        self._text: str = text
+        self._display_pixmap: Optional[QPixmap] = None
+        self._zones: Optional[RecognitionZones] = None
+        self._edit_mode: bool = False
+        self._use_silhouette: bool = False
+        self._page_parity: int = 0  # 0-based page_index % 2
+        self._selected_zone: str = "body"
+        self._alignment: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignCenter
+
+        self._drag_zone: str = ""
+        self._drag_mode: str = ""  # "move" or handle key ("tl","t","tr","r","br","b","bl","l")
+        self._drag_start_pos: QPointF = QPointF()
+        self._drag_start_rect: Optional[ZoneRect] = None
+        self._drag_dirty: bool = False
+
+        self._add_header_rect: QRectF = QRectF()
+        self._add_footer_rect: QRectF = QRectF()
+        self._close_tag_rects: dict[str, QRectF] = {}
+
+        self._tag_font = get_ui_font(8.0, QFont.Weight.DemiBold)
+        self._msg_font = get_ui_font(9.0)
+
+        self.setObjectName("PdfCanvasLabel")
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.setMinimumSize(180, 140)
+
+    # ------------------------------------------------------------------
+    # QLabel-compatible text / pixmap surface API
+    # ------------------------------------------------------------------
+
+    def text(self) -> str:
+        return self._text
+
+    def setText(self, text: str) -> None:
+        self._text = str(text or "")
+        if self._text:
+            self._display_pixmap = None
+        self.update()
+
+    def pixmap(self) -> QPixmap:
+        return self._display_pixmap if self._display_pixmap is not None else QPixmap()
+
+    def setPixmap(self, pm: QPixmap) -> None:
+        if pm is None or pm.isNull():
+            self._display_pixmap = None
+        else:
+            self._display_pixmap = pm
+            self._text = ""
+        self.update()
+
+    def setAlignment(self, align: Qt.AlignmentFlag) -> None:
+        self._alignment = align
+
+    def set_display_pixmap(self, pm: QPixmap, logical_size: QSize) -> None:
+        self._display_pixmap = pm
+        self._text = ""
+        self.setFixedSize(max(1, logical_size.width()), max(1, logical_size.height()))
+        self.update()
+
+    # ------------------------------------------------------------------
+    # Zone Configuration API
+    # ------------------------------------------------------------------
+
+    def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
+        self._tokens = _current_tokens(theme)
+        self.update()
+
+    def edit_mode(self) -> bool:
+        return self._edit_mode
+
+    def set_edit_mode(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag == self._edit_mode:
+            return
+        self._edit_mode = flag
+        self._drag_zone = ""
+        self._drag_mode = ""
+        if flag and self._zones is None:
+            self._zones = RecognitionZones(enabled=True)
+        if not flag:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_use_silhouette(self, use_sil: bool) -> None:
+        self._use_silhouette = bool(use_sil)
+        self.update()
+
+    def set_page_parity(self, page_index: int) -> None:
+        self._page_parity = int(page_index) % 2
+        self.update()
+
+    def zones(self) -> Optional[RecognitionZones]:
+        return deepcopy(self._zones) if self._zones is not None else None
+
+    def set_zones(self, zones: Optional[RecognitionZones]) -> None:
+        self._zones = deepcopy(zones) if zones is not None else None
+        if self._zones is not None and self._selected_zone not in ("body", "header", "footer"):
+            self._selected_zone = "body"
+        if self._selected_zone == "header" and not self._is_header_active():
+            self._selected_zone = "body"
+        if self._selected_zone == "footer" and not self._is_footer_active():
+            self._selected_zone = "body"
+        self.update()
+
+    def _is_header_active(self) -> bool:
+        z = self._zones
+        return bool(z is not None and z.header_policy == ZoneExtractPolicy.SEPARATE and z.header is not None)
+
+    def _is_footer_active(self) -> bool:
+        z = self._zones
+        return bool(z is not None and z.footer_policy == ZoneExtractPolicy.SEPARATE and z.footer is not None)
+
+    def _should_mirror_display(self) -> bool:
+        z = self._zones
+        return bool(
+            z is not None
+            and z.mirror_even_pages
+            and not self._use_silhouette
+            and (self._page_parity != int(z.anchor_page_parity) % 2)
+        )
+
+    def _display_rect_norm(self, rect: ZoneRect) -> ZoneRect:
+        return rect.mirrored_x() if self._should_mirror_display() else rect
+
+    def _store_rect_norm(self, disp_rect: ZoneRect) -> ZoneRect:
+        return disp_rect.mirrored_x() if self._should_mirror_display() else disp_rect
+
+    def _ensure_zones_obj(self) -> RecognitionZones:
+        if self._zones is None:
+            self._zones = RecognitionZones(enabled=True)
+        return self._zones
+
+    def activate_header(self, enabled: bool, *, emit_commit: bool = True) -> None:
+        z = self._ensure_zones_obj()
+        z.enabled = True
+        if enabled:
+            if z.header is None:
+                body = z.body
+                if body.y0 < 0.06:
+                    new_by0 = min(0.075, max(body.y0, body.y1 - _ZONE_MIN_H))
+                    z.body = ZoneRect(body.x0, new_by0, body.x1, body.y1)
+                    body = z.body
+                hy1 = max(_ZONE_MIN_H + 0.008, body.y0 - _ZONE_GAP)
+                hy0 = max(0.01, hy1 - 0.055)
+                if hy1 - hy0 < _ZONE_MIN_H:
+                    hy0 = max(0.0, hy1 - _ZONE_MIN_H)
+                z.header = ZoneRect(body.x0, hy0, body.x1, hy1)
+            else:
+                if z.header.y1 > z.body.y0 - _ZONE_GAP:
+                    z.header = ZoneRect(
+                        z.header.x0,
+                        min(z.header.y0, z.body.y0 - _ZONE_GAP - _ZONE_MIN_H),
+                        z.header.x1,
+                        z.body.y0 - _ZONE_GAP,
+                    )
+            z.header_policy = ZoneExtractPolicy.SEPARATE
+            self._selected_zone = "header"
+        else:
+            z.header_policy = ZoneExtractPolicy.IGNORE
+            z.header = None
+            if self._selected_zone == "header":
+                self._selected_zone = "body"
+        self.update()
+        if emit_commit:
+            self.zones_committed.emit(deepcopy(z))
+
+    def activate_footer(self, enabled: bool, *, emit_commit: bool = True) -> None:
+        z = self._ensure_zones_obj()
+        z.enabled = True
+        if enabled:
+            if z.footer is None:
+                body = z.body
+                if body.y1 > 0.94:
+                    new_by1 = max(0.925, min(body.y1, body.y0 + _ZONE_MIN_H))
+                    z.body = ZoneRect(body.x0, body.y0, body.x1, new_by1)
+                    body = z.body
+                fy0 = min(1.0 - _ZONE_MIN_H - 0.008, body.y1 + _ZONE_GAP)
+                fy1 = min(0.99, fy0 + 0.055)
+                if fy1 - fy0 < _ZONE_MIN_H:
+                    fy1 = min(1.0, fy0 + _ZONE_MIN_H)
+                z.footer = ZoneRect(body.x0, fy0, body.x1, fy1)
+            else:
+                if z.footer.y0 < z.body.y1 + _ZONE_GAP:
+                    z.footer = ZoneRect(
+                        z.footer.x0,
+                        z.body.y1 + _ZONE_GAP,
+                        z.footer.x1,
+                        max(z.footer.y1, z.body.y1 + _ZONE_GAP + _ZONE_MIN_H),
+                    )
+            z.footer_policy = ZoneExtractPolicy.SEPARATE
+            self._selected_zone = "footer"
+        else:
+            z.footer_policy = ZoneExtractPolicy.IGNORE
+            z.footer = None
+            if self._selected_zone == "footer":
+                self._selected_zone = "body"
+        self.update()
+        if emit_commit:
+            self.zones_committed.emit(deepcopy(z))
+
+    # ------------------------------------------------------------------
+    # Pixel Geometry & Hit-Testing Helpers
+    # ------------------------------------------------------------------
+
+    def _page_rect_f(self) -> QRectF:
+        return QRectF(0.0, 0.0, float(max(1, self.width())), float(max(1, self.height())))
+
+    def _norm_to_px_rect(self, norm_rect: ZoneRect) -> QRectF:
+        pr = self._page_rect_f()
+        disp = self._display_rect_norm(norm_rect)
+        return QRectF(
+            disp.x0 * pr.width(),
+            disp.y0 * pr.height(),
+            max(1.0, (disp.x1 - disp.x0) * pr.width()),
+            max(1.0, (disp.y1 - disp.y0) * pr.height()),
+        )
+
+    def zone_rect_px(self, zone_key: str) -> QRectF:
+        """Return pixel ``QRectF`` for ``'body'``, ``'header'``, or ``'footer'``."""
+        z = self._zones
+        if z is None:
+            return QRectF()
+        if zone_key == "body":
+            return self._norm_to_px_rect(z.body)
+        if zone_key == "header" and self._is_header_active() and z.header is not None:
+            return self._norm_to_px_rect(z.header)
+        if zone_key == "footer" and self._is_footer_active() and z.footer is not None:
+            return self._norm_to_px_rect(z.footer)
+        return QRectF()
+
+    @staticmethod
+    def _handle_points(r: QRectF) -> dict[str, QPointF]:
+        cx = r.center().x()
+        cy = r.center().y()
+        return {
+            "tl": QPointF(r.left(), r.top()),
+            "t": QPointF(cx, r.top()),
+            "tr": QPointF(r.right(), r.top()),
+            "r": QPointF(r.right(), cy),
+            "br": QPointF(r.right(), r.bottom()),
+            "b": QPointF(cx, r.bottom()),
+            "bl": QPointF(r.left(), r.bottom()),
+            "l": QPointF(r.left(), cy),
+        }
+
+    def handle_rects(self, zone_key: str) -> dict[str, QRectF]:
+        """Return hit-testable 8-handle ``QRectF``s for ``zone_key``."""
+        r = self.zone_rect_px(zone_key)
+        if r.isNull():
+            return {}
+        pad = _HANDLE_HIT_PAD
+        return {
+            k: QRectF(pt.x() - pad, pt.y() - pad, pad * 2.0, pad * 2.0)
+            for k, pt in self._handle_points(r).items()
+        }
+
+    def add_header_pill_rect(self) -> QRectF:
+        if not self._edit_mode or self._is_header_active():
+            return QRectF()
+        body_px = self.zone_rect_px("body")
+        pr = self._page_rect_f()
+        pill_w, pill_h = 64.0, 22.0
+        px = max(4.0, (pr.width() - pill_w) * 0.5)
+        avail_top = max(0.0, body_px.top())
+        py = max(4.0, min(avail_top - pill_h - 3.0, (avail_top - pill_h) * 0.5))
+        return QRectF(px, py, pill_w, pill_h)
+
+    def add_footer_pill_rect(self) -> QRectF:
+        if not self._edit_mode or self._is_footer_active():
+            return QRectF()
+        body_px = self.zone_rect_px("body")
+        pr = self._page_rect_f()
+        pill_w, pill_h = 64.0, 22.0
+        px = max(4.0, (pr.width() - pill_w) * 0.5)
+        bot_start = body_px.bottom()
+        avail_bot = max(0.0, pr.height() - bot_start)
+        py = min(pr.height() - pill_h - 4.0, max(bot_start + 3.0, bot_start + (avail_bot - pill_h) * 0.5))
+        return QRectF(px, py, pill_w, pill_h)
+
+    def close_tag_rect(self, zone_key: str) -> QRectF:
+        return self._close_tag_rects.get(zone_key, QRectF())
+
+    def _zone_colors(self) -> dict[str, QColor]:
+        if self._tokens.is_dark:
+            return {
+                "body": QColor("#818CF8"),
+                "header": QColor("#2DD4BF"),
+                "footer": QColor("#FBBF24"),
+            }
+        return {
+            "body": QColor("#4F46E5"),
+            "header": QColor("#0D9488"),
+            "footer": QColor("#D97706"),
+        }
+
+    def _active_zone_order(self) -> list[str]:
+        order: list[str] = []
+        if self._selected_zone in ("header", "footer", "body"):
+            if self._selected_zone == "body" or (
+                self._selected_zone == "header" and self._is_header_active()
+            ) or (self._selected_zone == "footer" and self._is_footer_active()):
+                order.append(self._selected_zone)
+        for key in ("header", "footer", "body"):
+            if key in order:
+                continue
+            if key == "body":
+                order.append(key)
+            elif key == "header" and self._is_header_active():
+                order.append(key)
+            elif key == "footer" and self._is_footer_active():
+                order.append(key)
+        return order
+
+    def _hit_test(self, pos: QPointF) -> tuple[str, str]:
+        """Return ``(kind, target)`` for mouse hover/click at ``pos``."""
+        if not self._edit_mode or self._zones is None:
+            return "", ""
+
+        for key in ("header", "footer"):
+            cr = self._close_tag_rects.get(key)
+            if cr is not None and not cr.isNull() and cr.contains(pos):
+                return "close", key
+
+        hdr_pill = self.add_header_pill_rect()
+        if not hdr_pill.isNull() and hdr_pill.contains(pos):
+            return "add", "header"
+
+        ftr_pill = self.add_footer_pill_rect()
+        if not ftr_pill.isNull() and ftr_pill.contains(pos):
+            return "add", "footer"
+
+        order = self._active_zone_order()
+        # 1) Nearest 8 corner/edge handle within ±7px hit area
+        best_handle: Optional[tuple[float, int, str]] = None
+        for rank, zkey in enumerate(order):
+            r = self.zone_rect_px(zkey)
+            if r.isNull():
+                continue
+            for hkey, hpt in self._handle_points(r).items():
+                dx = abs(pos.x() - hpt.x())
+                dy = abs(pos.y() - hpt.y())
+                if dx <= _HANDLE_HIT_PAD and dy <= _HANDLE_HIT_PAD:
+                    dist2 = dx * dx + dy * dy
+                    cand = (dist2, rank, f"{zkey}:{hkey}")
+                    if best_handle is None or (cand[0], cand[1]) < (best_handle[0], best_handle[1]):
+                        best_handle = cand
+        if best_handle is not None:
+            return "handle", best_handle[2]
+
+        # 2) Nearest edge line within ±5px
+        best_edge: Optional[tuple[float, int, str]] = None
+        for rank, zkey in enumerate(order):
+            r = self.zone_rect_px(zkey)
+            if r.isNull():
+                continue
+            in_x = (r.left() - _EDGE_HIT_PAD) <= pos.x() <= (r.right() + _EDGE_HIT_PAD)
+            in_y = (r.top() - _EDGE_HIT_PAD) <= pos.y() <= (r.bottom() + _EDGE_HIT_PAD)
+            edge_candidates: list[tuple[float, str]] = []
+            if in_x and abs(pos.y() - r.top()) <= _EDGE_HIT_PAD:
+                edge_candidates.append((abs(pos.y() - r.top()), f"{zkey}:t"))
+            if in_x and abs(pos.y() - r.bottom()) <= _EDGE_HIT_PAD:
+                edge_candidates.append((abs(pos.y() - r.bottom()), f"{zkey}:b"))
+            if in_y and abs(pos.x() - r.left()) <= _EDGE_HIT_PAD:
+                edge_candidates.append((abs(pos.x() - r.left()), f"{zkey}:l"))
+            if in_y and abs(pos.x() - r.right()) <= _EDGE_HIT_PAD:
+                edge_candidates.append((abs(pos.x() - r.right()), f"{zkey}:r"))
+            for dist, target in edge_candidates:
+                cand = (dist, rank, target)
+                if best_edge is None or (cand[0], cand[1]) < (best_edge[0], best_edge[1]):
+                    best_edge = cand
+        if best_edge is not None:
+            return "handle", best_edge[2]
+
+        # 3) Interior move
+        for zkey in order:
+            r = self.zone_rect_px(zkey)
+            if not r.isNull() and r.contains(pos):
+                return "handle", f"{zkey}:move"
+
+        return "", ""
+
+    def _y_bounds_for_zone(self, zone_key: str) -> tuple[float, float]:
+        z = self._zones
+        if z is None:
+            return (0.0, 1.0)
+        if zone_key == "header":
+            return (0.0, max(_ZONE_MIN_H, z.body.y0 - _ZONE_GAP))
+        if zone_key == "footer":
+            return (min(1.0 - _ZONE_MIN_H, z.body.y1 + _ZONE_GAP), 1.0)
+        min_y = (z.header.y1 + _ZONE_GAP) if (self._is_header_active() and z.header is not None) else 0.0
+        max_y = (z.footer.y0 - _ZONE_GAP) if (self._is_footer_active() and z.footer is not None) else 1.0
+        return (min_y, max(min_y + _ZONE_MIN_H, max_y))
+
+    def _apply_snap_x(self, zone_key: str, x0: float, x1: float) -> tuple[float, float]:
+        z = self._zones
+        if z is None:
+            return x0, x1
+        ref_rects: list[ZoneRect] = []
+        if zone_key != "body":
+            ref_rects.append(self._display_rect_norm(z.body))
+        else:
+            if self._is_header_active() and z.header is not None:
+                ref_rects.append(self._display_rect_norm(z.header))
+            if self._is_footer_active() and z.footer is not None:
+                ref_rects.append(self._display_rect_norm(z.footer))
+        for ref in ref_rects:
+            if abs(x0 - ref.x0) <= _ZONE_SNAP_EPS:
+                x0 = ref.x0
+            if abs(x1 - ref.x1) <= _ZONE_SNAP_EPS:
+                x1 = ref.x1
+        return x0, x1
+
+    def _update_dragged_rect(self, zone_key: str, mode: str, r0: ZoneRect, dx: float, dy: float) -> ZoneRect:
+        min_y, max_y = self._y_bounds_for_zone(zone_key)
+        if mode == "move":
+            w = r0.x1 - r0.x0
+            h = min(r0.y1 - r0.y0, max(0.015, max_y - min_y))
+            nx0 = _clamp(r0.x0 + dx, 0.0, 1.0 - w)
+            ny0 = _clamp(r0.y0 + dy, min_y, max_y - h)
+            nx1 = nx0 + w
+            ny1 = ny0 + h
+            return ZoneRect(round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4))
+
+        nx0, ny0, nx1, ny1 = r0.x0, r0.y0, r0.x1, r0.y1
+        if "l" in mode:
+            nx0 = _clamp(r0.x0 + dx, 0.0, nx1 - _ZONE_MIN_W)
+        if "r" in mode:
+            nx1 = _clamp(r0.x1 + dx, nx0 + _ZONE_MIN_W, 1.0)
+        if "t" in mode:
+            ny0 = _clamp(r0.y0 + dy, min_y, ny1 - _ZONE_MIN_H)
+        if "b" in mode:
+            ny1 = _clamp(r0.y1 + dy, ny0 + _ZONE_MIN_H, max_y)
+
+        if "l" in mode or "r" in mode:
+            sx0, sx1 = self._apply_snap_x(zone_key, nx0, nx1)
+            if sx1 - sx0 >= _ZONE_MIN_W:
+                nx0, nx1 = sx0, sx1
+
+        return ZoneRect(round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4))
+
+    def _set_zone_display_rect(self, zone_key: str, disp_rect: ZoneRect) -> None:
+        z = self._ensure_zones_obj()
+        stored = self._store_rect_norm(disp_rect)
+        if zone_key == "body":
+            z.body = stored
+        elif zone_key == "header":
+            z.header = stored
+        elif zone_key == "footer":
+            z.footer = stored
+
+    # ------------------------------------------------------------------
+    # Events
+    # ------------------------------------------------------------------
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._edit_mode and self._zones is not None:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            pos = event.position()
+            kind, target = self._hit_test(pos)
+            if kind == "close":
+                if target == "header":
+                    self.activate_header(False)
+                elif target == "footer":
+                    self.activate_footer(False)
+                event.accept()
+                return
+            if kind == "add":
+                if target == "header":
+                    self.activate_header(True)
+                elif target == "footer":
+                    self.activate_footer(True)
+                event.accept()
+                return
+            if kind == "handle":
+                zkey, mode = target.split(":", 1)
+                self._selected_zone = zkey
+                raw = (
+                    self._zones.body
+                    if zkey == "body"
+                    else (self._zones.header if zkey == "header" else self._zones.footer)
+                )
+                if raw is not None:
+                    self._drag_zone = zkey
+                    self._drag_mode = mode
+                    self._drag_start_pos = pos
+                    self._drag_start_rect = self._display_rect_norm(raw)
+                    self._drag_dirty = False
+                    self.update()
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        if self._drag_zone and self._drag_start_rect is not None and self._zones is not None:
+            pr = self._page_rect_f()
+            dx = (pos.x() - self._drag_start_pos.x()) / max(1.0, pr.width())
+            dy = (pos.y() - self._drag_start_pos.y()) / max(1.0, pr.height())
+            new_disp = self._update_dragged_rect(
+                self._drag_zone, self._drag_mode, self._drag_start_rect, dx, dy
+            )
+            self._set_zone_display_rect(self._drag_zone, new_disp)
+            self._drag_dirty = True
+            self.update()
+            event.accept()
+            return
+
+        if self._edit_mode:
+            kind, target = self._hit_test(pos)
+            if kind in ("add", "close"):
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif kind == "handle":
+                _, mode = target.split(":", 1)
+                self.setCursor(_HANDLE_CURSORS.get(mode, Qt.CursorShape.ArrowCursor))
+            else:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_zone:
+            was_dirty = self._drag_dirty
+            self._drag_zone = ""
+            self._drag_mode = ""
+            self._drag_start_rect = None
+            self._drag_dirty = False
+            if was_dirty and self._zones is not None:
+                self._zones.enabled = True
+                self.zones_committed.emit(deepcopy(self._zones))
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if not self._drag_zone:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not self._edit_mode:
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.edit_exit_requested.emit()
+            event.accept()
+            return
+
+        if self._zones is not None and key in (
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+        ):
+            step = 0.01 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 0.002
+            dx = -step if key == Qt.Key.Key_Left else (step if key == Qt.Key.Key_Right else 0.0)
+            dy = -step if key == Qt.Key.Key_Up else (step if key == Qt.Key.Key_Down else 0.0)
+            zkey = self._selected_zone
+            if zkey == "header" and not self._is_header_active():
+                zkey = "body"
+            elif zkey == "footer" and not self._is_footer_active():
+                zkey = "body"
+            raw = (
+                self._zones.body
+                if zkey == "body"
+                else (self._zones.header if zkey == "header" else self._zones.footer)
+            )
+            if raw is not None:
+                disp = self._display_rect_norm(raw)
+                moved = self._update_dragged_rect(zkey, "move", disp, dx, dy)
+                self._set_zone_display_rect(zkey, moved)
+                self._zones.enabled = True
+                self.update()
+                self.zones_committed.emit(deepcopy(self._zones))
+                event.accept()
+                return
+
+        super().keyPressEvent(event)
+
+    # ------------------------------------------------------------------
+    # Pure QPainter Rendering
+    # ------------------------------------------------------------------
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        t = self._tokens
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect_f = QRectF(self.rect())
+        bg_col = QColor("#FFFFFF" if not t.is_dark else t.bg_elevated)
+        painter.fillRect(rect_f, bg_col)
+
+        if self._display_pixmap is not None and not self._display_pixmap.isNull():
+            painter.drawPixmap(self.rect(), self._display_pixmap)
+        elif self._text:
+            painter.setFont(self._msg_font)
+            painter.setPen(QColor(t.text_muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
+
+        self._close_tag_rects.clear()
+        z = self._zones
+        if z is not None:
+            colors = self._zone_colors()
+            if not self._edit_mode:
+                if z.enabled:
+                    for zkey in ("body", "header", "footer"):
+                        zr = self.zone_rect_px(zkey)
+                        if zr.isNull():
+                            continue
+                        col = QColor(colors[zkey])
+                        col.setAlpha(115)
+                        pen = QPen(col, 1.0, Qt.PenStyle.DashLine)
+                        painter.setPen(pen)
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.drawRect(zr.adjusted(0.5, 0.5, -0.5, -0.5))
+            else:
+                # Edit mode: semi-transparent outer mask leaving active zones clear
+                outer = QPainterPath()
+                outer.addRect(rect_f)
+                inner = QPainterPath()
+                body_px = self.zone_rect_px("body")
+                if not body_px.isNull():
+                    inner.addRect(body_px)
+                hdr_px = self.zone_rect_px("header")
+                if not hdr_px.isNull():
+                    inner.addRect(hdr_px)
+                ftr_px = self.zone_rect_px("footer")
+                if not ftr_px.isNull():
+                    inner.addRect(ftr_px)
+                scrim_path = outer.subtracted(inner)
+                scrim_alpha = 107 if t.is_dark else 56
+                painter.fillPath(scrim_path, QColor(0, 0, 0, scrim_alpha))
+
+                # Unactivated + 页眉 / + 页脚 dashed pills inside outer mask
+                if hdr_px.isNull():
+                    self._paint_add_pill(painter, self.add_header_pill_rect(), "+ 页眉", colors["header"])
+                if ftr_px.isNull():
+                    self._paint_add_pill(painter, self.add_footer_pill_rect(), "+ 页脚", colors["footer"])
+
+                # Active zone boxes (draw unselected first, selected on top)
+                labels = {"body": "正文", "header": "页眉", "footer": "页脚"}
+                draw_order = [k for k in ("body", "header", "footer") if k != self._selected_zone]
+                draw_order.append(self._selected_zone)
+                for zkey in draw_order:
+                    zr = self.zone_rect_px(zkey)
+                    if zr.isNull():
+                        continue
+                    self._paint_zone_box(
+                        painter,
+                        zkey,
+                        zr,
+                        colors[zkey],
+                        labels[zkey],
+                        closable=(zkey in ("header", "footer")),
+                        selected=(zkey == self._selected_zone),
+                    )
+
+        # Crisp 1px outer frame border
+        painter.setPen(QPen(QColor(t.border), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect_f.adjusted(0.5, 0.5, -0.5, -0.5))
+        painter.end()
+
+    def _paint_add_pill(self, painter: QPainter, pill_rect: QRectF, text: str, color: QColor) -> None:
+        if pill_rect.isNull():
+            return
+        t = self._tokens
+        fill = QColor(t.bg_surface)
+        fill.setAlpha(215 if not t.is_dark else 200)
+        pen = QPen(color, 1.0, Qt.PenStyle.DashLine)
+        painter.setBrush(QBrush(fill))
+        painter.setPen(pen)
+        painter.drawRoundedRect(pill_rect, 10.0, 10.0)
+        painter.setFont(self._tag_font)
+        painter.setPen(color)
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_zone_box(
+        self,
+        painter: QPainter,
+        zone_key: str,
+        rect_f: QRectF,
+        color: QColor,
+        label: str,
+        *,
+        closable: bool,
+        selected: bool,
+    ) -> None:
+        t = self._tokens
+        box = rect_f.adjusted(0.75, 0.75, -0.75, -0.75)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(color, 2.0 if selected else 1.5))
+        painter.drawRect(box)
+
+        # 8 rounded handles
+        handle_fill = QColor("#FFFFFF" if not t.is_dark else t.bg_surface)
+        painter.setBrush(QBrush(handle_fill))
+        painter.setPen(QPen(color, 1.5))
+        for pt in self._handle_points(box).values():
+            painter.drawEllipse(pt, _HANDLE_RADIUS, _HANDLE_RADIUS)
+
+        # Minimal top-left micro-tag pill
+        tag_text = f"{label} ×" if closable else label
+        painter.setFont(self._tag_font)
+        fm = QFontMetrics(self._tag_font)
+        tw = fm.horizontalAdvance(tag_text) + 12.0
+        th = 18.0
+        tx = max(2.0, min(float(self.width()) - tw - 2.0, box.left() + 4.0))
+        ty = box.top() - th - 2.0
+        if ty < 2.0:
+            ty = min(float(self.height()) - th - 2.0, box.top() + 4.0)
+        tag_rect = QRectF(tx, ty, tw, th)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(color))
+        painter.drawRoundedRect(tag_rect, 4.0, 4.0)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag_text)
+
+        if closable:
+            close_w = max(14.0, fm.horizontalAdvance("×") + 8.0)
+            self._close_tag_rects[zone_key] = QRectF(
+                tag_rect.right() - close_w,
+                tag_rect.top(),
+                close_w,
+                tag_rect.height(),
+            )
+
+
+# ---------------------------------------------------------------------------
 # Preview & Inspection Panel (Tab B)
 # ---------------------------------------------------------------------------
 
@@ -584,6 +1412,8 @@ class PreviewPanel(QWidget):
     apply_preset_requested = Signal(object)
     enable_body_only_requested = Signal()
     toast_requested = Signal(str, str)
+    zones_changed = Signal(str, object)
+    apply_zones_to_all_requested = Signal(object)
 
     def __init__(
         self,
@@ -602,12 +1432,20 @@ class PreviewPanel(QWidget):
 
         self._preview_service.page_ready.connect(self._on_preview_ready)
         self._preview_service.page_failed.connect(self._on_preview_failed)
+        self._preview_service.silhouette_ready.connect(self._on_silhouette_ready)
+        self._preview_service.silhouette_failed.connect(self._on_silhouette_failed)
 
         self._item: Optional[QueueItemState] = None
         self._active_page: int = 1  # 1-based
         self._zoom_factor: float = 1.0
         self._fit_width: bool = True
         self._raw_canvas_pixmap: Optional[QPixmap] = None
+        self._silhouette_pixmap: Optional[QPixmap] = None
+        self._pending_silhouette_req_id: str = ""
+        self._zone_edit_mode: bool = False
+        self._use_silhouette: bool = True
+        self._draft_zones: Optional[RecognitionZones] = None
+        self._queue_count: int = 1
         self._requested_thumbs: set[tuple[str, int]] = set()
         self._pending_canvas_req: Optional[tuple[str, int]] = None
         self._active_canvas_req_id: str = ""
@@ -710,14 +1548,14 @@ class PreviewPanel(QWidget):
         viewer = QWidget(host)
         v_lay = QVBoxLayout(viewer)
         v_lay.setContentsMargins(0, 0, 0, 0)
-        v_lay.setSpacing(8)
+        v_lay.setSpacing(6)
 
         # Selection toolbar
         sel_bar = QFrame(viewer)
         sel_bar.setProperty("summaryStrip", True)
         sb_lay = QHBoxLayout(sel_bar)
-        sb_lay.setContentsMargins(10, 5, 8, 5)
-        sb_lay.setSpacing(6)
+        sb_lay.setContentsMargins(8, 4, 6, 4)
+        sb_lay.setSpacing(4)
 
         self._sel_count_badge = StatusBadge("已选 0/0 页", tone="info", parent=sel_bar)
         sb_lay.addWidget(self._sel_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -736,7 +1574,76 @@ class PreviewPanel(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(handler)
             sb_lay.addWidget(btn)
+
+        sel_div = Divider(Qt.Orientation.Vertical, sel_bar)
+        sel_div.setFixedHeight(16)
+        sb_lay.addWidget(sel_div, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_zone_edit = _ZoneTogglePill("识别区域", sel_bar)
+        self._btn_zone_edit.setObjectName("ZoneEditToggleBtn")
+        self._btn_zone_edit.setCheckable(True)
+        self._btn_zone_edit.setProperty("compact", True)
+        self._btn_zone_edit.setIconSize(QSize(13, 13))
+        self._btn_zone_edit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zone_edit.toggled.connect(self._on_zone_edit_toggled)
+        sb_lay.addWidget(self._btn_zone_edit, 0, Qt.AlignmentFlag.AlignVCenter)
         v_lay.addWidget(sel_bar)
+
+        # Compact 28px zone edit bar (only visible when 识别区域 is checked)
+        self._zone_bar = QFrame(viewer)
+        self._zone_bar.setObjectName("PreviewZoneBar")
+        self._zone_bar.setProperty("summaryStrip", True)
+        self._zone_bar.setFixedHeight(28)
+        zb_lay = QHBoxLayout(self._zone_bar)
+        zb_lay.setContentsMargins(8, 2, 8, 2)
+        zb_lay.setSpacing(4)
+
+        self._btn_zone_header = QPushButton("页眉", self._zone_bar)
+        self._btn_zone_header.setObjectName("ZoneHeaderToggleBtn")
+        self._btn_zone_header.setCheckable(True)
+        self._btn_zone_header.setProperty("compact", True)
+        self._btn_zone_header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zone_header.clicked.connect(self._on_zone_header_clicked)
+        zb_lay.addWidget(self._btn_zone_header, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_zone_footer = QPushButton("页脚", self._zone_bar)
+        self._btn_zone_footer.setObjectName("ZoneFooterToggleBtn")
+        self._btn_zone_footer.setCheckable(True)
+        self._btn_zone_footer.setProperty("compact", True)
+        self._btn_zone_footer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zone_footer.clicked.connect(self._on_zone_footer_clicked)
+        zb_lay.addWidget(self._btn_zone_footer, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_zone_silhouette = QPushButton("叠影", self._zone_bar)
+        self._btn_zone_silhouette.setObjectName("ZoneSilhouetteToggleBtn")
+        self._btn_zone_silhouette.setCheckable(True)
+        self._btn_zone_silhouette.setChecked(True)
+        self._btn_zone_silhouette.setProperty("compact", True)
+        self._btn_zone_silhouette.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zone_silhouette.toggled.connect(self._on_zone_silhouette_toggled)
+        zb_lay.addWidget(self._btn_zone_silhouette, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        zb_lay.addStretch(1)
+
+        self._btn_zone_reset = QPushButton("重置", self._zone_bar)
+        self._btn_zone_reset.setObjectName("ZoneResetBtn")
+        self._btn_zone_reset.setProperty("variant", "ghost")
+        self._btn_zone_reset.setProperty("compact", True)
+        self._btn_zone_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zone_reset.clicked.connect(self._on_zone_reset_clicked)
+        zb_lay.addWidget(self._btn_zone_reset, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_zone_apply_all = QPushButton("应用全部", self._zone_bar)
+        self._btn_zone_apply_all.setObjectName("ZoneApplyAllBtn")
+        self._btn_zone_apply_all.setProperty("variant", "outline")
+        self._btn_zone_apply_all.setProperty("compact", True)
+        self._btn_zone_apply_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_zone_apply_all.clicked.connect(self._on_zone_apply_all_clicked)
+        self._btn_zone_apply_all.setVisible(False)
+        zb_lay.addWidget(self._btn_zone_apply_all, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._zone_bar.setVisible(False)
+        v_lay.addWidget(self._zone_bar)
 
         # Split area: left thumbnail QListView + right HD canvas
         split_row = QHBoxLayout()
@@ -829,11 +1736,11 @@ class PreviewPanel(QWidget):
         holder_lay.setContentsMargins(8, 8, 8, 8)
         holder_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._canvas_label = QLabel("正在渲染页面...", self._canvas_holder)
-        self._canvas_label.setObjectName("PdfCanvasLabel")
-        self._canvas_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._canvas_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        holder_lay.addWidget(self._canvas_label, 0, Qt.AlignmentFlag.AlignCenter)
+        self._canvas = PdfZoneCanvas("正在渲染页面...", theme=self._tokens, parent=self._canvas_holder)
+        self._canvas_label = self._canvas
+        self._canvas.zones_committed.connect(self._on_canvas_zones_committed)
+        self._canvas.edit_exit_requested.connect(lambda: self.set_zone_edit_mode(False))
+        holder_lay.addWidget(self._canvas, 0, Qt.AlignmentFlag.AlignCenter)
 
         self._canvas_scroll.setWidget(self._canvas_holder)
         c_lay.addWidget(self._canvas_scroll, 1)
@@ -1109,6 +2016,35 @@ class PreviewPanel(QWidget):
     def resize_debounce_timer(self) -> QTimer:
         return self._resize_debounce_timer
 
+    @property
+    def zone_canvas(self) -> PdfZoneCanvas:
+        return self._canvas
+
+    @property
+    def zone_toggle_button(self) -> _ZoneTogglePill:
+        return self._btn_zone_edit
+
+    @property
+    def zone_bar(self) -> QFrame:
+        return self._zone_bar
+
+    def is_zone_edit_mode(self) -> bool:
+        return self._zone_edit_mode
+
+    def set_queue_count(self, count: int) -> None:
+        self._queue_count = max(0, int(count))
+        self._btn_zone_apply_all.setVisible(self._queue_count > 1)
+
+    def set_zone_edit_mode(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._item is None or self._item.is_locked or self._item.status_key == "INVALID":
+            flag = False
+        if self._btn_zone_edit.isChecked() != flag:
+            self._btn_zone_edit.blockSignals(True)
+            self._btn_zone_edit.setChecked(flag)
+            self._btn_zone_edit.blockSignals(False)
+        self._apply_zone_edit_state(flag)
+
     def set_current_preset(self, preset_id: Optional[PresetId]) -> None:
         """Keep track of the active global preset in ConfigPanel."""
         self._current_preset = preset_id
@@ -1150,14 +2086,20 @@ class PreviewPanel(QWidget):
                     self._preview_service.cancel_request(self._active_canvas_req_id)
                 if self._prefetch_canvas_req_id:
                     self._preview_service.cancel_request(self._prefetch_canvas_req_id)
+                if self._pending_silhouette_req_id:
+                    self._preview_service.cancel_request(self._pending_silhouette_req_id)
             self._active_page = 1
             self._raw_canvas_pixmap = None
+            self._silhouette_pixmap = None
+            self._pending_silhouette_req_id = ""
+            self._draft_zones = None
             self._requested_thumbs.clear()
             self._pending_canvas_req = None
             self._active_canvas_req_id = ""
             self._prefetch_canvas_req_id = ""
             self._prefetch_canvas_page = -1
 
+        self._sync_item_zones_to_canvas()
         self._refresh_pages_view(keep_pixmaps=same_file)
         self._refresh_report_view()
 
@@ -1212,6 +2154,7 @@ class PreviewPanel(QWidget):
 
         self._btn_prev_page.setEnabled(clamped > 1)
         self._btn_next_page.setEnabled(clamped < self._item.page_count)
+        self._canvas.set_page_parity(clamped - 1)
         self._request_canvas_page(clamped - 1)
 
     def inject_rendered_pages(
@@ -1237,12 +2180,15 @@ class PreviewPanel(QWidget):
     def _refresh_pages_view(self, *, keep_pixmaps: bool = False) -> None:
         item = self._item
         if item is None:
+            self.set_zone_edit_mode(False)
             self._pages_state_stack.setCurrentIndex(0)
             return
         if item.is_locked:
+            self.set_zone_edit_mode(False)
             self._pages_state_stack.setCurrentIndex(1)
             return
         if item.status_key == "INVALID" or item.page_count <= 0:
+            self.set_zone_edit_mode(False)
             if item.status_key == "PREFLIGHTING":
                 self._invalid_preview.set_content(
                     title="预检中",
@@ -1277,6 +2223,8 @@ class PreviewPanel(QWidget):
         self._pages_state_stack.setCurrentIndex(3)
         self._update_selection_badge()
         self.jump_to_page(min(self._active_page, total))
+        if self._zone_edit_mode and self._use_silhouette:
+            self._request_silhouette()
 
     @staticmethod
     def _resolve_checked_pages(item: QueueItemState) -> list[int]:
@@ -1491,7 +2439,16 @@ class PreviewPanel(QWidget):
             self._canvas_label.setText(error_message or "页面渲染失败")
 
     def _apply_canvas_pixmap(self) -> None:
-        pm = self._raw_canvas_pixmap
+        pm = (
+            self._silhouette_pixmap
+            if (
+                self._zone_edit_mode
+                and self._use_silhouette
+                and self._silhouette_pixmap is not None
+                and not self._silhouette_pixmap.isNull()
+            )
+            else self._raw_canvas_pixmap
+        )
         if pm is None or pm.isNull():
             return
         vp = self._canvas_scroll.viewport()
@@ -1500,10 +2457,15 @@ class PreviewPanel(QWidget):
             target_w = avail_w
         else:
             target_w = max(120, int(round(avail_w * self._zoom_factor)))
-        scaled = pm.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
-        self._canvas_label.setText("")
-        self._canvas_label.setPixmap(scaled)
-        self._canvas_label.setFixedSize(scaled.size())
+        dpr = max(1.0, float(self._canvas.devicePixelRatioF()))
+        phys_w = max(1, int(round(target_w * dpr)))
+        scaled = pm.scaledToWidth(phys_w, Qt.TransformationMode.SmoothTransformation)
+        scaled.setDevicePixelRatio(dpr)
+        logical_size = QSize(
+            max(1, int(round(scaled.width() / dpr))),
+            max(1, int(round(scaled.height() / dpr))),
+        )
+        self._canvas.set_display_pixmap(scaled, logical_size)
 
     def _on_resize_debounced(self) -> None:
         if self._raw_canvas_pixmap is not None and self._fit_width:
@@ -1545,6 +2507,20 @@ class PreviewPanel(QWidget):
         mods = event.modifiers()
         key = event.key()
 
+        if self._zone_edit_mode:
+            if key == Qt.Key.Key_Escape:
+                self.set_zone_edit_mode(False)
+                event.accept()
+                return True
+            if key in (
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+                Qt.Key.Key_Left,
+                Qt.Key.Key_Right,
+            ) and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+                self._canvas.keyPressEvent(event)
+                return event.isAccepted()
+
         if mods & Qt.KeyboardModifier.ControlModifier:
             if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
                 self._step_zoom(0.2)
@@ -1571,6 +2547,153 @@ class PreviewPanel(QWidget):
                 return True
 
         return False
+
+    # ------------------------------------------------------------------
+    # Recognition Zones Editing & Silhouette Logic
+    # ------------------------------------------------------------------
+
+    def _active_item_zones(self) -> Optional[RecognitionZones]:
+        if self._item is not None and self._item.zones is not None:
+            return self._item.zones
+        return self._draft_zones
+
+    def _sync_item_zones_to_canvas(self) -> None:
+        item = self._item
+        has_active = bool(item is not None and item.zones is not None and getattr(item.zones, "enabled", False))
+        self._btn_zone_edit.set_has_zones(has_active)
+        self._canvas.set_zones(self._active_item_zones())
+        self._sync_zone_bar_buttons()
+
+    def _sync_zone_bar_buttons(self) -> None:
+        z = self._canvas.zones()
+        hdr_on = bool(z is not None and z.header_policy == ZoneExtractPolicy.SEPARATE and z.header is not None)
+        ftr_on = bool(z is not None and z.footer_policy == ZoneExtractPolicy.SEPARATE and z.footer is not None)
+        self._btn_zone_header.setChecked(hdr_on)
+        self._btn_zone_footer.setChecked(ftr_on)
+        self._btn_zone_silhouette.setChecked(self._use_silhouette)
+
+    def _on_zone_edit_toggled(self, checked: bool) -> None:
+        self._apply_zone_edit_state(checked)
+
+    def _apply_zone_edit_state(self, enabled: bool) -> None:
+        flag = bool(enabled) and self._item is not None and not self._item.is_locked and self._item.status_key != "INVALID"
+        self._zone_edit_mode = flag
+        self._zone_bar.setVisible(flag)
+        self._btn_zone_edit.setIcon(
+            get_icon("crop", 13, self._tokens.accent if flag else self._tokens.text_secondary, theme=self._tokens)
+        )
+        self._canvas.set_use_silhouette(self._use_silhouette)
+        self._canvas.set_edit_mode(flag)
+        if flag:
+            self._btn_zone_silhouette.blockSignals(True)
+            self._btn_zone_silhouette.setChecked(self._use_silhouette)
+            self._btn_zone_silhouette.blockSignals(False)
+            self._sync_item_zones_to_canvas()
+            if self._use_silhouette or (self._item is not None and self._item.zones is None and self._draft_zones is None):
+                self._request_silhouette()
+        else:
+            self._sync_item_zones_to_canvas()
+        self._apply_canvas_pixmap()
+
+    def _request_silhouette(self) -> None:
+        item = self._item
+        if item is None or item.is_locked or self._preview_service is None:
+            return
+        if not item.file_path or not Path(item.file_path).is_file():
+            return
+        pa = item.preflight.page_analyses if item.preflight is not None else None
+        self._pending_silhouette_req_id = self._preview_service.request_silhouette_and_suggestion(
+            item.item_id,
+            item.file_path,
+            password=item.password,
+            page_analyses=pa,
+            is_dark=self._tokens.is_dark,
+        )
+
+    def _on_silhouette_ready(
+        self,
+        req_id: str,
+        item_id: str,
+        file_path: str,
+        qimage: object,
+        suggested_zones: object,
+    ) -> None:
+        if self._item is None or self._item.item_id != item_id or self._item.file_path != file_path:
+            return
+        if self._pending_silhouette_req_id and req_id != self._pending_silhouette_req_id:
+            pass
+        if isinstance(qimage, QImage) and not qimage.isNull():
+            self._silhouette_pixmap = QPixmap.fromImage(qimage)
+        if (
+            self._item.zones is None
+            and self._draft_zones is None
+            and isinstance(suggested_zones, RecognitionZones)
+        ):
+            self._draft_zones = deepcopy(suggested_zones)
+            self._draft_zones.enabled = True
+            if self._zone_edit_mode:
+                self._canvas.set_zones(self._draft_zones)
+                self._sync_zone_bar_buttons()
+        if self._zone_edit_mode and self._use_silhouette:
+            self._apply_canvas_pixmap()
+
+    def _on_silhouette_failed(
+        self,
+        _req_id: str,
+        item_id: str,
+        _file_path: str,
+        _error_code: str,
+        _error_message: str,
+    ) -> None:
+        if self._item is not None and self._item.item_id == item_id:
+            self._pending_silhouette_req_id = ""
+
+    def _on_zone_header_clicked(self) -> None:
+        self._canvas.activate_header(self._btn_zone_header.isChecked())
+
+    def _on_zone_footer_clicked(self) -> None:
+        self._canvas.activate_footer(self._btn_zone_footer.isChecked())
+
+    def _on_zone_silhouette_toggled(self, checked: bool) -> None:
+        self._use_silhouette = bool(checked)
+        self._canvas.set_use_silhouette(self._use_silhouette)
+        if self._use_silhouette and self._silhouette_pixmap is None:
+            self._request_silhouette()
+        self._apply_canvas_pixmap()
+
+    def _on_zone_reset_clicked(self) -> None:
+        item = self._item
+        if item is None:
+            return
+        self._draft_zones = None
+        item.zones = None
+        self._btn_zone_edit.set_has_zones(False)
+        self._canvas.set_zones(RecognitionZones(enabled=True) if self._zone_edit_mode else None)
+        self._sync_zone_bar_buttons()
+        if self._zone_edit_mode:
+            self._request_silhouette()
+        self.zones_changed.emit(item.item_id, None)
+        self.toast_requested.emit("已重置", "info")
+
+    def _on_zone_apply_all_clicked(self) -> None:
+        z = self._canvas.zones()
+        if z is None:
+            return
+        committed = deepcopy(z)
+        committed.enabled = True
+        self.apply_zones_to_all_requested.emit(committed)
+
+    def _on_canvas_zones_committed(self, zones_obj: object) -> None:
+        item = self._item
+        if item is None or not isinstance(zones_obj, RecognitionZones):
+            return
+        committed = deepcopy(zones_obj)
+        committed.enabled = True
+        self._draft_zones = deepcopy(committed)
+        item.zones = deepcopy(committed)
+        self._btn_zone_edit.set_has_zones(True)
+        self._sync_zone_bar_buttons()
+        self.zones_changed.emit(item.item_id, committed)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         etype = event.type()
@@ -1955,14 +3078,63 @@ class PreviewPanel(QWidget):
             f" border: 1px solid {t.accent};"
             f"}}"
         )
-        self._canvas_label.setStyleSheet(
-            f"QLabel#PdfCanvasLabel {{"
-            f" background-color: {'#FFFFFF' if not t.is_dark else t.bg_elevated};"
-            f" border: 1px solid {t.border};"
-            f" border-radius: 4px;"
-            f" color: {t.text_muted};"
+        self._canvas.apply_theme(t)
+        self._btn_zone_edit.set_dot_color(t.accent)
+        self._btn_zone_edit.setIcon(get_icon("crop", 13, t.accent if self._btn_zone_edit.isChecked() else t.text_secondary, theme=t))
+        self._btn_zone_edit.setStyleSheet(
+            f"QPushButton#ZoneEditToggleBtn {{"
+            f" background-color: transparent;"
+            f" color: {t.text_secondary};"
+            f" border: 1px solid transparent;"
+            f" border-radius: 6px;"
+            f" padding: 2px 7px;"
+            f" min-height: 18px;"
+            f" font-size: 12px;"
+            f"}}"
+            f"QPushButton#ZoneEditToggleBtn:hover {{"
+            f" background-color: {t.bg_hover};"
+            f" color: {t.text_primary};"
+            f"}}"
+            f"QPushButton#ZoneEditToggleBtn:checked {{"
+            f" background-color: {t.accent_soft};"
+            f" color: {t.accent};"
+            f" border: 1px solid {t.accent_border};"
+            f" font-weight: 600;"
             f"}}"
         )
+        self._zone_bar.setStyleSheet(
+            f"QFrame#PreviewZoneBar QPushButton {{"
+            f" background-color: transparent;"
+            f" color: {t.text_secondary};"
+            f" border: 1px solid {t.border};"
+            f" border-radius: 6px;"
+            f" padding: 2px 8px;"
+            f" min-height: 18px;"
+            f" font-size: 12px;"
+            f"}}"
+            f"QFrame#PreviewZoneBar QPushButton:hover {{"
+            f" background-color: {t.bg_hover};"
+            f" color: {t.text_primary};"
+            f"}}"
+            f"QFrame#PreviewZoneBar QPushButton:checked {{"
+            f" background-color: {t.accent_soft};"
+            f" color: {t.accent};"
+            f" border-color: {t.accent_border};"
+            f" font-weight: 600;"
+            f"}}"
+            f"QFrame#PreviewZoneBar QPushButton#ZoneResetBtn {{"
+            f" border-color: transparent;"
+            f"}}"
+            f"QFrame#PreviewZoneBar QPushButton#ZoneApplyAllBtn {{"
+            f" border-color: {t.border_strong};"
+            f" color: {t.text_primary};"
+            f" font-weight: 600;"
+            f"}}"
+        )
+        if self._silhouette_pixmap is not None:
+            self._silhouette_pixmap = None
+            if self._zone_edit_mode and self._use_silhouette:
+                self._request_silhouette()
         self._btn_force_ocr.setIcon(get_icon("scan", 15, t.accent, theme=t))
         self._btn_rep_open.setIcon(get_icon("external-link", 13, t.cta_fg, theme=t))
         self._btn_rep_reveal.setIcon(get_icon("folder-open", 13, t.text_primary, theme=t))
@@ -1990,6 +3162,7 @@ __all__ = [
     "PageThumbDelegate",
     "PageThumbListModel",
     "PageThumbListView",
+    "PdfZoneCanvas",
     "PreviewPanel",
     "THUMB_ROW_HEIGHT",
     "THUMB_STRIP_WIDTH",

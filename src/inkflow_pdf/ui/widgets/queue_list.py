@@ -761,6 +761,8 @@ class QueueItemDelegate(QStyledItemDelegate):
             meta_parts.append("已选 0 页")
         elif item.page_range:
             meta_parts.append(f"页码 {item.page_range}")
+        if item.zones is not None and getattr(item.zones, "enabled", False):
+            meta_parts.append("区域")
 
         status = item.status_key
         extra_text = ""
@@ -911,18 +913,29 @@ class QueueItemDelegate(QStyledItemDelegate):
 
         if isinstance(thumb_pm, QPixmap) and not thumb_pm.isNull():
             inner = rect.adjusted(2, 2, -2, -2)
+            dpr = max(
+                1.0,
+                float(painter.device().devicePixelRatioF()) if painter.device() is not None else 1.0,
+            )
+            phys_size = QSize(
+                max(1, int(round(inner.width() * dpr))),
+                max(1, int(round(inner.height() * dpr))),
+            )
             scaled = thumb_pm.scaled(
-                inner.size(),
+                phys_size,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            tx = inner.left() + (inner.width() - scaled.width()) // 2
-            ty = inner.top() + (inner.height() - scaled.height()) // 2
+            scaled.setDevicePixelRatio(dpr)
+            logical_w = int(round(scaled.width() / dpr))
+            logical_h = int(round(scaled.height() / dpr))
+            tx = inner.left() + (inner.width() - logical_w) // 2
+            ty = inner.top() + (inner.height() - logical_h) // 2
             clip = QPainterPath()
             clip.addRoundedRect(QRectF(inner), 3.5, 3.5)
             painter.save()
             painter.setClipPath(clip)
-            painter.drawPixmap(tx, ty, scaled)
+            painter.drawPixmap(QRect(tx, ty, logical_w, logical_h), scaled)
             painter.restore()
         else:
             paint_icon(
@@ -1085,7 +1098,6 @@ class QueueListView(QListView):
             hotzone button is clicked (``open_word``, ``reveal``, ``report``,
             ``force_ocr``, ``unlock``, ``retry``, ``remove``, ``preview``).
     """
-
     item_selected = Signal(str)
     action_triggered = Signal(str, str)
 
@@ -1240,6 +1252,12 @@ class QueueListView(QListView):
         menu.addSeparator()
 
         _add_act("页面预览与选页", "preview", "eye", enabled=(status != "INVALID"))
+        _add_act(
+            "识别区域",
+            "edit_zones",
+            "crop",
+            enabled=(not item.is_locked and status != "INVALID"),
+        )
         _add_act(
             "查看质量体检",
             "report",

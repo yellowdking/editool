@@ -76,6 +76,20 @@ class HeaderFooterSpec:
     footer_y_limit_pt: float = 0.0
     header_bboxes_by_page: dict[int, list[BBox]] = field(default_factory=dict)
     footer_bboxes_by_page: dict[int, list[BBox]] = field(default_factory=dict)
+    even_header_text: str = ""
+    even_footer_text: str = ""
+    header_left: str = ""
+    header_right: str = ""
+    even_header_left: str = ""
+    even_header_right: str = ""
+    footer_left: str = ""
+    footer_right: str = ""
+    even_footer_left: str = ""
+    even_footer_right: str = ""
+    odd_even_different: bool = False
+    different_first_page: bool = False
+    page_num_start: int | None = None
+    has_header_rule: bool = False
 
 
 @dataclass
@@ -303,6 +317,7 @@ class PageIR:
     header_text: str = ""
     footer_text: str = ""
     footer_page_num: str = ""
+    has_page_header: bool = True
     warnings: list[str] = field(default_factory=list)
 
 

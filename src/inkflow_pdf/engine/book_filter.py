@@ -526,7 +526,26 @@ def _page_paragraphs(page: PageIR) -> list[ParagraphBlock]:
 
 
 def _detect_edge_page_number(page: PageIR) -> tuple[str | None, int | None]:
-    """Inspect top/bottom 14% short lines of a page for Roman or Arabic page numbering."""
+    """Inspect explicit header/footer text first, then top/bottom 14% short lines for page numbers."""
+    for raw_hf in (
+        getattr(page, "footer_page_num", "") or "",
+        getattr(page, "footer_text", "") or "",
+        getattr(page, "header_text", "") or "",
+    ):
+        s_hf = str(raw_hf).strip()
+        if not s_hf:
+            continue
+        # Check tab-split left/right segments first, then whole string
+        pieces = [seg.strip() for seg in s_hf.split("\t") if seg.strip()] if "\t" in s_hf else []
+        pieces.append(s_hf)
+        for piece in pieces:
+            kind, val, _ = _parse_page_num_token(piece)
+            if kind is not None and val is not None:
+                return kind, val
+
+    if getattr(page, "_zones_enabled", False):
+        return None, None
+
     paras = _page_paragraphs(page)
     if not paras:
         return None, None
@@ -1397,6 +1416,11 @@ def filter_and_refine_ocr_pages(
     if not pages:
         return [], 0
 
+    zones_enabled = bool(getattr(options, "zones", None) and options.zones.enabled)
+    if zones_enabled:
+        for p in pages:
+            setattr(p, "_zones_enabled", True)
+
     roles_by_pos = _classify_pages_pass_b(pages, meta)
     for pos, page in enumerate(pages):
         role = roles_by_pos.get(pos, BookPageRole.BODY)
@@ -1435,8 +1459,9 @@ def filter_and_refine_ocr_pages(
             continue
         kept_pages.append(page)
 
-    # Strip repeating OCR running headers/footers across kept pages
-    _strip_ocr_headers_footers(kept_pages, meta, options)
+    # Strip repeating OCR running headers/footers across kept pages (skip when custom zones already cropped body)
+    if not zones_enabled:
+        _strip_ocr_headers_footers(kept_pages, meta, options)
 
     # Merge unfinished cross-page OCR prose paragraphs & keep page-bottom footnotes deferred
     _merge_ocr_cross_page_continuations(kept_pages)

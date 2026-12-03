@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import tempfile
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -600,6 +601,7 @@ class WorkbenchPage(QWidget):
         self._config_panel.after_convert_action_changed.connect(self._on_after_convert_action_changed)
         self._config_panel.start_clicked.connect(self._on_start_clicked)
         self._config_panel.stop_clicked.connect(self._on_stop_clicked)
+        self._config_panel.open_zones_requested.connect(self._on_open_zones_requested)
         self._right_stack.addWidget(self._config_panel)  # index 0
 
         # Tab B: PreviewPanel
@@ -619,6 +621,8 @@ class WorkbenchPage(QWidget):
         self._preview_panel.apply_preset_requested.connect(self._on_apply_recommended_preset)
         self._preview_panel.enable_body_only_requested.connect(self._on_enable_body_only_requested)
         self._preview_panel.toast_requested.connect(self._emit_toast)
+        self._preview_panel.zones_changed.connect(self._on_item_zones_changed)
+        self._preview_panel.apply_zones_to_all_requested.connect(self._on_apply_zones_to_all_requested)
         self._right_stack.addWidget(self._preview_panel)  # index 1
 
         right_lay.addWidget(self._right_stack, 1)
@@ -1489,6 +1493,7 @@ class WorkbenchPage(QWidget):
             locked_count=locked_cnt,
             empty_pages_count=empty_pages_cnt,
         )
+        self._preview_panel.set_queue_count(total)
 
     def _refresh_global_progress(self, active_item: Optional[QueueItemState]) -> None:
         items = self._queue_model.items()
@@ -1611,6 +1616,10 @@ class WorkbenchPage(QWidget):
 
         if action == "preview":
             self._open_preview_for_item(item_id)
+            return
+
+        if action == "edit_zones":
+            self._open_zones_for_item(item_id)
             return
 
         if action == "report":
@@ -1737,6 +1746,54 @@ class WorkbenchPage(QWidget):
         self._queue_view.select_item_id(item_id)
         self._preview_panel.set_item(item, subtab="pages")
         self.set_right_tab("preview")
+
+    def _open_zones_for_item(self, item_id: str) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None or item.is_locked or item.status_key == "INVALID":
+            return
+        self._queue_view.select_item_id(item_id)
+        self._preview_panel.set_item(item, subtab="pages")
+        self.set_right_tab("preview")
+        self._preview_panel.set_zone_edit_mode(True)
+
+    def _on_open_zones_requested(self) -> None:
+        item_id = self._queue_view.selected_item_id()
+        item = self._queue_model.item_by_id(item_id) if item_id else None
+        if item is None or item.is_locked or item.status_key == "INVALID":
+            for cand in self._queue_model.items():
+                if not cand.is_locked and cand.status_key != "INVALID":
+                    item = cand
+                    break
+        if item is None:
+            self.set_right_tab("preview")
+            return
+        self._open_zones_for_item(item.item_id)
+
+    def _on_item_zones_changed(self, item_id: str, zones: object) -> None:
+        item = self._queue_model.item_by_id(item_id)
+        if item is None:
+            return
+        item.zones = deepcopy(zones) if zones is not None else None
+        self._queue_model.notify_item_changed(item_id)
+
+    def _on_apply_zones_to_all_requested(self, zones: object) -> None:
+        items = self._queue_model.items()
+        if not items or zones is None:
+            return
+        template = deepcopy(zones)
+        if hasattr(template, "enabled"):
+            template.enabled = True
+        count = 0
+        for it in items:
+            it.zones = deepcopy(template)
+            self._queue_model.notify_item_changed(it.item_id)
+            count += 1
+        cur_id = self._queue_view.selected_item_id()
+        if cur_id:
+            cur_item = self._queue_model.item_by_id(cur_id)
+            if cur_item is not None:
+                self._preview_panel.refresh_item(cur_item)
+        self._emit_toast(f"已应用到 {count} 个文件", "ok")
 
     def _build_task_spec(self, item: QueueItemState, *, force_ocr: bool = False) -> QueueTaskSpec:
         global_opts = self.get_global_options()

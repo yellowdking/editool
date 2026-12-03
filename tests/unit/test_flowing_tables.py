@@ -1740,3 +1740,360 @@ def test_v12_toc_tab_stops_ooxml_and_pipeline_skipped_non_body_report(tmp_path: 
     assert "ISBN" not in joined_body
     # Abnormal spine section was never created!
     assert len(body_doc.sections) == 1
+
+
+# ---------------------------------------------------------------------------
+# v1.5.0: RecognitionZones double-valley auto-suggest, odd/even mirroring,
+#         Word native <w:hdr>/<w:ftr>, and zoned OCR scheduler tests
+# ---------------------------------------------------------------------------
+
+
+def test_v15_suggest_recognition_zones_preserves_footnotes_and_mirroring(tmp_path: Path):
+    import time
+    from inkflow_pdf.core.models import ZoneExtractPolicy, ZoneRect
+    from inkflow_pdf.engine.preprocessor import resolve_page_zones, suggest_recognition_zones
+
+    pdf_path = tmp_path / "book_footnotes_mirror.pdf"
+    doc = pymupdf.open()
+    w, h = 420.0, 595.0
+    for idx in range(4):
+        page = doc.new_page(width=w, height=h)
+        # Asymmetric binding margins: even idx x0=72..372, odd idx x0=48..348
+        bx0 = 72.0 if idx % 2 == 0 else 48.0
+        bx1 = bx0 + 300.0
+        # Top running header (~y=24..34)
+        page.insert_text((bx0, 32.0), f"导论与工程实践 · 第{idx + 1}节", fontsize=8.5, **_cjk_font_kwargs())
+        # Dense multi-paragraph body wrapped strictly inside [bx0, bx1]
+        page.insert_textbox(
+            pymupdf.Rect(bx0, 78.0, bx1, 462.0),
+            (
+                f"第{idx + 1}页正文内容详细说明实验条件与统计分布，"
+                "保证版心左右边界在奇偶页之间呈现严格镜像对称排版。" * 9
+            ),
+            fontsize=10.5,
+            **_cjk_font_kwargs(),
+        )
+        # Multi-line bottom footnotes on pages 1 & 2 (y=486..528, height ~42pt > 0.045*H)
+        if idx in (1, 2):
+            page.draw_line(pymupdf.Point(bx0, 476.0), pymupdf.Point(bx0 + 110.0, 476.0), width=0.6)
+            page.insert_text((bx0, 492.0), "① 参见国家标准第 3.2 条。", fontsize=8.5, **_cjk_font_kwargs())
+            page.insert_text((bx0, 508.0), "② 仅适用于稳态传导条件。", fontsize=8.5, **_cjk_font_kwargs())
+            page.insert_text((bx0, 524.0), "③ 数据来源于实验室报告。", fontsize=8.5, **_cjk_font_kwargs())
+        # Bottom standalone single-line page number (y=558..568, >= 0.85*H)
+        page.insert_text((bx0 + 140.0, 566.0), f"{idx + 1}", fontsize=9.0, **_cjk_font_kwargs())
+    doc.save(str(pdf_path))
+    doc.close()
+
+    t0 = time.perf_counter()
+    zones = suggest_recognition_zones(pdf_path)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert zones.enabled is True
+    assert zones.header_policy == ZoneExtractPolicy.IGNORE
+    assert zones.footer_policy == ZoneExtractPolicy.IGNORE
+    assert zones.mirror_even_pages is True
+    assert zones.header is not None and zones.header.y1 < zones.body.y0
+    assert zones.footer is not None and zones.footer.y0 >= 0.88
+    # Multi-line footnote ends at y=524 (~0.881) and MUST stay inside body!
+    assert zones.body.y1 > (520.0 / h), f"body.y1={zones.body.y1:.3f} clipped footnotes!"
+    assert elapsed_ms < 2000.0
+
+    # Parity mirroring check + landscape exemption
+    _, hdr_even, ftr_even = resolve_page_zones(zones, 0, is_landscape=False)
+    rb_odd, _, _ = resolve_page_zones(zones, 1, is_landscape=False)
+    assert hdr_even is None and ftr_even is None  # IGNORE policies return None
+    assert abs((zones.body.x0 + rb_odd.x1) - 1.0) < 1e-4
+    rb_land, _, _ = resolve_page_zones(zones, 1, is_landscape=True)
+    assert rb_land == zones.body
+
+    # Also verify scanned PDF path with dark binding border on left edge
+    scan_pdf = tmp_path / "scanned_border.pdf"
+    src_doc = pymupdf.open(str(pdf_path))
+    s_doc = pymupdf.open()
+    for pg in src_doc:
+        pix = pg.get_pixmap(dpi=100, alpha=False)
+        from PIL import Image, ImageDraw
+        im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        dr = ImageDraw.Draw(im)
+        # Simulate thick dark binding artifact on left 3%
+        dr.rectangle([0, 0, max(2, int(im.width * 0.025)), im.height], fill=(10, 10, 10))
+        import io
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        new_pg = s_doc.new_page(width=w, height=h)
+        new_pg.insert_image(new_pg.rect, stream=buf.getvalue())
+    src_doc.close()
+    s_doc.save(str(scan_pdf))
+    s_doc.close()
+
+    scan_zones = suggest_recognition_zones(scan_pdf)
+    assert scan_zones.enabled is True
+    assert scan_zones.body.x0 >= 0.03
+    assert scan_zones.body.y1 > (515.0 / h)
+
+
+def test_v15_flowing_native_zones_ignore_and_separate_odd_even_headers(tmp_path: Path):
+    import zipfile
+    from tests.benchmark.verify_docx import check_layer1_opc
+    from inkflow_pdf.core.models import HeaderFooterMode, RecognitionZones, ZoneExtractPolicy, ZoneRect
+
+    pdf_path = tmp_path / "flowing_zones_book.pdf"
+    doc = pymupdf.open()
+    w, h = 420.0, 595.0
+    for idx in range(4):
+        pg = doc.new_page(width=w, height=h)
+        # Page 0: title/opener page WITHOUT header; pages 1..3 have alternating headers + bottom rule
+        if idx > 0:
+            # Word page num: page 1(even)=2, page 2(odd)=3, page 3(even)=4
+            left_hdr = "第二章 实验分析" if (idx + 1) % 2 == 0 else "机器学习专著"
+            pg.insert_text((45.0, 32.0), left_hdr, fontsize=8.5, **_cjk_font_kwargs())
+            pg.insert_text((350.0, 32.0), str(idx + 1), fontsize=8.5, **_cjk_font_kwargs())
+            pg.draw_line(pymupdf.Point(45.0, 42.0), pymupdf.Point(375.0, 42.0), width=0.6)
+
+        # Outside-zone binding noise on left edge (x=6..18)
+        pg.insert_text((6.0, 260.0), "外侧装订批注", fontsize=8.0, **_cjk_font_kwargs())
+
+        # Body content: headings that legacy heuristic must NOT strip + cross-page paragraph
+        if idx == 0:
+            pg.insert_text((50.0, 95.0), "1 概述", fontsize=13.0, **_cjk_font_kwargs())
+            pg.insert_text(
+                (50.0, 125.0),
+                "第一页正文内容保持完整边界，不因裁剪而丢失。",
+                fontsize=10.5,
+                **_cjk_font_kwargs(),
+            )
+        elif idx == 1:
+            pg.insert_text((50.0, 95.0), "2025 核心指标", fontsize=11.0, **_cjk_font_kwargs())
+            pg.insert_text((50.0, 125.0), "第二页补充说明实验参数与边界条件。", fontsize=10.5, **_cjk_font_kwargs())
+        else:
+            pg.insert_text(
+                (50.0, 95.0),
+                f"第{idx + 1}页正文详细记录系统运行与实验对比数据。",
+                fontsize=10.5,
+                **_cjk_font_kwargs(),
+            )
+
+        # Footer at bottom
+        pg.insert_text((195.0, 566.0), f"第 {idx + 1} 页", fontsize=8.5, **_cjk_font_kwargs())
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # (A) IGNORE mode: headers/footers/binding marks excluded, headings preserved, cross-page prose merged
+    z_ignore = RecognitionZones(
+        enabled=True,
+        body=ZoneRect(x0=0.09, y0=0.11, x1=0.92, y1=0.89),
+        header=ZoneRect(x0=0.09, y0=0.02, x1=0.92, y1=0.09),
+        footer=ZoneRect(x0=0.09, y0=0.91, x1=0.92, y1=0.98),
+        header_policy=ZoneExtractPolicy.IGNORE,
+        footer_policy=ZoneExtractPolicy.IGNORE,
+    )
+    out_ign = tmp_path / "flowing_zones_ignore.docx"
+    rep_ign = run_conversion(
+        pdf_path,
+        out_ign,
+        ConvertOptions(hf_mode=HeaderFooterMode.NATIVE, zones=z_ignore),
+    )
+    assert rep_ign.is_success
+    assert check_layer1_opc(out_ign).passed
+    doc_ign = Document(str(out_ign))
+    body_text_ign = "\n".join(p.text for p in doc_ign.paragraphs)
+    assert "1 概述" in body_text_ign
+    assert "2025 核心指标" in body_text_ign
+    assert "第一页正文内容保持完整边界，不因裁剪而丢失。" in body_text_ign
+    assert "第二章 实验分析" not in body_text_ign
+    assert "机器学习专著" not in body_text_ign
+    assert "外侧装订批注" not in body_text_ign
+
+    # (B) SEPARATE mode: odd/even headers, right-aligned tab, header bottom rule, PAGE field, titlePg
+    z_sep = RecognitionZones(
+        enabled=True,
+        body=ZoneRect(x0=0.09, y0=0.11, x1=0.92, y1=0.89),
+        header=ZoneRect(x0=0.09, y0=0.02, x1=0.92, y1=0.09),
+        footer=ZoneRect(x0=0.09, y0=0.91, x1=0.92, y1=0.98),
+        header_policy=ZoneExtractPolicy.SEPARATE,
+        footer_policy=ZoneExtractPolicy.SEPARATE,
+    )
+    out_sep = tmp_path / "flowing_zones_sep.docx"
+    rep_sep = run_conversion(
+        pdf_path,
+        out_sep,
+        ConvertOptions(hf_mode=HeaderFooterMode.NATIVE, zones=z_sep),
+    )
+    assert rep_sep.is_success
+    assert check_layer1_opc(out_sep).passed
+
+    with zipfile.ZipFile(out_sep, "r") as zf:
+        settings_xml = zf.read("word/settings.xml").decode("utf-8", errors="ignore")
+        doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+        assert "evenAndOddHeaders" in settings_xml
+        assert "titlePg" in doc_xml
+        hdr_xmls = [
+            zf.read(n).decode("utf-8", errors="ignore")
+            for n in zf.namelist()
+            if n.startswith("word/header") and n.endswith(".xml")
+        ]
+        ftr_xmls = [
+            zf.read(n).decode("utf-8", errors="ignore")
+            for n in zf.namelist()
+            if n.startswith("word/footer") and n.endswith(".xml")
+        ]
+        assert hdr_xmls and ftr_xmls
+        all_hdr = "\n".join(hdr_xmls)
+        all_ftr = "\n".join(ftr_xmls)
+        assert "第二章" in all_hdr and "实验分析" in all_hdr
+        assert "机器学习专著" in all_hdr
+        assert 'w:val="right"' in all_hdr
+        assert "<w:bottom" in all_hdr
+        assert "PAGE" in all_hdr
+        assert "PAGE" in all_ftr
+
+
+def test_v15_flowing_ocr_zoned_scheduler_and_footer_page_num(tmp_path: Path, monkeypatch):
+    import zipfile
+    from PIL import Image, ImageDraw
+    from tests.benchmark.verify_docx import check_layer1_opc
+    from inkflow_pdf.core.models import (
+        HeaderFooterMode,
+        OCRMode,
+        RecognitionZones,
+        ZoneExtractPolicy,
+        ZoneRect,
+    )
+    from inkflow_pdf.engine.ocr.base import OCRLine, OCRPageResult
+
+    pdf_path = tmp_path / "flowing_ocr_zoned.pdf"
+    doc = pymupdf.open()
+    w_pt, h_pt = 420.0, 595.0
+    for _ in range(3):
+        im = Image.new("RGB", (840, 1190), (255, 255, 255))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle([80, 180, 720, 420], fill=(20, 20, 20))
+        dr.rectangle([80, 40, 720, 70], fill=(20, 20, 20))
+        dr.rectangle([380, 1100, 460, 1130], fill=(20, 20, 20))
+        import io
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        pg = doc.new_page(width=w_pt, height=h_pt)
+        pg.insert_image(pg.rect, stream=buf.getvalue())
+    doc.save(str(pdf_path))
+    doc.close()
+
+    class _ZonedMockOCR(_MockOCRBackend):
+        def __init__(self) -> None:
+            self.batch_calls = 0
+            self.seen_crop_heights: list[int] = []
+            self._body_seq = 0
+            self._hdr_seq = 0
+            self._ftr_seq = 0
+
+        def recognize_batch(self, images, lang_hint="zh-Hans"):
+            self.batch_calls += 1
+            outs = []
+            for img in images:
+                iw, ih = img.size
+                self.seen_crop_heights.append(ih)
+                if ih > 400:
+                    idx = self._body_seq
+                    self._body_seq += 1
+                    if idx == 0:
+                        lines = [
+                            OCRLine(
+                                text="1 概述",
+                                bbox=(80.0, 40.0, 240.0, 68.0),
+                                confidence=0.98,
+                            ),
+                            OCRLine(
+                                text="这是一段跨页未完结的正文句子以便无缝",
+                                bbox=(80.0, 820.0, float(iw - 80), 848.0),
+                                confidence=0.98,
+                            ),
+                        ]
+                    elif idx == 1:
+                        lines = [
+                            OCRLine(
+                                text="续接上一页的未完自然段。",
+                                bbox=(80.0, 40.0, 380.0, 68.0),
+                                confidence=0.98,
+                            ),
+                            OCRLine(
+                                text="2025 核心指标",
+                                bbox=(80.0, 100.0, 280.0, 128.0),
+                                confidence=0.98,
+                            ),
+                        ]
+                    else:
+                        lines = [
+                            OCRLine(
+                                text="第3页扫描正文内容，保证分段结构完整。",
+                                bbox=(80.0, 100.0, float(iw - 80), 124.0),
+                                confidence=0.98,
+                            ),
+                        ]
+                    outs.append(OCRPageResult(lines=lines, image_width=iw, image_height=ih, backend_name="zoned_mock"))
+                elif ih <= 400 and self._hdr_seq <= self._ftr_seq:
+                    self._hdr_seq += 1
+                    outs.append(
+                        OCRPageResult(
+                            lines=[
+                                OCRLine(text="工程研究白皮书", bbox=(10.0, 10.0, 220.0, 30.0), confidence=0.98),
+                                OCRLine(text="内部资料", bbox=(float(iw - 140), 10.0, float(iw - 10), 30.0), confidence=0.98),
+                            ],
+                            image_width=iw,
+                            image_height=ih,
+                            backend_name="zoned_mock",
+                        )
+                    )
+                else:
+                    pnum = 5 + self._ftr_seq
+                    self._ftr_seq += 1
+                    outs.append(
+                        OCRPageResult(
+                            lines=[
+                                OCRLine(text=str(pnum), bbox=(iw * 0.45, 10.0, iw * 0.55, 32.0), confidence=0.98),
+                            ],
+                            image_width=iw,
+                            image_height=ih,
+                            backend_name="zoned_mock",
+                        )
+                    )
+            return outs
+
+    backend = _ZonedMockOCR()
+    z_sep = RecognitionZones(
+        enabled=True,
+        body=ZoneRect(x0=0.06, y0=0.12, x1=0.94, y1=0.88),
+        header=ZoneRect(x0=0.06, y0=0.02, x1=0.94, y1=0.09),
+        footer=ZoneRect(x0=0.06, y0=0.90, x1=0.94, y1=0.97),
+        header_policy=ZoneExtractPolicy.SEPARATE,
+        footer_policy=ZoneExtractPolicy.SEPARATE,
+    )
+    out_docx = tmp_path / "flowing_ocr_zoned.docx"
+    monkeypatch.setattr("inkflow_pdf.engine.pipeline.resolve_ocr_backend", lambda *a, **kw: backend)
+    rep = run_conversion(
+        pdf_path,
+        out_docx,
+        ConvertOptions(ocr_mode=OCRMode.FORCE, hf_mode=HeaderFooterMode.NATIVE, zones=z_sep),
+    )
+    assert rep.is_success
+    assert backend.batch_calls >= 1
+    assert check_layer1_opc(out_docx).passed
+
+    doc_out = Document(str(out_docx))
+    joined = "\n".join(p.text for p in doc_out.paragraphs)
+    assert "1 概述" in joined
+    assert "2025 核心指标" in joined
+    assert "这是一段跨页未完结的正文句子以便无缝续接上一页的未完自然段。" in joined
+    assert "工程研究白皮书" not in joined
+
+    with zipfile.ZipFile(out_docx, "r") as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+        assert 'pgNumType' in doc_xml and 'w:start="5"' in doc_xml
+        ftr_xmls = "\n".join(
+            zf.read(n).decode("utf-8", errors="ignore")
+            for n in zf.namelist()
+            if n.startswith("word/footer") and n.endswith(".xml")
+        )
+        assert "PAGE" in ftr_xmls
+
+

@@ -621,3 +621,86 @@ def test_common_widgets_render_and_theme_switch(qapp: QApplication) -> None:
     pm_dark = host.grab()
     assert not pm_dark.isNull() and pm_dark.width() >= 640
     host.close()
+
+
+def test_preview_service_silhouette_and_auto_suggest(qapp: QApplication, tmp_path: Path) -> None:
+    import pymupdf
+    from inkflow_pdf.core.models import PageAnalysis, PageType, RecognitionZones
+    from inkflow_pdf.ui.contracts import PREVIEW_MAX_EDGE_SILHOUETTE
+
+    pdf_path = tmp_path / "book_16p.pdf"
+    doc = pymupdf.open()
+    try:
+        for i in range(16):
+            # Page 3 is landscape spread; Page 4 is blank; rest are portrait with header/body/footer
+            if i == 3:
+                page = doc.new_page(width=842, height=595)
+            else:
+                page = doc.new_page(width=595, height=842)
+            if i != 4:
+                page.insert_text((72, 42), f"Chapter {i + 1} Header", fontsize=10)
+                for line in range(10):
+                    page.insert_text((72, 140 + line * 48), f"Body content line {line + 1} on page {i + 1}", fontsize=13)
+                page.insert_text((280, 810), f"- {i + 1} -", fontsize=10)
+        doc.save(str(pdf_path))
+    finally:
+        doc.close()
+
+    analyses = [
+        PageAnalysis(
+            page_index=i,
+            width_pt=842.0 if i == 3 else 595.0,
+            height_pt=595.0 if i == 3 else 842.0,
+            page_type=PageType.BLANK if i == 4 else PageType.NATIVE,
+        )
+        for i in range(16)
+    ]
+
+    svc = PreviewService()
+    try:
+        t0 = time.perf_counter()
+        img_light = svc.render_page_sync(
+            pdf_path,
+            0,
+            kind=PreviewKind.SILHOUETTE,
+            is_dark=False,
+            page_analyses=analyses,
+        )
+        elapsed = time.perf_counter() - t0
+        assert not img_light.isNull()
+        assert max(img_light.width(), img_light.height()) <= PREVIEW_MAX_EDGE_SILHOUETTE
+        assert elapsed < 3.0
+
+        img_dark = svc.render_page_sync(
+            pdf_path,
+            0,
+            kind=PreviewKind.SILHOUETTE,
+            is_dark=True,
+            page_analyses=analyses,
+        )
+        assert not img_dark.isNull()
+        assert max(img_dark.width(), img_dark.height()) <= PREVIEW_MAX_EDGE_SILHOUETTE
+        # Light paper corner vs dark canvas corner
+        assert img_light.pixelColor(2, 2).lightness() > 200
+        assert img_dark.pixelColor(2, 2).lightness() < 60
+
+        sil_events: list[tuple[str, str, QImage, object]] = []
+        svc.silhouette_ready.connect(
+            lambda rid, iid, _fp, img, zones: sil_events.append((rid, iid, img, zones))
+        )
+        rid = svc.request_silhouette_and_suggestion(
+            "item-sil-1",
+            pdf_path,
+            password="",
+            page_analyses=analyses,
+            is_dark=False,
+        )
+        assert _process_until(lambda: any(r == rid for r, _, _, _ in sil_events))
+        _, iid, sil_img, suggested = next(e for e in sil_events if e[0] == rid)
+        assert iid == "item-sil-1"
+        assert not sil_img.isNull()
+        assert isinstance(suggested, RecognitionZones)
+        assert 0.0 <= suggested.body.x0 < suggested.body.x1 <= 1.0
+        assert 0.0 <= suggested.body.y0 < suggested.body.y1 <= 1.0
+    finally:
+        svc.shutdown(timeout=2.0)
