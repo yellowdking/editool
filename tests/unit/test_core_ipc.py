@@ -724,7 +724,7 @@ def _write_mock_worker(tmp_path: Path) -> Path:
                     else:
                         Path(out_path).write_bytes(b"ok-docx")
                         rep = ConvertReport(
-                            task_id=msg.request_id,
+                            task_id=msg.task_id,
                             source_path=pdf_path,
                             output_path=out_path,
                             status=QueueItemStatus.DONE,
@@ -1202,7 +1202,7 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert pyproj["project"]["version"] == "1.6.1"
     assert "Windows & macOS" in pyproj["project"]["description"]
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
-    dev_deps = [d.lower() for d in pyproj["optional-dependencies"]["dev"]]
+    dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
     assert not any("pdf2docx" in d for d in deps)
     assert not any("opencv" in d for d in deps)
@@ -2644,9 +2644,3 @@ def test_v160_posix_worker_manager_and_worker_entry_lifecycle(
     assert cancel_ev3.is_set()
     assert armed3 == [(0.8, 1)]
     assert "closed" in kqueue_calls
-
-
-
-
-
-
