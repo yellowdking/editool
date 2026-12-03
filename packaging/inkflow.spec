@@ -116,7 +116,7 @@ if IS_WIN:
         raise RuntimeError(f"Failed to collect WinRT OCR binaries/tables: {exc}") from exc
 
 if IS_MACOS:
-    hidden_imports += ["objc", "Foundation", "Vision"]
+    hidden_imports += ["objc", "Foundation", "Vision", "Quartz", "CoreML", "Cocoa"]
 
 # 4. python-docx templates & pdfminer CJK CMaps
 collected_datas += collect_data_files("docx")
@@ -305,12 +305,9 @@ EXCLUDED_MODULES = [
     "PySide6.QtNetworkAuth",
     "PySide6.QtSvg",
     "PySide6.QtSvgWidgets",
-    "PySide6.QtOpenGL",
-    "PySide6.QtOpenGLWidgets",
     "PySide6.QtDesigner",
     "PySide6.QtHelp",
     "PySide6.QtTest",
-    "PySide6.QtDBus",
     "PySide6.QtPrintSupport",
     "PySide6.QtConcurrent",
     "PySide6.QtUiTools",
@@ -336,14 +333,12 @@ EXCLUDED_MODULES = [
     "PySide6.QtLabsStyleKit",
     "PySide6.QtLottie",
 ]
-if IS_MACOS:
+if not IS_MACOS:
     EXCLUDED_MODULES.extend(
         [
-            "AppKit",
-            "Cocoa",
-            "CoreML",
-            "Quartz",
-            "PyObjCTools",
+            "PySide6.QtOpenGL",
+            "PySide6.QtOpenGLWidgets",
+            "PySide6.QtDBus",
         ]
     )
 
@@ -367,11 +362,9 @@ STRIP_BINARY_TOKENS = (
     "qt6sql",
     "qt6network",
     "qt6svg",
-    "qt6opengl",
     "qt6designer",
     "qt6help",
     "qt6test",
-    "qt6dbus",
     "qt6printsupport",
     "qt6concurrent",
     "qt6uitools",
@@ -401,7 +394,7 @@ STRIP_BINARY_TOKENS = (
     "_avif.",
 )
 if not IS_MACOS:
-    STRIP_BINARY_TOKENS = STRIP_BINARY_TOKENS + ("qicns",)
+    STRIP_BINARY_TOKENS = STRIP_BINARY_TOKENS + ("qicns", "qt6opengl", "qt6dbus")
 
 STRIP_PATH_SEGMENTS = (
     "/cv2/",
