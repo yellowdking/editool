@@ -1,0 +1,102 @@
+{
+  "packaging/build_macos.sh": [
+    "_v16fix_chunks/packaging__build_macos.sh.p001"
+  ],
+  "packaging/inkflow.spec": [
+    "_v16fix_chunks/packaging__inkflow.spec.p001",
+    "_v16fix_chunks/packaging__inkflow.spec.p002"
+  ],
+  "src/inkflow_pdf/core/models.py": [
+    "_v16fix_chunks/src__inkflow_pdf__core__models.py.p001",
+    "_v16fix_chunks/src__inkflow_pdf__core__models.py.p002",
+    "_v16fix_chunks/src__inkflow_pdf__core__models.py.p003"
+  ],
+  "src/inkflow_pdf/engine/cjk_fonts.py": [
+    "_v16fix_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p001",
+    "_v16fix_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p002",
+    "_v16fix_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p003",
+    "_v16fix_chunks/src__inkflow_pdf__engine__cjk_fonts.py.p004"
+  ],
+  "src/inkflow_pdf/main.py": [
+    "_v16fix_chunks/src__inkflow_pdf__main.py.p001",
+    "_v16fix_chunks/src__inkflow_pdf__main.py.p002"
+  ],
+  "src/inkflow_pdf/ui/capture_harness.py": [
+    "_v16fix_chunks/src__inkflow_pdf__ui__capture_harness.py.p001",
+    "_v16fix_chunks/src__inkflow_pdf__ui__capture_harness.py.p002",
+    "_v16fix_chunks/src__inkflow_pdf__ui__capture_harness.py.p003"
+  ],
+  "src/inkflow_pdf/ui/main_window.py": [
+    "_v16fix_chunks/src__inkflow_pdf__ui__main_window.py.p001",
+    "_v16fix_chunks/src__inkflow_pdf__ui__main_window.py.p002",
+    "_v16fix_chunks/src__inkflow_pdf__ui__main_window.py.p003",
+    "_v16fix_chunks/src__inkflow_pdf__ui__main_window.py.p004",
+    "_v16fix_chunks/src__inkflow_pdf__ui__main_window.py.p005"
+  ],
+  "src/inkflow_pdf/ui/theme.py": [
+    "_v16fix_chunks/src__inkflow_pdf__ui__theme.py.p001",
+    "_v16fix_chunks/src__inkflow_pdf__ui__theme.py.p002",
+    "_v16fix_chunks/src__inkflow_pdf__ui__theme.py.p003"
+  ],
+  "tests/benchmark/generate_suite.py": [
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p001",
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p002",
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p003",
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p004",
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p005",
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p006",
+    "_v16fix_chunks/tests__benchmark__generate_suite.py.p007"
+  ],
+  "tests/unit/test_core_ipc.py": [
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p001",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p002",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p003",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p004",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p005",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p006",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p007",
+    "_v16fix_chunks/tests__unit__test_core_ipc.py.p008"
+  ],
+  "tests/unit/test_flowing_tables.py": [
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p001",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p002",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p003",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p004",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p005",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p006",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p007",
+    "_v16fix_chunks/tests__unit__test_flowing_tables.py.p008"
+  ],
+  "tests/unit/test_preflight_ocr.py": [
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p001",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p002",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p003",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p004",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p005",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p006",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p007",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p008",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p009",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p010",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p011",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p012",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p013",
+    "_v16fix_chunks/tests__unit__test_preflight_ocr.py.p014"
+  ],
+  "tests/unit/test_ui_shell.py": [
+    "_v16fix_chunks/tests__unit__test_ui_shell.py.p001",
+    "_v16fix_chunks/tests__unit__test_ui_shell.py.p002",
+    "_v16fix_chunks/tests__unit__test_ui_shell.py.p003",
+    "_v16fix_chunks/tests__unit__test_ui_shell.py.p004",
+    "_v16fix_chunks/tests__unit__test_ui_shell.py.p005",
+    "_v16fix_chunks/tests__unit__test_ui_shell.py.p006"
+  ],
+  "tests/unit/test_ui_workspace.py": [
+    "_v16fix_chunks/tests__unit__test_ui_workspace.py.p001",
+    "_v16fix_chunks/tests__unit__test_ui_workspace.py.p002",
+    "_v16fix_chunks/tests__unit__test_ui_workspace.py.p003",
+    "_v16fix_chunks/tests__unit__test_ui_workspace.py.p004",
+    "_v16fix_chunks/tests__unit__test_ui_workspace.py.p005",
+    "_v16fix_chunks/tests__unit__test_ui_workspace.py.p006"
+  ]
+}
