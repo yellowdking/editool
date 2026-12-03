@@ -12,11 +12,12 @@ Implements two monochrome-first themes with surgical periwinkle accents:
 from __future__ import annotations
 
 import sys
+import weakref
 from typing import Optional
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPalette
+from PySide6.QtWidgets import QApplication, QWidget
 
 from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
 
@@ -274,10 +275,16 @@ def get_mono_font(
     return font
 
 
+_STYLESHEET_CACHE: dict[ThemeTokens, str] = {}
+
+
 def build_stylesheet(tokens: ThemeTokens | ThemeMode | str = LIGHT_TOKENS) -> str:
     """Build complete minimal, high-DPI-safe Qt6 QSS for Paper Monochrome / Obsidian Graphite."""
     t = resolve_theme_tokens(tokens)
-    return f"""
+    cached = _STYLESHEET_CACHE.get(t)
+    if cached is not None:
+        return cached
+    qss = f"""
 /* ===== Global ===== */
 QMainWindow, QDialog {{
     background-color: {t.bg_canvas};
@@ -545,10 +552,35 @@ QPushButton[segment="true"]:hover {{
 }}
 
 QPushButton[segment="true"]:checked {{
-    background-color: {t.bg_surface};
+    background-color: transparent;
     color: {t.text_primary};
-    border: 1px solid {t.border};
+    border: 1px solid transparent;
     font-weight: 600;
+}}
+
+/* ===== Workbench Page ===== */
+QWidget#WorkbenchPage, QWidget#WorkbenchLeftPane {{
+    background-color: {t.bg_canvas};
+}}
+
+QFrame#QueueCompactToolbar QPushButton[variant="ghost"] {{
+    padding: 3px 6px;
+}}
+
+QFrame#WorkbenchRightPane {{
+    background-color: {t.bg_surface};
+    border-left: 1px solid {t.border};
+}}
+
+QFrame#QueueListContainer {{
+    background: transparent;
+    border: none;
+}}
+
+QFrame#QueueListContainer[dragHover="true"] {{
+    background-color: {t.accent_soft};
+    border: 1.5px dashed {t.accent};
+    border-radius: 10px;
 }}
 
 /* ===== Buttons (QPushButton & QToolButton) ===== */
@@ -1034,6 +1066,50 @@ QToolTip {{
     font-size: 12px;
 }}
 """
+    _STYLESHEET_CACHE[t] = qss
+    return qss
+
+
+def _apply_app_palette(app: QApplication, tokens: ThemeTokens) -> None:
+    """Sync application QPalette so global popups, menus, and tooltips match active tokens."""
+    palette = QPalette()
+    window = QColor(tokens.bg_canvas)
+    surface = QColor(tokens.bg_surface)
+    elevated = QColor(tokens.bg_elevated)
+    input_bg = QColor(tokens.bg_input)
+    text_primary = QColor(tokens.text_primary)
+    text_muted = QColor(tokens.text_muted)
+    disabled_fg = QColor(tokens.btn_disabled_fg)
+    disabled_bg = QColor(tokens.btn_disabled_bg)
+    accent = QColor(tokens.accent)
+    highlight_fg = QColor("#FFFFFF")
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        palette.setColor(group, QPalette.ColorRole.Window, window)
+        palette.setColor(group, QPalette.ColorRole.WindowText, text_primary)
+        palette.setColor(group, QPalette.ColorRole.Base, input_bg)
+        palette.setColor(group, QPalette.ColorRole.AlternateBase, elevated)
+        palette.setColor(group, QPalette.ColorRole.ToolTipBase, surface)
+        palette.setColor(group, QPalette.ColorRole.ToolTipText, text_primary)
+        palette.setColor(group, QPalette.ColorRole.PlaceholderText, text_muted)
+        palette.setColor(group, QPalette.ColorRole.Text, text_primary)
+        palette.setColor(group, QPalette.ColorRole.Button, surface)
+        palette.setColor(group, QPalette.ColorRole.ButtonText, text_primary)
+        palette.setColor(group, QPalette.ColorRole.BrightText, QColor(tokens.cta_fg))
+        palette.setColor(group, QPalette.ColorRole.Highlight, accent)
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, highlight_fg)
+
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, window)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled_fg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, disabled_bg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.AlternateBase, elevated)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled_fg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, disabled_bg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled_fg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight, QColor(tokens.bg_selected))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.HighlightedText, disabled_fg)
+
+    app.setPalette(palette)
 
 
 _ACTIVE_THEME_MANAGER: Optional["ThemeManager"] = None
@@ -1042,11 +1118,13 @@ _ACTIVE_THEME_MANAGER: Optional["ThemeManager"] = None
 class ThemeManager(QObject):
     """Central theme controller managing Light / Dark / System mode switching.
 
-    Emits ``theme_changed(ThemeTokens)`` whenever the active palette updates,
-    automatically re-applies global QSS, ``AppProxyStyle``, and Windows 11 DWM
-    titlebar chrome.
+    Emits ``theme_about_to_change(ThemeTokens)`` before applying a visual theme
+    transition and ``theme_changed(ThemeTokens)`` whenever the active palette
+    updates, automatically re-applying QSS, ``AppProxyStyle``, and Windows 11
+    DWM titlebar chrome.
     """
 
+    theme_about_to_change = Signal(object)
     theme_changed = Signal(object)
 
     def __init__(
@@ -1060,6 +1138,7 @@ class ThemeManager(QObject):
         self._mode: ThemeMode = ThemeMode.from_value(mode)
         self._tokens: ThemeTokens = resolve_theme_tokens(self._mode)
         self._stylesheet: str = build_stylesheet(self._tokens)
+        self._managed_windows: list[weakref.ReferenceType[QWidget]] = []
 
         global _ACTIVE_THEME_MANAGER
         _ACTIVE_THEME_MANAGER = self
@@ -1092,8 +1171,45 @@ class ThemeManager(QObject):
         inst = QApplication.instance()
         return inst if isinstance(inst, QApplication) else None
 
+    def _live_windows(self) -> list[QWidget]:
+        kept: list[weakref.ReferenceType[QWidget]] = []
+        live: list[QWidget] = []
+        for ref in self._managed_windows:
+            win = ref()
+            if win is None:
+                continue
+            try:
+                _ = win.objectName()
+            except RuntimeError:
+                continue
+            kept.append(ref)
+            live.append(win)
+        self._managed_windows = kept
+        return live
+
+    def register_window(self, window: QWidget) -> None:
+        """Register a top-level window for scoped QSS updates instead of app-wide QSS."""
+        live = self._live_windows()
+        if not any(w is window for w in live):
+            self._managed_windows.append(weakref.ref(window))
+
+        target = self._target_app()
+        if target is not None:
+            if target.styleSheet():
+                target.setStyleSheet("")
+            _apply_app_palette(target, self._tokens)
+        window.setStyleSheet(self._stylesheet)
+
+    def unregister_window(self, window: QWidget) -> None:
+        """Unregister a previously registered top-level window."""
+        self._managed_windows = [
+            ref
+            for ref in self._managed_windows
+            if ref() is not None and ref() is not window
+        ]
+
     def apply_to_app(self, app: Optional[QApplication] = None) -> None:
-        """Install global style, font, stylesheet, and Win11 DWM chrome onto ``app``."""
+        """Install global style, font, palette, stylesheet, and Win11 DWM chrome onto ``app``."""
         target = self._target_app(app)
         if target is None:
             return
@@ -1111,7 +1227,16 @@ class ThemeManager(QObject):
             pass
 
         target.setFont(get_ui_font(9.5))
-        target.setStyleSheet(self._stylesheet)
+        _apply_app_palette(target, self._tokens)
+
+        windows = self._live_windows()
+        if windows:
+            if target.styleSheet():
+                target.setStyleSheet("")
+            for w in windows:
+                w.setStyleSheet(self._stylesheet)
+        else:
+            target.setStyleSheet(self._stylesheet)
 
     def set_theme(
         self,
@@ -1122,7 +1247,11 @@ class ThemeManager(QObject):
         """Switch theme mode (``SYSTEM`` / ``LIGHT`` / ``DARK``) dynamically."""
         new_mode = ThemeMode.from_value(mode)
         new_tokens = resolve_theme_tokens(new_mode)
-        changed = (new_mode != self._mode) or (new_tokens.name != self._tokens.name)
+        visual_changed = new_tokens.name != self._tokens.name
+        changed = (new_mode != self._mode) or visual_changed
+
+        if visual_changed or force_emit:
+            self.theme_about_to_change.emit(new_tokens)
 
         self._mode = new_mode
         self._tokens = new_tokens
@@ -1140,6 +1269,15 @@ class ThemeManager(QObject):
                 sync_win32_theme(new_tokens)
             except Exception:
                 pass
+            _apply_app_palette(target, new_tokens)
+
+        windows = self._live_windows()
+        if windows:
+            if target is not None and target.styleSheet():
+                target.setStyleSheet("")
+            for w in windows:
+                w.setStyleSheet(self._stylesheet)
+        elif target is not None:
             target.setStyleSheet(self._stylesheet)
 
         if changed or force_emit:

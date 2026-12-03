@@ -22,7 +22,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QRect, QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QEventLoop, QRect, QRectF, QTimer, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -704,3 +704,105 @@ def test_preview_service_silhouette_and_auto_suggest(qapp: QApplication, tmp_pat
         assert 0.0 <= suggested.body.y0 < suggested.body.y1 <= 1.0
     finally:
         svc.shutdown(timeout=2.0)
+
+
+def test_theme_manager_scoped_windows_about_to_change_and_cache(qapp: QApplication) -> None:
+    from dataclasses import replace
+
+    # build_stylesheet caches standard tokens and isolates custom ThemeTokens
+    qss_light_1 = build_stylesheet(LIGHT_TOKENS)
+    qss_light_2 = build_stylesheet(LIGHT_TOKENS)
+    assert qss_light_1 is qss_light_2
+    custom_tokens = replace(LIGHT_TOKENS, bg_canvas="#EFEFEF", accent="#123456")
+    qss_custom = build_stylesheet(custom_tokens)
+    assert "#EFEFEF" in qss_custom
+    assert "#123456" in qss_custom
+    assert qss_custom != qss_light_1
+
+    # Scoped ThemeManager with register_window clears qapp.styleSheet() and updates window directly
+    mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    mgr.apply_to_app(qapp)
+    assert "#FAFAFA" in qapp.styleSheet()
+
+    win = QWidget()
+    events: list[tuple[str, str]] = []
+    mgr.theme_about_to_change.connect(lambda t: events.append(("about", t.name)))
+    mgr.theme_changed.connect(lambda t: events.append(("changed", t.name)))
+
+    mgr.register_window(win)
+    assert qapp.styleSheet() == ""
+    assert "#FAFAFA" in win.styleSheet()
+
+    mgr.set_theme(ThemeMode.DARK)
+    assert events == [("about", "dark"), ("changed", "dark")]
+    assert qapp.styleSheet() == ""
+    assert "#111216" in win.styleSheet()
+
+    mgr.unregister_window(win)
+    win.close()
+
+    # Standalone ThemeManager without registered windows still updates qapp.styleSheet()
+    standalone_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    standalone_mgr.apply_to_app(qapp)
+    assert "#FAFAFA" in qapp.styleSheet()
+    standalone_mgr.set_theme(ThemeMode.DARK)
+    assert "#111216" in qapp.styleSheet()
+
+
+def test_segmented_control_pill_animation_and_text_visibility(qapp: QApplication) -> None:
+    mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    mgr.apply_to_app(qapp)
+
+    host = QWidget()
+    host.resize(420, 100)
+    lay = QVBoxLayout(host)
+    seg = SegmentedControl(
+        [("config", "转换配置"), ("preview", "页面预览"), ("advanced", "高级选项")],
+        current="config",
+        theme=LIGHT_TOKENS,
+        parent=host,
+    )
+    lay.addWidget(seg)
+    host.show()
+    QCoreApplication.processEvents()
+
+    btn_a = seg.button("config")
+    btn_c = seg.button("advanced")
+    assert btn_a is not None and btn_c is not None
+    start_rect = QRectF(btn_a.geometry())
+    target_rect = QRectF(btn_c.geometry())
+    assert seg.pill_rect() == start_rect
+    assert target_rect.x() > start_rect.x() + 40.0
+
+    # Enable animation explicitly under offscreen and trigger click transition
+    seg.set_animation_enabled(True)
+    observed_x: list[float] = []
+    btn_c.click()
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 5)
+        cur_x = seg.pill_rect().x()
+        observed_x.append(cur_x)
+        if seg.pill_rect() == target_rect:
+            break
+        time.sleep(0.008)
+
+    assert seg.pill_rect() == target_rect
+    assert any(start_rect.x() < x < target_rect.x() for x in observed_x), (
+        f"Expected intermediate pill x between {start_rect.x()} and {target_rect.x()}, got {observed_x}"
+    )
+
+    # Verify checked button text remains visible above the painted pill
+    QCoreApplication.processEvents()
+    img = seg.grab().toImage()
+    g_c = btn_c.geometry()
+    dark_text_pixels = sum(
+        1
+        for y in range(g_c.top() + 4, g_c.bottom() - 4)
+        for x in range(g_c.left() + 8, g_c.right() - 8)
+        if max(img.pixelColor(x, y).red(), img.pixelColor(x, y).green(), img.pixelColor(x, y).blue()) < 100
+    )
+    assert dark_text_pixels >= 15, f"Expected visible button label pixels above pill, got {dark_text_pixels}"
+
+    host.close()

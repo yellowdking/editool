@@ -18,8 +18,25 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional, Sequence
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -351,6 +368,15 @@ class SegmentedControl(QFrame):
         self._icon_names: dict[str, Optional[str]] = {}
         self._order: list[str] = []
 
+        self._pill_rect = QRectF()
+        platform = QGuiApplication.platformName().lower() if QGuiApplication.instance() is not None else ""
+        self._anim_enabled: bool = platform != "offscreen"
+        self._pill_anim = QVariantAnimation(self)
+        self._pill_anim.setDuration(180)
+        self._pill_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._pill_anim.valueChanged.connect(self._on_pill_anim_value)
+        self._pill_anim.finished.connect(self._on_pill_anim_finished)
+
         for opt in options:
             if len(opt) >= 3:
                 self.add_option(opt[0], opt[1], icon_name=opt[2])
@@ -363,6 +389,60 @@ class SegmentedControl(QFrame):
             self.set_current_key(self._order[0], emit=False)
 
         self._group.buttonClicked.connect(self._on_button_clicked)
+
+    def set_animation_enabled(self, enabled: bool) -> None:
+        self._anim_enabled = bool(enabled)
+        if not self._anim_enabled and self._pill_anim.state() == QAbstractAnimation.State.Running:
+            self._pill_anim.stop()
+            self._pill_rect = self._checked_button_rect()
+            self.update()
+
+    def pill_rect(self) -> QRectF:
+        return QRectF(self._pill_rect)
+
+    def _checked_button_rect(self) -> QRectF:
+        for key in self._order:
+            btn = self._buttons[key]
+            if btn.isChecked():
+                g = btn.geometry()
+                if g.isValid() and g.width() > 0 and g.height() > 0:
+                    return QRectF(g)
+                return QRectF()
+        return QRectF()
+
+    def _on_pill_anim_value(self, value: object) -> None:
+        if isinstance(value, QRectF):
+            self._pill_rect = value
+            self.update()
+
+    def _on_pill_anim_finished(self) -> None:
+        target = self._checked_button_rect()
+        if not target.isEmpty():
+            self._pill_rect = target
+            self.update()
+
+    def _sync_or_animate_pill(self, *, animate: bool) -> None:
+        if self._layout is not None:
+            self._layout.activate()
+        target = self._checked_button_rect()
+        if target.isEmpty():
+            self._pill_rect = QRectF()
+            self.update()
+            return
+        if not animate or not self._anim_enabled or not self.isVisible() or self._pill_rect.isEmpty():
+            if self._pill_anim.state() == QAbstractAnimation.State.Running:
+                self._pill_anim.stop()
+            self._pill_rect = target
+            self.update()
+            return
+        if self._pill_rect == target and self._pill_anim.state() != QAbstractAnimation.State.Running:
+            return
+        start = QRectF(self._pill_rect)
+        if self._pill_anim.state() == QAbstractAnimation.State.Running:
+            self._pill_anim.stop()
+        self._pill_anim.setStartValue(start)
+        self._pill_anim.setEndValue(target)
+        self._pill_anim.start()
 
     def add_option(
         self,
@@ -391,9 +471,11 @@ class SegmentedControl(QFrame):
 
         if len(self._order) == 1:
             btn.setChecked(True)
+            self._sync_or_animate_pill(animate=False)
         return btn
 
     def _on_button_clicked(self, clicked_btn: QPushButton) -> None:
+        self._sync_or_animate_pill(animate=True)
         for key, btn in self._buttons.items():
             if btn is clicked_btn:
                 self.current_changed.emit(key)
@@ -411,6 +493,7 @@ class SegmentedControl(QFrame):
             return False
         changed = not btn.isChecked()
         btn.setChecked(True)
+        self._sync_or_animate_pill(animate=changed)
         if emit and changed:
             self.current_changed.emit(key)
         return True
@@ -421,12 +504,40 @@ class SegmentedControl(QFrame):
     def button(self, key: str) -> Optional[QPushButton]:
         return self._buttons.get(key)
 
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self._pill_anim.state() != QAbstractAnimation.State.Running:
+            self._pill_rect = self._checked_button_rect()
+            self.update()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._pill_anim.state() != QAbstractAnimation.State.Running:
+            if self._layout is not None:
+                self._layout.activate()
+            self._pill_rect = self._checked_button_rect()
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        if self._pill_rect.isEmpty() or self._pill_rect.width() <= 2.0 or self._pill_rect.height() <= 2.0:
+            return
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(QColor(self._tokens.border), 1.0))
+            painter.setBrush(QColor(self._tokens.bg_surface))
+            painter.drawRoundedRect(self._pill_rect.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
+        finally:
+            painter.end()
+
     def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
         self._tokens = _current_tokens(theme)
         for key, icon_name in self._icon_names.items():
             if icon_name:
                 self._buttons[key].setIcon(get_icon(icon_name, 14, theme=self._tokens))
         _repolish(self)
+        self.update()
 
 
 # ---------------------------------------------------------------------------

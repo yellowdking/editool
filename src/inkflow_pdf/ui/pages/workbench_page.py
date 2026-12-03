@@ -1321,25 +1321,9 @@ class WorkbenchPage(QWidget):
         self._right_seg.apply_theme(t)
         self._queue_stats_badge.apply_theme(t)
 
-        self.setStyleSheet(
-            f"QWidget#WorkbenchPage {{ background-color: {t.bg_canvas}; }}"
-        )
-        self._left_pane.setStyleSheet(
-            f"QWidget#WorkbenchLeftPane {{ background-color: {t.bg_canvas}; }}"
-        )
         self._btn_add_files.setIcon(get_icon("plus", 14, t.text_primary, theme=t))
         self._btn_add_folder.setIcon(get_icon("folder-open", 14, t.text_primary, theme=t))
-        self._toolbar.setStyleSheet(
-            "QFrame#QueueCompactToolbar QPushButton[variant=\"ghost\"] { padding: 3px 6px; }"
-        )
-        self._right_pane.setStyleSheet(
-            f"QFrame#WorkbenchRightPane {{"
-            f" background-color: {t.bg_surface};"
-            f" border-left: 1px solid {t.border};"
-            f"}}"
-        )
         self._apply_queue_drag_style()
-        _repolish(self._toolbar)
 
     # ------------------------------------------------------------------
     # Additional Public Helpers for MainWindow & Tests
@@ -2031,19 +2015,10 @@ class WorkbenchPage(QWidget):
             self.add_files([folder])
 
     def _apply_queue_drag_style(self) -> None:
-        t = self._tokens
-        if self._drag_overlay_active:
-            self._queue_container.setStyleSheet(
-                f"QFrame#QueueListContainer {{"
-                f" background-color: {t.accent_soft};"
-                f" border: 1.5px dashed {t.accent};"
-                f" border-radius: 10px;"
-                f"}}"
-            )
-        else:
-            self._queue_container.setStyleSheet(
-                "QFrame#QueueListContainer { background: transparent; border: none; }"
-            )
+        want = bool(self._drag_overlay_active)
+        if self._queue_container.property("dragHover") != want:
+            self._queue_container.setProperty("dragHover", want)
+            _repolish(self._queue_container)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         mime = event.mimeData()

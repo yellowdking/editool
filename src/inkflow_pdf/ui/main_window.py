@@ -16,13 +16,25 @@ import threading
 import time
 from typing import Any, Optional, Sequence
 
-from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QFileSystemWatcher,
+    QObject,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QGuiApplication,
     QIcon,
     QKeySequence,
+    QPainter,
+    QPaintEvent,
+    QPixmap,
     QResizeEvent,
     QShortcut,
     QShowEvent,
@@ -276,6 +288,81 @@ def _resolve_shell_window_icon(tokens: ThemeTokens) -> QIcon:
 
 
 # ---------------------------------------------------------------------------
+# Theme Transition Cross-Fade Overlay
+# ---------------------------------------------------------------------------
+
+
+class _ThemeTransitionOverlay(QWidget):
+    """Non-interactive snapshot overlay that fades out smoothly on theme changes."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ThemeTransitionOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self._snapshot: QPixmap = QPixmap()
+        self._opacity: float = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.setDuration(220)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value_changed)
+        self._anim.finished.connect(self._on_anim_finished)
+        self.hide()
+
+    def opacity(self) -> float:
+        return self._opacity
+
+    def _on_anim_value_changed(self, value: object) -> None:
+        try:
+            self._opacity = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            self._opacity = 0.0
+        self.update()
+
+    def _on_anim_finished(self) -> None:
+        self._opacity = 0.0
+        self._snapshot = QPixmap()
+        self.hide()
+
+    def start_fade(self, pixmap: QPixmap, duration_ms: int = 220) -> None:
+        if pixmap.isNull():
+            self.stop_immediately()
+            return
+        self._anim.stop()
+        self._snapshot = pixmap
+        self._opacity = 1.0
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        self.raise_()
+        self.show()
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.setDuration(max(1, int(duration_ms)))
+        self._anim.start()
+        self.update()
+
+    def stop_immediately(self) -> None:
+        self._anim.stop()
+        self._opacity = 0.0
+        self._snapshot = QPixmap()
+        self.hide()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        if self._snapshot.isNull() or self._opacity <= 0.001:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setOpacity(self._opacity)
+        painter.drawPixmap(self.rect(), self._snapshot)
+        painter.end()
+
+
+# ---------------------------------------------------------------------------
 # Main Application Window
 # ---------------------------------------------------------------------------
 
@@ -350,12 +437,22 @@ class MainWindow(QMainWindow):
             "history": "history",
             "settings": "settings",
         }
+        self._theme_animations_enabled: bool = (
+            QGuiApplication.platformName().lower() != "offscreen"
+        )
+        self._theme_transition_duration_ms: int = 220
+        self._pending_theme_snapshot: Optional[QPixmap] = None
+        self._updates_suspended_for_theme: bool = False
 
         self._setup_window(cfg)
         self._build_shell(workbench_page=workbench_page, probe_ocr_on_init=probe_ocr_on_init)
+        self._transition_overlay = _ThemeTransitionOverlay(self.centralWidget())
         self._connect_signals()
         self._setup_shortcuts()
         self._setup_ipc_inbox_watcher()
+        register_fn = getattr(self.theme_manager, "register_window", None)
+        if callable(register_fn):
+            register_fn(self)
         self._apply_theme(self.theme_manager.tokens)
 
     # ------------------------------------------------------------------
@@ -525,6 +622,9 @@ class MainWindow(QMainWindow):
         self.set_current_page("workbench")
 
     def _connect_signals(self) -> None:
+        about_to_change = getattr(self.theme_manager, "theme_about_to_change", None)
+        if about_to_change is not None and hasattr(about_to_change, "connect"):
+            about_to_change.connect(self._on_theme_about_to_change)
         self.theme_manager.theme_changed.connect(self._apply_theme)
 
         # WorkbenchPage contract & convenience signals (safe getattr binding)
@@ -827,34 +927,88 @@ class MainWindow(QMainWindow):
             pass
         self.settings_page.sync_theme_mode(self.theme_manager.mode)
 
+    def set_theme_animation_enabled(
+        self, enabled: bool, *, duration_ms: int = 220
+    ) -> None:
+        self._theme_animations_enabled = bool(enabled)
+        self._theme_transition_duration_ms = max(1, int(duration_ms))
+        if not self._theme_animations_enabled and hasattr(self, "_transition_overlay"):
+            self._transition_overlay.stop_immediately()
+            self._pending_theme_snapshot = None
+
+    def is_theme_transition_active(self) -> bool:
+        return (
+            hasattr(self, "_transition_overlay")
+            and self._transition_overlay.isVisible()
+            and self._transition_overlay.opacity() > 0.001
+        )
+
+    def _on_theme_about_to_change(self, new_tokens: ThemeTokens) -> None:
+        if (
+            self._cleaned_up
+            or not self._theme_animations_enabled
+            or not self.isVisible()
+            or new_tokens.name == self._tokens.name
+        ):
+            return
+        central = self.centralWidget()
+        if central is None:
+            return
+        snap = central.grab()
+        self._transition_overlay.stop_immediately()
+        self._pending_theme_snapshot = snap
+        central.setUpdatesEnabled(False)
+        self._updates_suspended_for_theme = True
+
     def _on_settings_theme_changed(self, mode: ThemeMode) -> None:
         self.theme_manager.set_theme(mode)
 
     def _apply_theme(self, tokens: ThemeTokens) -> None:
-        self._tokens = tokens
-        self.setWindowIcon(_resolve_shell_window_icon(tokens))
-        self._brand_lbl.setPixmap(get_brand_pixmap(30, theme=tokens))
-        self._refresh_nav_styles()
+        try:
+            self._tokens = tokens
+            self.setWindowIcon(_resolve_shell_window_icon(tokens))
+            self._brand_lbl.setPixmap(get_brand_pixmap(30, theme=tokens))
+            self._refresh_nav_styles()
 
-        mod_label = "⌘" if sys.platform == "darwin" else "Ctrl+"
-        toggle_icon = "sun" if tokens.is_dark else "moon"
-        toggle_tip = (
-            f"切换至浅色主题 ({mod_label}Shift+T)"
-            if tokens.is_dark
-            else f"切换至深色主题 ({mod_label}Shift+T)"
-        )
-        self._theme_toggle_btn.setIcon(get_icon(toggle_icon, 18, theme=tokens))
-        self._theme_toggle_btn.setToolTip(toggle_tip)
+            mod_label = "⌘" if sys.platform == "darwin" else "Ctrl+"
+            toggle_icon = "sun" if tokens.is_dark else "moon"
+            toggle_tip = (
+                f"切换至浅色主题 ({mod_label}Shift+T)"
+                if tokens.is_dark
+                else f"切换至深色主题 ({mod_label}Shift+T)"
+            )
+            self._theme_toggle_btn.setIcon(get_icon(toggle_icon, 18, theme=tokens))
+            self._theme_toggle_btn.setToolTip(toggle_tip)
 
-        if hasattr(self.workbench_page, "apply_theme"):
-            try:
-                self.workbench_page.apply_theme(tokens)
-            except Exception:
-                pass
-        self.history_page.apply_theme(tokens)
-        self.settings_page.apply_theme(tokens)
-        self.toast.apply_theme(tokens)
-        apply_native_titlebar_theme(self, tokens)
+            if hasattr(self.workbench_page, "apply_theme"):
+                try:
+                    self.workbench_page.apply_theme(tokens)
+                except Exception:
+                    pass
+            self.history_page.apply_theme(tokens)
+            self.settings_page.apply_theme(tokens)
+            scroll_host = getattr(self.settings_page, "_scroll_host", None)
+            if scroll_host is not None:
+                scroll_host.setAutoFillBackground(True)
+            self.toast.apply_theme(tokens)
+            apply_native_titlebar_theme(self, tokens)
+        finally:
+            if self._updates_suspended_for_theme:
+                self._updates_suspended_for_theme = False
+                central = self.centralWidget()
+                if central is not None:
+                    central.setUpdatesEnabled(True)
+            snap = self._pending_theme_snapshot
+            self._pending_theme_snapshot = None
+            if (
+                snap is not None
+                and not snap.isNull()
+                and not self._cleaned_up
+                and hasattr(self, "_transition_overlay")
+            ):
+                self._transition_overlay.start_fade(
+                    snap, duration_ms=self._theme_transition_duration_ms
+                )
 
     def _refresh_nav_styles(self) -> None:
         t = self._tokens
@@ -1506,6 +1660,10 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "toast"):
             self.toast.reposition()
+        if hasattr(self, "_transition_overlay") and self._transition_overlay.isVisible():
+            central = self.centralWidget()
+            if central is not None:
+                self._transition_overlay.setGeometry(central.rect())
 
     def cleanup(self) -> None:
         """Idempotently stop workers, preview thread, IPC watcher, and clear credentials."""
@@ -1513,6 +1671,27 @@ class MainWindow(QMainWindow):
             return
         self._cleaned_up = True
         self._batch_cancel_flag.set()
+
+        if hasattr(self, "_transition_overlay"):
+            try:
+                self._transition_overlay.stop_immediately()
+            except Exception:
+                pass
+        self._pending_theme_snapshot = None
+        if self._updates_suspended_for_theme:
+            self._updates_suspended_for_theme = False
+            central = self.centralWidget()
+            if central is not None:
+                try:
+                    central.setUpdatesEnabled(True)
+                except Exception:
+                    pass
+        unregister_fn = getattr(getattr(self, "theme_manager", None), "unregister_window", None)
+        if callable(unregister_fn):
+            try:
+                unregister_fn(self)
+            except Exception:
+                pass
 
         # Stop IPC inbox timer & filesystem watcher
         if hasattr(self, "_ipc_poll_timer"):

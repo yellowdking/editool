@@ -1858,3 +1858,95 @@ def test_minimalist_copy_compliance_and_real_windows_zero_child_hwnd(
             timeout=30.0,
         )
         assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+
+def test_main_window_theme_transition_overlay_and_rapid_toggle(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "theme_anim_appdata"))
+    cfg_mgr = ConfigManager(tmp_path / "config.json")
+    hist_store = HistoryStore(tmp_path / "history.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.LIGHT, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        worker_manager=_FakeWorkerManager(),  # type: ignore[arg-type]
+        preview_service=PreviewService(),
+        workbench_page=_StubWorkbench(),
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    win.show()
+    QCoreApplication.processEvents()
+
+    try:
+        # 1. Default offscreen mode disables transition overlay so captures stay crisp
+        assert win.is_theme_transition_active() is False
+        win.toggle_theme()
+        QCoreApplication.processEvents()
+        assert theme_mgr.is_dark is True
+        assert win.is_theme_transition_active() is False
+        assert win._transition_overlay.isVisible() is False
+
+        win.toggle_theme()
+        QCoreApplication.processEvents()
+        assert theme_mgr.is_dark is False
+        assert win.is_theme_transition_active() is False
+
+        # 2. Explicitly enabling animation triggers non-blocking overlay on toggle_theme()
+        win.set_theme_animation_enabled(True, duration_ms=180)
+        win.toggle_theme()
+        QCoreApplication.processEvents()
+        assert theme_mgr.is_dark is True
+        assert win.is_theme_transition_active() is True
+        assert (
+            win._transition_overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            is True
+        )
+        assert (
+            win._transition_overlay.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+            is True
+        )
+        assert not win._transition_overlay._snapshot.isNull()
+
+        # Advance briefly mid-animation, then rapidly reverse theme without crashing
+        mid_deadline = time.monotonic() + 0.05
+        while time.monotonic() < mid_deadline:
+            QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 15)
+            time.sleep(0.01)
+
+        win.toggle_theme()
+        QCoreApplication.processEvents()
+        assert theme_mgr.is_dark is False
+        assert win.is_theme_transition_active() is True
+
+        # Advance ~280ms and verify overlay auto-hides and frees snapshot
+        fade_deadline = time.monotonic() + 0.28
+        while time.monotonic() < fade_deadline:
+            QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
+            time.sleep(0.015)
+        assert _process_until(lambda: not win.is_theme_transition_active(), timeout_sec=0.6)
+        assert win._transition_overlay.isVisible() is False
+        assert win._transition_overlay.opacity() <= 0.001
+        assert win._transition_overlay._snapshot.isNull()
+
+        # 3. Switching via SettingsPage segmented control also activates transition overlay
+        win.set_current_page("settings")
+        QCoreApplication.processEvents()
+        win.settings_page._theme_segment.set_current_key("dark", emit=True)
+        QCoreApplication.processEvents()
+        assert theme_mgr.is_dark is True
+        assert win.is_theme_transition_active() is True
+        assert _process_until(
+            lambda: (
+                not win.is_theme_transition_active()
+                and not win._transition_overlay.isVisible()
+            ),
+            timeout_sec=0.8,
+        )
+        assert win._transition_overlay._snapshot.isNull()
+    finally:
+        win.close()

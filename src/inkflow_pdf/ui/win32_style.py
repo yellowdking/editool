@@ -63,6 +63,7 @@ _PROXY_STYLE_ATTR = "_inkflow_proxy_style"
 _COMBO_OVERLAY_ATTR = "_inkflow_combo_arrow_overlay"
 _DWMAPI_CACHE: Optional[object] = None
 _USER32_CACHE: Optional[object] = None
+_LAST_APPLIED_DWM_THEME: dict[int, str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +206,8 @@ def apply_win32_window_theme(
         return False
 
     tokens = resolve_theme_tokens(theme)
+    if _LAST_APPLIED_DWM_THEME.get(hwnd) == tokens.name:
+        return True
     build = _get_windows_build()
     dark_flag = 1 if tokens.is_dark else 0
 
@@ -228,6 +231,7 @@ def apply_win32_window_theme(
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             )
+        _LAST_APPLIED_DWM_THEME[hwnd] = tokens.name
         return True
     except Exception:
         return False

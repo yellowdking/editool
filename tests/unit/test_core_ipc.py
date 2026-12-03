@@ -724,7 +724,7 @@ def _write_mock_worker(tmp_path: Path) -> Path:
                     else:
                         Path(out_path).write_bytes(b"ok-docx")
                         rep = ConvertReport(
-                            task_id=msg.task_id,
+                            task_id=msg.request_id,
                             source_path=pdf_path,
                             output_path=out_path,
                             status=QueueItemStatus.DONE,
@@ -1177,7 +1177,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.6.0 brand/version constants, PEP 508 markers, icon_gen, and version_info."""
+    """Verify v1.6.1 brand/version constants, PEP 508 markers, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1194,15 +1194,15 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.6.0"
+    assert inkflow_pdf.__version__ == "1.6.1"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.6.0"
+    assert pyproj["project"]["version"] == "1.6.1"
     assert "Windows & macOS" in pyproj["project"]["description"]
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
-    dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
+    dev_deps = [d.lower() for d in pyproj["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
     assert not any("pdf2docx" in d for d in deps)
     assert not any("opencv" in d for d in deps)
@@ -1234,10 +1234,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.6.0"
-    assert version_info.parse_version_quad(ver_str) == (1, 6, 0, 0)
+    assert ver_str == "1.6.1"
+    assert version_info.parse_version_quad(ver_str) == (1, 6, 1, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.6.0.0" in ver_content
+    assert "1.6.1.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1715,7 +1715,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "1.6.0"
+    assert data1["version"] == "1.6.1"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -2644,7 +2644,6 @@ def test_v160_posix_worker_manager_and_worker_entry_lifecycle(
     assert cancel_ev3.is_set()
     assert armed3 == [(0.8, 1)]
     assert "closed" in kqueue_calls
-
 
 
 

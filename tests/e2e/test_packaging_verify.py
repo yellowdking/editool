@@ -54,8 +54,8 @@ RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "1.6.0"
-EXPECTED_VERSION_QUAD = (1, 6, 0, 0)
+EXPECTED_VERSION = "1.6.1"
+EXPECTED_VERSION_QUAD = (1, 6, 1, 0)
 MAX_RELEASE_ASSET_BYTES = 100 * 1024 * 1024  # 100 MiB hard gate
 MAX_MACOS_DMG_BYTES = 75 * 1024 * 1024  # 75 MiB macOS DMG gate
 MAX_SLIM_EXE_BYTES = 73 * 1024 * 1024  # 73 MiB V1.3 slimming gate (baseline 74.95 MiB -> ~67 MiB)
@@ -411,7 +411,7 @@ def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource check")
 def test_single_file_pe_version_info_and_embedded_icon() -> None:
-    """Verify PE VSVersionInfo contains 1.6.0 / 1.6.0.0 / EdiTool and RT_GROUP_ICON is embedded."""
+    """Verify PE VSVersionInfo contains 1.6.1 / 1.6.1.0 / EdiTool and RT_GROUP_ICON is embedded."""
     assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
 
     class _VS_FIXEDFILEINFO(ctypes.Structure):
@@ -471,7 +471,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "1.6.0.0" in utf16_text
+    assert "1.6.1.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
