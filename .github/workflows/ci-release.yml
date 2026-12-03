@@ -1,8 +1,533 @@
-name: CI Disabled During Merge
+name: CI & Cross-Platform Release
+
 on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'release-line' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
-  noop:
-    runs-on: ubuntu-latest
+  build-windows:
+    name: Test, Build & Verify Windows (x64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.release_check.outputs.should_release }}
+      release_tag: ${{ steps.release_check.outputs.release_tag }}
+    env:
+      QT_QPA_PLATFORM: "offscreen"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
     steps:
-      - run: echo "merge in progress"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Verify tag matches pyproject.toml version (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+          if ("v$ver" -ne $tag) {
+            Write-Error "Tag '$tag' does not match pyproject.toml version 'v$ver'."
+            exit 1
+          }
+          Write-Host "Verified tag $tag matches pyproject.toml version $ver."
+
+      - name: Create virtual environment & install locked dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\pip.exe install --prefer-binary -r requirements.txt -r requirements-dev.txt
+          .\.venv\Scripts\pip.exe install --no-deps -e .
+
+      - name: Log Windows runner environment (Python, CJK fonts, WinRT OCR)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "artifacts" -Force | Out-Null
+          @'
+          import os, sys
+          from pathlib import Path
+          from inkflow_pdf.engine.ocr import WinRTOCRBackend
+          py_ver = sys.version.split()[0]
+          fdir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+          fonts = ["msyh.ttc", "msyhbd.ttc", "simsun.ttc", "simhei.ttf", "simfang.ttf", "simkai.ttf", "simsunb.ttf", "SimsunExtG.ttf", "mingliub.ttc", "segoeui.ttf"]
+          found_fonts = [f for f in fonts if (fdir / f).is_file()]
+          missing_fonts = [f for f in fonts if not (fdir / f).is_file()]
+          b = WinRTOCRBackend()
+          try:
+              ocr_avail = b.is_available()
+              ocr_langs = b.available_languages()
+          finally:
+              b.close()
+          print("Python:", sys.version)
+          print("Found fonts:", found_fonts)
+          print("Missing fonts:", missing_fonts)
+          print("WinRT OCR available:", ocr_avail, "languages:", ocr_langs)
+          summary = f"Python={py_ver} | FoundFonts={','.join(found_fonts) or 'none'} | MissingFonts={','.join(missing_fonts) or 'none'} | WinRTOCR={ocr_avail}({','.join(ocr_langs) or 'none'})"
+          print(f"::notice title=RunnerEnv-Windows::{summary}")
+          '@ | .\.venv\Scripts\python.exe -
+
+      - name: Run unit tests
+        shell: pwsh
+        run: .\.venv\Scripts\pytest.exe tests/unit -v --junitxml=artifacts/unit-junit.xml
+
+      - name: Generate offline benchmark fixtures
+        shell: pwsh
+        run: .\.venv\Scripts\python.exe -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
+
+      - name: Run offline benchmark verification suite
+        shell: pwsh
+        run: .\.venv\Scripts\pytest.exe tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
+
+      - name: Run GUI smoke test & 12-scene dual-theme capture
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -m inkflow_pdf --smoke-test
+          .\.venv\Scripts\python.exe -m inkflow_pdf --capture-dir artifacts\captures
+
+      - name: Build Windows single-file EXE & portable ZIP (<= 100 MiB)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
+          foreach ($asset in @("dist\EdiTool-windows-x64.exe", "dist\EdiTool-windows-x64.zip", "dist\SHA256SUMS.txt")) {
+            if (-not (Test-Path -LiteralPath $asset)) {
+              Write-Error "Expected release asset not found: $asset"
+              exit 1
+            }
+          }
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Run E2E GUI & single-file packaging verification
+        shell: pwsh
+        run: .\.venv\Scripts\pytest.exe tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+
+      - name: Publish pytest failure annotations
+        if: failure()
+        shell: pwsh
+        run: |
+          @'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def _esc(val: str) -> str:
+              return (
+                  val.replace("%", "%25")
+                  .replace("\r", " ")
+                  .replace("\n", " | ")
+              )
+
+          art_dir = Path("artifacts")
+          for xml_file in sorted(art_dir.glob("*-junit.xml")):
+              suite = xml_file.stem.removesuffix("-junit")
+              try:
+                  root = ET.parse(xml_file).getroot()
+              except Exception as exc:
+                  print(f"::warning title={suite}-junit::Failed to parse {xml_file.name}: {exc}")
+                  continue
+              for tc in root.iter("testcase"):
+                  cls = tc.attrib.get("classname", "")
+                  name = tc.attrib.get("name", "unknown")
+                  test_id = f"{cls.split('.')[-1]}.{name}" if cls else name
+                  for tag in ("failure", "error"):
+                      node = tc.find(tag)
+                      if node is None:
+                          continue
+                      msg = (node.attrib.get("message") or "").strip()
+                      body = (node.text or "").strip()
+                      combined = f"{msg} -- {body}" if (msg and body and msg not in body) else (body or msg or tag)
+                      snippet = _esc(" ".join(combined.split()))[:400]
+                      print(f"::error title={suite}:{_esc(test_id)}::{snippet}")
+          '@ | .\.venv\Scripts\python.exe -
+
+      - name: Upload Windows single-file release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: editool-windows-x64
+          path: |
+            dist/EdiTool-windows-x64.exe
+            dist/EdiTool-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Upload 12-scene dual-theme visual captures (Windows)
+        uses: actions/upload-artifact@v4
+        with:
+          name: editool-visual-captures-windows
+          path: artifacts/captures/*.png
+          if-no-files-found: error
+
+      - name: Check version tag for automatic release
+        id: release_check
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref }}"
+          $refName = "${{ github.ref_name }}"
+
+          if ($ref.StartsWith("refs/tags/v")) {
+            Write-Host "Triggered by tag push: $refName"
+            "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "release_tag=$refName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } elseif ($ref -eq "refs/heads/main") {
+            $ver = (.\.venv\Scripts\python.exe -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+            if ([string]::IsNullOrWhiteSpace($ver)) {
+              Write-Error "Failed to read project version from pyproject.toml"
+              exit 1
+            }
+            $tag = "v$ver"
+            git fetch --tags --quiet
+            $existing = (git tag -l $tag)
+            if ([string]::IsNullOrWhiteSpace($existing)) {
+              Write-Host "Tag $tag does not exist yet; will publish Release $tag."
+              "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            } else {
+              Write-Host "Tag $tag already exists; skipping automatic release."
+              "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            }
+          } else {
+            Write-Host "Not a main push or v* tag ($ref); skipping release."
+            "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "release_tag=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+  build-macos:
+    name: Test, Build & Verify macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            expected_machine: arm64
+            asset: EdiTool-macos-arm64.dmg
+          - arch: x64
+            runner: macos-15-intel
+            expected_machine: x86_64
+            asset: EdiTool-macos-x64.dmg
+    permissions:
+      contents: read
+    env:
+      QT_QPA_PLATFORM: "offscreen"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Verify host machine architecture
+        run: |
+          python3 -c "import platform; m = platform.machine(); assert m == '${{ matrix.expected_machine }}', f'Expected ${{ matrix.expected_machine }}, got {m}'"
+
+      - name: Create virtual environment & install dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install --prefer-binary -e ".[dev]"
+
+      - name: Log macOS runner environment (Python, CJK fonts, Vision OCR)
+        run: |
+          mkdir -p artifacts
+          .venv/bin/python - <<'PY'
+          import platform, sys
+          from inkflow_pdf.engine.cjk_fonts import find_system_font
+          from inkflow_pdf.engine.ocr import get_default_ocr_backend
+
+          py_ver = sys.version.split()[0]
+          sans = find_system_font("sans")
+          serif = find_system_font("serif")
+          mono = find_system_font("mono")
+          backend = get_default_ocr_backend()
+          avail = backend.is_available()
+          langs = backend.available_languages() if hasattr(backend, "available_languages") else []
+          if hasattr(backend, "close"):
+              backend.close()
+          print("Python:", sys.version, "Machine:", platform.machine())
+          print("Fonts:", {"sans": sans, "serif": serif, "mono": mono})
+          print("Vision OCR available:", avail, "languages:", langs)
+          print(f"::notice title=RunnerEnv-macOS-${{ matrix.arch }}::Python={py_ver} | Machine={platform.machine()} | Sans={sans} | VisionOCR={avail}({','.join(langs) or 'none'})")
+          PY
+
+      - name: Run unit tests
+        run: .venv/bin/pytest tests/unit -v --junitxml=artifacts/unit-junit.xml
+
+      - name: Generate offline benchmark fixtures
+        run: .venv/bin/python -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
+
+      - name: Run offline benchmark verification suite
+        run: .venv/bin/pytest tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
+
+      - name: Run GUI smoke test & 12-scene dual-theme capture
+        run: |
+          .venv/bin/python -m inkflow_pdf --smoke-test
+          .venv/bin/python -m inkflow_pdf --capture-dir artifacts/captures
+
+      - name: Import Apple Developer ID certificate (optional)
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
+            echo "No Developer ID certificate configured; build_macos.sh will use \$0 Ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/editool-signing.keychain-db"
+          KEYCHAIN_PASS="editool-ci-keychain"
+          CERT_PATH="$RUNNER_TEMP/dev_id.p12"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Build & sign macOS .app and .dmg (<= 75 MiB)
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -eo pipefail
+          mkdir -p artifacts
+          chmod +x packaging/build_macos.sh
+          bash packaging/build_macos.sh \
+            --arch "${{ matrix.arch }}" \
+            --python ".venv/bin/python" \
+            --pyinstaller ".venv/bin/pyinstaller" 2>&1 | tee artifacts/build-macos.log
+          ASSET_PATH="dist/${{ matrix.asset }}"
+          test -f "$ASSET_PATH"
+          DMG_BYTES="$(stat -f%z "$ASSET_PATH")"
+          DMG_SHA256="$(shasum -a 256 "$ASSET_PATH" | awk '{print $1}')"
+          echo "::notice title=Package-macOS-${{ matrix.arch }}::dmg=${DMG_BYTES} sha256=${DMG_SHA256}"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/editool-signing.keychain-db"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+      - name: Run E2E GUI & macOS packaging verification
+        run: .venv/bin/pytest tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+
+      - name: Publish pytest failure annotations
+        if: failure()
+        run: |
+          .venv/bin/python - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def _esc(val: str) -> str:
+              return val.replace("%", "%25").replace("\r", " ").replace("\n", " | ")
+
+          art_dir = Path("artifacts")
+          for xml_file in sorted(art_dir.glob("*-junit.xml")):
+              suite = xml_file.stem.removesuffix("-junit")
+              try:
+                  root = ET.parse(xml_file).getroot()
+              except Exception as exc:
+                  print(f"::warning title={suite}-junit::Failed to parse {xml_file.name}: {exc}")
+                  continue
+              for tc in root.iter("testcase"):
+                  cls = tc.attrib.get("classname", "")
+                  name = tc.attrib.get("name", "unknown")
+                  test_id = f"{cls.split('.')[-1]}.{name}" if cls else name
+                  for tag in ("failure", "error"):
+                      node = tc.find(tag)
+                      if node is None:
+                          continue
+                      msg = (node.attrib.get("message") or "").strip()
+                      body = (node.text or "").strip()
+                      combined = f"{msg} -- {body}" if (msg and body and msg not in body) else (body or msg or tag)
+                      snippet = _esc(" ".join(combined.split()))[:400]
+                      print(f"::error title={suite}:{_esc(test_id)}::{snippet}")
+
+          build_log = art_dir / "build-macos.log"
+          if build_log.is_file():
+              tail = build_log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+              snippet = _esc("\n".join(tail))[:900]
+              if snippet:
+                  print(f"::error title=build-macos-${{ matrix.arch }}::{snippet}")
+          PY
+
+      - name: Upload macOS release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: editool-macos-${{ matrix.arch }}
+          path: |
+            dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+      - name: Upload 12-scene dual-theme visual captures (macOS ${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: editool-visual-captures-macos-${{ matrix.arch }}
+          path: artifacts/captures/*.png
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: needs.build-windows.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: editool-windows-x64
+          path: dist
+
+      - name: Download macOS arm64 release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: editool-macos-arm64
+          path: dist
+
+      - name: Download macOS x64 release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: editool-macos-x64
+          path: dist
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum \
+            EdiTool-windows-x64.exe \
+            EdiTool-windows-x64.zip \
+            EdiTool-macos-arm64.dmg \
+            EdiTool-macos-x64.dmg \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-windows.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: "EdiTool ${{ needs.build-windows.outputs.release_tag }}"
+          generate_release_notes: true
+          body: |
+            ### 下载说明
+            - **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M1–M4) 安装镜像，拖入「应用程序」即可使用。
+            - **`EdiTool-macos-x64.dmg`**：macOS 14.0+ (Intel) 安装镜像，拖入「应用程序」即可使用。
+            - **`EdiTool-windows-x64.exe`**：Windows 10/11 (64-bit) 单文件免安装程序，下载后直接运行。
+            - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
+            - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
+
+            ### V1.6.0 更新内容
+            - 全面支持 macOS 14.0+（Apple Silicon & Intel），适配 Retina 屏幕、原生菜单栏、访达定位与系统离线识别
+            - 新增 PDF 关联打开、多端统一文档排版与字体映射
+
+            > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
+          files: |
+            dist/EdiTool-windows-x64.exe
+            dist/EdiTool-windows-x64.zip
+            dist/EdiTool-macos-arm64.dmg
+            dist/EdiTool-macos-x64.dmg
+            dist/SHA256SUMS.txt
+
+      - name: Clean up temporary stage/* branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          list_url = f"https://api.github.com/repos/{repo}/git/matching-refs/heads/stage/"
+          req = urllib.request.Request(list_url, headers=headers)
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  refs = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  refs = []
+              else:
+                  print(f"Warning: failed to list stage/* branches (HTTP {exc.code}); skipping.")
+                  refs = []
+
+          if not isinstance(refs, list):
+              refs = []
+
+          stage_refs = [
+              r.get("ref", "")
+              for r in refs
+              if isinstance(r, dict) and str(r.get("ref", "")).startswith("refs/heads/stage/")
+          ]
+          if not stage_refs:
+              print("No temporary stage/* branches found; skipping cleanup.")
+              raise SystemExit(0)
+
+          for full_ref in stage_refs:
+              suffix = full_ref.removeprefix("refs/")
+              encoded = urllib.parse.quote(suffix, safe="/")
+              del_url = f"https://api.github.com/repos/{repo}/git/refs/{encoded}"
+              del_req = urllib.request.Request(del_url, headers=headers, method="DELETE")
+              try:
+                  with urllib.request.urlopen(del_req, timeout=20):
+                      print(f"Deleted temporary branch: {full_ref}")
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (404, 422):
+                      print(f"Branch already removed: {full_ref}")
+                  else:
+                      print(f"Warning: could not delete {full_ref} (HTTP {exc.code})")
+          PY
