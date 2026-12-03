@@ -23,6 +23,8 @@ from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
 UI_FONT_FAMILIES: tuple[str, ...] = (
     ".AppleSystemUIFont",
     "PingFang SC",
+    "Heiti SC",
+    "Songti SC",
     "Hiragino Sans GB",
     "Segoe UI Variable Text",
     "Segoe UI",
@@ -40,8 +42,8 @@ MONO_FONT_FAMILIES: tuple[str, ...] = (
 )
 
 UI_FONT_CSS: str = (
-    '.AppleSystemUIFont, -apple-system, "PingFang SC", "Hiragino Sans GB", '
-    '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+    '.AppleSystemUIFont, -apple-system, "PingFang SC", "Heiti SC", "Songti SC", '
+    '"Hiragino Sans GB", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
 )
 MONO_FONT_CSS: str = '"SF Mono", "Menlo", "Monaco", "Cascadia Mono", "Consolas", monospace'
 

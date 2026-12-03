@@ -89,18 +89,45 @@ def qapp() -> QApplication:
     if app is None:
         app = QApplication([])
     assert isinstance(app, QApplication)
-    # Register Windows system fonts when Qt offscreen starts with an empty font database
+    # Register system fonts when Qt offscreen starts with an empty font database
     if not QFontDatabase.families():
-        for font_file in (
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\msyhbd.ttc",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\consola.ttf",
-            r"C:\Windows\Fonts\consolab.ttf",
-        ):
-            if Path(font_file).is_file():
-                QFontDatabase.addApplicationFont(font_file)
+        candidates: list[Path] = []
+        if sys.platform == "darwin":
+            candidates.extend(
+                [
+                    Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                    Path("/System/Library/Fonts/Menlo.ttc"),
+                ]
+            )
+            try:
+                from inkflow_pdf.engine.cjk_fonts import find_system_font
+
+                for role in ("sans", "mono", "serif"):
+                    found = find_system_font(role)
+                    if found is not None:
+                        p = Path(found[0] if isinstance(found, tuple) else found)
+                        if p.is_file() and p.name.lower() not in ("pingfang.ttc", "pingfangui.ttc"):
+                            candidates.append(p)
+            except Exception:
+                pass
+        else:
+            candidates.extend(
+                [
+                    Path(r"C:\Windows\Fonts\msyh.ttc"),
+                    Path(r"C:\Windows\Fonts\msyhbd.ttc"),
+                    Path(r"C:\Windows\Fonts\segoeui.ttf"),
+                    Path(r"C:\Windows\Fonts\segoeuib.ttf"),
+                    Path(r"C:\Windows\Fonts\consola.ttf"),
+                    Path(r"C:\Windows\Fonts\consolab.ttf"),
+                ]
+            )
+        seen_fonts: set[Path] = set()
+        for font_file in candidates:
+            if font_file not in seen_fonts and font_file.is_file():
+                seen_fonts.add(font_file)
+                QFontDatabase.addApplicationFont(str(font_file))
     mgr = ThemeManager(mode=ThemeMode.LIGHT, app=app)
     mgr.apply_to_app(app)
     return app

@@ -2217,20 +2217,33 @@ def test_font_table_bidirectional_alt_name_and_find_system_font(
     import pymupdf as real_fitz
 
     monkeypatch.setattr(cjk_fonts.sys, "platform", "darwin")
+    monkeypatch.setattr(real_fitz, "Font", _FakeFitzFont)
+
+    # When only Sequoia Reserved/PingFangUI.ttc is present, lock PingFangSC-Regular (idx 3)
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: str(self).replace("\\", "/") == str(sequoia_pf).replace("\\", "/"),
+    )
+    mac_pf = find_system_font("sans")
+    assert mac_pf is not None
+    assert mac_pf[0].name == "PingFangUI.ttc"
+    assert mac_pf[1] == 3  # PingFangSC-Regular!
+
+    # When Supplemental/Songti.ttc is also present, prefer FreeType-safe Songti.ttc over PingFangUI.ttc
     monkeypatch.setattr(
         Path,
         "is_file",
         lambda self: str(self).replace("\\", "/") in {str(sequoia_pf).replace("\\", "/"), str(songti_ttc).replace("\\", "/")},
     )
-    monkeypatch.setattr(real_fitz, "Font", _FakeFitzFont)
-
     mac_sans = find_system_font("sans")
     assert mac_sans is not None
-    assert mac_sans[0].name == "PingFangUI.ttc"
-    assert mac_sans[1] == 3  # PingFangSC-Regular!
+    assert mac_sans[0].name == "Songti.ttc"
+    assert mac_sans[1] == 2  # Songti SC Regular!
 
     mac_extb = find_system_font("serif", require_ext_b=True)
     assert mac_extb is not None
     assert mac_extb[0].name == "Songti.ttc"
     assert mac_extb[1] == 2  # Songti SC Regular with Ext-B glyph!
+
 

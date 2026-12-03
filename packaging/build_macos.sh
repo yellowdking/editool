@@ -99,8 +99,9 @@ while IFS= read -r -d '' bin_file; do
 done < <(find "$APP_BUNDLE" -type f -print0)
 
 # 3. Verify no forbidden multi-arch Mach-O or bloated binaries leaked into .app
-if find "$APP_BUNDLE" \( -name "*opencv*" -o -name "*cv2*" -o -name "*_rust*" -o -name "*_cffi_backend*" \) | grep -q .; then
-  echo "[build_macos] Forbidden bloated libraries found inside $APP_BUNDLE" >&2
+bad_libs="$(find "$APP_BUNDLE" \( -name "*opencv*" -o -name "*cv2*" -o -name "*_rust*" -o -name "*_cffi_backend*" \) -print -quit)"
+if [[ -n "$bad_libs" ]]; then
+  echo "[build_macos] Forbidden bloated libraries found inside $APP_BUNDLE: $bad_libs" >&2
   exit 1
 fi
 
@@ -129,16 +130,24 @@ sign_one() {
   fi
 }
 
-# 4a. Sign dynamic libraries and extension modules
-while IFS= read -r -d '' lib_file; do
-  sign_one "$lib_file" 0
-done < <(find "$APP_BUNDLE/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+# 4a. Sign all Mach-O regular files under Contents/ (excluding main executable)
+while IFS= read -r -d '' bin_file; do
+  if [[ "$bin_file" == "$APP_EXEC" ]]; then
+    continue
+  fi
+  if file -b "$bin_file" | grep -q "Mach-O"; then
+    sign_one "$bin_file" 0
+  fi
+done < <(find "$APP_BUNDLE/Contents" -type f ! -type l -print0)
 
-# 4b. Sign embedded frameworks
-if [[ -d "$APP_BUNDLE/Contents/Frameworks" ]]; then
-  while IFS= read -r -d '' fw_dir; do
-    sign_one "$fw_dir" 0
-  done < <(find "$APP_BUNDLE/Contents/Frameworks" -maxdepth 2 -type d -name "*.framework" -print0)
+# 4b. Sign embedded *.framework bundles at any depth (deepest first)
+if [[ -d "$APP_BUNDLE/Contents" ]]; then
+  while IFS= read -r fw_dir; do
+    [[ -n "$fw_dir" ]] && sign_one "$fw_dir" 0
+  done < <(
+    find "$APP_BUNDLE/Contents" -type d -name "*.framework" | \
+      awk '{ print length($0) "\t" $0 }' | sort -rn | cut -f2-
+  )
 fi
 
 # 4c. Sign main executable and outer .app bundle

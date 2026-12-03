@@ -19,6 +19,7 @@ Responsibilities:
 from __future__ import annotations
 
 import copy
+import io
 import os
 from pathlib import Path
 import re
@@ -1170,35 +1171,38 @@ _WIN_FONT_FILES: dict[str, tuple[str, ...]] = {
 
 _MAC_FONT_FILES: dict[str, tuple[str, ...]] = {
     "sans": (
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
     ),
     "sans_bold": (
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
     ),
     "simhei": (
         "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
         "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
     ),
     "serif": (
         "/System/Library/Fonts/Supplemental/Songti.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
     ),
     "simfang": (
         "/System/Library/Fonts/Supplemental/STFangsong.ttf",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/Supplemental/Kaiti.ttc",
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
@@ -1206,14 +1210,15 @@ _MAC_FONT_FILES: dict[str, tuple[str, ...]] = {
     "simkai": (
         "/System/Library/Fonts/Supplemental/Kaiti.ttc",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
     ),
     "simsun_extb": (
         "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     ),
     "mono": (
@@ -1337,6 +1342,27 @@ def _score_ttc_face(face_name: str, norm_role: str, *, has_20000: bool = False) 
     return score
 
 
+def _can_pil_render_glyphs(font_path: Path, index: int, sample: str) -> bool:
+    """Return True when Pillow FreeType actually inks non-blank pixels for ``sample``."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return True
+
+    if not os.path.isfile(os.fspath(font_path)):
+        # Allow unit tests mocking Path.is_file() + fitz.Font without real font files on disk
+        return True
+
+    try:
+        pil_font = ImageFont.truetype(os.fspath(font_path), 24, index=index)
+        canvas = Image.new("L", (96, 48), 255)
+        draw = ImageDraw.Draw(canvas)
+        draw.text((4, 8), sample, fill=0, font=pil_font)
+        return bool(canvas.getextrema()[0] < 200)
+    except Exception:
+        return False
+
+
 def _select_font_face_index(
     fitz_mod: Any,
     font_path: Path,
@@ -1345,6 +1371,8 @@ def _select_font_face_index(
     require_ext_b: bool,
 ) -> int | None:
     """Inspect ``font_path`` (single font or TTC collection) and return matching face index."""
+    is_cjk_role = norm_role not in ("mono", "latin", "latin_bold", "latin_italic")
+    sample = "中文测试" if is_cjk_role else "Test123"
     is_ttc = font_path.suffix.lower() in _TTC_EXTENSIONS
     if not is_ttc:
         try:
@@ -1353,11 +1381,12 @@ def _select_font_face_index(
             return None
         if require_ext_b and int(font.has_glyph(0x20BB7)) <= 0:
             return None
+        if not require_ext_b and not _can_pil_render_glyphs(font_path, 0, sample):
+            return None
         return 0
 
     best_idx: int | None = None
     best_score = -10_000
-    is_cjk_role = norm_role not in ("mono", "latin", "latin_bold", "latin_italic")
 
     for idx in range(64):
         try:
@@ -1368,6 +1397,8 @@ def _select_font_face_index(
         if require_ext_b and int(font.has_glyph(0x20BB7)) <= 0:
             continue
         if is_cjk_role and not require_ext_b and int(font.has_glyph(0x4E2D)) <= 0:
+            continue
+        if not require_ext_b and not _can_pil_render_glyphs(font_path, idx, sample):
             continue
 
         has_20000 = bool(require_ext_b and int(font.has_glyph(0x20000)) > 0)
@@ -1465,6 +1496,35 @@ def find_system_font(
     return None
 
 
+def load_pil_font(role: str = "sans", size: int = 24) -> Any:
+    """Load a Pillow TrueType font for ``role`` guaranteed to render non-blank glyphs.
+
+    Falls back to PyMuPDF's embedded ``china-s`` TrueType buffer when no system
+    font can actually ink pixels under FreeType (e.g. macOS ``hvgl`` TTCs).
+    """
+    from PIL import ImageFont
+
+    norm_role = _ROLE_ALIASES.get((role or "sans").strip().lower(), "sans")
+    is_cjk = norm_role not in ("mono", "latin", "latin_bold", "latin_italic")
+    sample = "中文测试" if is_cjk else "Test123"
+
+    spec = find_system_font(norm_role)
+    if spec is not None:
+        font_path, face_idx = spec
+        try:
+            if _can_pil_render_glyphs(font_path, face_idx, sample):
+                return ImageFont.truetype(os.fspath(font_path), size, index=face_idx)
+        except Exception:
+            pass
+
+    try:
+        import pymupdf as fitz_mod
+    except ImportError:
+        import fitz as fitz_mod  # type: ignore[no-redef]
+
+    return ImageFont.truetype(io.BytesIO(bytes(fitz_mod.Font("china-s").buffer)), size)
+
+
 __all__ = [
     "DEFAULT_CJK_FONT",
     "DEFAULT_EXTB_FONT",
@@ -1483,6 +1543,7 @@ __all__ = [
     "is_astral_cjk",
     "is_cjk_char",
     "is_cjk_ideograph",
+    "load_pil_font",
     "map_pdf_font",
     "resolve_font_name",
     "set_run_fonts",

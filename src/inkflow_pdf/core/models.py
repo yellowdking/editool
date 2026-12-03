@@ -21,6 +21,12 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _cross_platform_basename(path: str) -> str:
+    """Extract filename across both POSIX '/' and Windows '\\' separators."""
+    norm = str(path).replace("\\", "/").rstrip("/")
+    return norm.rsplit("/", 1)[-1] if "/" in norm else norm
+
+
 def _enum_from(enum_cls: type[Enum], value: Any, default: Any) -> Any:
     if isinstance(value, enum_cls):
         return value
@@ -678,7 +684,7 @@ class FilePreflight:
 
     def __post_init__(self) -> None:
         if not self.file_name and self.file_path:
-            self.file_name = os.path.basename(self.file_path)
+            self.file_name = _cross_platform_basename(self.file_path)
 
     @property
     def is_ok(self) -> bool:
@@ -929,7 +935,7 @@ class HistoryRecord:
 
     def __post_init__(self) -> None:
         if not self.source_name and self.source_path:
-            self.source_name = os.path.basename(self.source_path)
+            self.source_name = _cross_platform_basename(self.source_path)
 
     @classmethod
     def from_report(
@@ -938,7 +944,7 @@ class HistoryRecord:
         return cls(
             task_id=report.task_id,
             source_path=report.source_path,
-            source_name=os.path.basename(report.source_path) if report.source_path else "",
+            source_name=_cross_platform_basename(report.source_path) if report.source_path else "",
             output_path=report.output_path,
             status=report.status,
             error_code=report.error_code,

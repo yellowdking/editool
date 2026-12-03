@@ -576,13 +576,31 @@ def _apply_workbench_scene(
         fn(scene_id)
 
 
+def _can_freetype_render_cjk(font_path: Path) -> bool:
+    """Verify via Pillow FreeType that ``font_path`` renders dark CJK ink (rejects Apple hvgl)."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        font = ImageFont.truetype(str(font_path), 24)
+        canvas = Image.new("L", (120, 40), 255)
+        draw = ImageDraw.Draw(canvas)
+        draw.text((6, 4), "中文测试", font=font, fill=0)
+        extrema = canvas.getextrema()
+        return bool(isinstance(extrema, tuple) and extrema[0] < 200)
+    except ImportError:
+        return True
+    except Exception:
+        return False
+
+
 def _ensure_offscreen_fonts() -> None:
     """Ensure CJK & UI fonts are registered under Qt ``offscreen`` platform.
 
     Registers existing system font files (Windows ``WINDIR/Fonts`` or macOS
-    Sonoma/Sequoia system fonts via ``find_system_font`` + fallback paths), and
-    falls back to PyMuPDF's embedded ``china-s`` TrueType font buffer if no CJK
-    family is present so captured screenshots never render tofu squares.
+    FreeType-compatible system fonts via ``find_system_font`` + fallback paths),
+    verifies FreeType rasterization via Pillow when available, and falls back to
+    PyMuPDF's embedded ``china-s`` TrueType font buffer if no CJK family renders
+    so captured screenshots never render tofu squares.
     """
     if sys.platform not in ("win32", "darwin"):
         return
@@ -595,22 +613,10 @@ def _ensure_offscreen_fonts() -> None:
         loaded = set(QFontDatabase.families())
         if sys.platform == "win32" and "Microsoft YaHei UI" in loaded and "Segoe UI" in loaded:
             return
-        if sys.platform == "darwin" and "PingFang SC" in loaded and ("Menlo" in loaded or "SF Mono" in loaded):
+        if sys.platform == "darwin" and (loaded & {"Heiti SC", "Songti SC", "STHeiti"}) and "Menlo" in loaded:
             return
 
         font_paths: list[Path] = []
-        try:
-            from inkflow_pdf.engine.cjk_fonts import find_system_font
-
-            for role in ("sans", "mono", "serif"):
-                found = find_system_font(role)
-                if found is not None:
-                    p = Path(found[0] if isinstance(found, tuple) else found)
-                    if p.is_file():
-                        font_paths.append(p)
-        except Exception:
-            pass
-
         if sys.platform == "win32":
             fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
             if fonts_dir.is_dir():
@@ -634,32 +640,46 @@ def _ensure_offscreen_fonts() -> None:
         else:
             font_paths.extend(
                 [
-                    Path("/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"),
-                    Path("/System/Library/Fonts/PingFang.ttc"),
                     Path("/System/Library/Fonts/STHeiti Medium.ttc"),
-                    Path("/System/Library/Fonts/Menlo.ttc"),
-                    Path("/System/Library/Fonts/SFNS.ttf"),
-                    Path("/System/Library/Fonts/SFNSMono.ttf"),
                     Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                    Path("/System/Library/Fonts/Menlo.ttc"),
                     Path("/System/Library/Fonts/Supplemental/Kaiti.ttc"),
                 ]
             )
+            try:
+                from inkflow_pdf.engine.cjk_fonts import find_system_font
+
+                for role in ("sans", "mono", "serif"):
+                    found = find_system_font(role)
+                    if found is not None:
+                        p = Path(found[0] if isinstance(found, tuple) else found)
+                        if p.is_file() and p.name.lower() not in ("pingfang.ttc", "pingfangui.ttc"):
+                            font_paths.append(p)
+            except Exception:
+                pass
 
         seen: set[Path] = set()
+        cjk_rendered = False
         for fpath in font_paths:
             if fpath not in seen and fpath.is_file():
                 seen.add(fpath)
+                if sys.platform == "darwin" and fpath.name.lower() in ("pingfang.ttc", "pingfangui.ttc"):
+                    continue
+                if sys.platform == "darwin" and not cjk_rendered:
+                    if _can_freetype_render_cjk(fpath):
+                        cjk_rendered = True
                 QFontDatabase.addApplicationFont(str(fpath))
 
-        # Guarantee at least one CJK font family is registered even on stripped Server images
+        # Guarantee at least one FreeType-renderable CJK font family is registered
         loaded_after = set(QFontDatabase.families())
         cjk_families = {
             "Microsoft YaHei UI",
             "Microsoft YaHei",
-            "PingFang SC",
             "Heiti SC",
             "Songti SC",
             "STHeiti",
+            "Kaiti SC",
             "SimSun",
             "NSimSun",
             "SimHei",
@@ -668,7 +688,7 @@ def _ensure_offscreen_fonts() -> None:
             "PMingLiU",
             "Droid Sans Fallback",
         }
-        if not (loaded_after & cjk_families):
+        if not (loaded_after & cjk_families) or (sys.platform == "darwin" and not cjk_rendered):
             import pymupdf as fitz
 
             buf = bytes(fitz.Font("china-s").buffer)

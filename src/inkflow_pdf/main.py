@@ -8,7 +8,7 @@ Cold-start iron rule:
     - ``--smoke-test`` -> fast headless GUI build + layout clipping check (<=3s)
     - ``--capture-dir <dir>`` -> renders 12 dual-theme 1200x760 PNG screenshots
     - default -> desktop GUI with High-DPI scaling, Win32 single-instance mutex,
-      and global uncaught exception logging to ``%LOCALAPPDATA%\\EdiTool\\crash.log``.
+      and global uncaught exception logging to ``%LOCALAPPDATA%\EdiTool\crash.log``.
 """
 
 from __future__ import annotations
@@ -241,7 +241,7 @@ def _write_crash_log(exc_type: Any, exc_value: Any, exc_tb: Any) -> Path:
 
 
 def _install_crash_handler() -> None:
-    """Persist uncaught exceptions to ``%LOCALAPPDATA%\\EdiTool\\crash.log``."""
+    """Persist uncaught exceptions to ``%LOCALAPPDATA%\EdiTool\crash.log``."""
 
     def _handle_exception(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
@@ -283,6 +283,7 @@ def _register_offscreen_fonts() -> None:
     if sys.platform not in ("win32", "darwin"):
         return
     try:
+        from PySide6.QtCore import QByteArray
         from PySide6.QtGui import QFontDatabase, QGuiApplication
 
         if QGuiApplication.platformName().lower() != "offscreen":
@@ -302,6 +303,16 @@ def _register_offscreen_fonts() -> None:
             ):
                 font_paths.append(fonts_dir / fname)
         else:
+            # Qt offscreen uses FreeType which rejects PingFang's Apple hvgl table; skip PingFang*.ttc
+            font_paths.extend(
+                [
+                    Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                    Path("/System/Library/Fonts/Menlo.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Kaiti.ttc"),
+                ]
+            )
             try:
                 from inkflow_pdf.engine.cjk_fonts import find_system_font
 
@@ -309,26 +320,26 @@ def _register_offscreen_fonts() -> None:
                     found = find_system_font(role)
                     if found is not None:
                         p = Path(found[0] if isinstance(found, tuple) else found)
-                        if p.is_file():
+                        if p.is_file() and p.name.lower() not in ("pingfang.ttc", "pingfangui.ttc"):
                             font_paths.append(p)
             except Exception:
                 pass
-            font_paths.extend(
-                [
-                    Path("/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"),
-                    Path("/System/Library/Fonts/PingFang.ttc"),
-                    Path("/System/Library/Fonts/STHeiti Medium.ttc"),
-                    Path("/System/Library/Fonts/Menlo.ttc"),
-                    Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
-                    Path("/System/Library/Fonts/Supplemental/Kaiti.ttc"),
-                ]
-            )
 
         seen: set[Path] = set()
         for fpath in font_paths:
             if fpath not in seen and fpath.is_file():
                 seen.add(fpath)
                 QFontDatabase.addApplicationFont(str(fpath))
+
+        if sys.platform == "darwin":
+            loaded = set(QFontDatabase.families())
+            cjk_families = {"Heiti SC", "Songti SC", "STHeiti", "Kaiti SC", "Droid Sans Fallback"}
+            if not (loaded & cjk_families):
+                import pymupdf as fitz
+
+                buf = bytes(fitz.Font("china-s").buffer)
+                if buf:
+                    QFontDatabase.addApplicationFontFromData(QByteArray(buf))
     except Exception:
         pass
 

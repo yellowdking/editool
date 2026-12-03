@@ -1216,7 +1216,7 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert any("pyobjc-framework-vision>=10.3" in d and "sys_platform == 'darwin'" in d for d in deps)
     assert any(
         "cryptography>=36.0.0,<49" in d
-        and "sys_platform == 'darwin'"
+        and "sys_platform == 'darwin'" in d
         and "platform_machine == 'x86_64'" in d
         for d in deps
     )
@@ -2644,6 +2644,7 @@ def test_v160_posix_worker_manager_and_worker_entry_lifecycle(
     assert cancel_ev3.is_set()
     assert armed3 == [(0.8, 1)]
     assert "closed" in kqueue_calls
+
 
 
 

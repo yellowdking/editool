@@ -24,7 +24,7 @@ from typing import Any
 import pymupdf as fitz
 from PIL import Image, ImageDraw, ImageFont
 
-from inkflow_pdf.engine.cjk_fonts import _open_fitz_font_at_index, find_system_font
+from inkflow_pdf.engine.cjk_fonts import _open_fitz_font_at_index, find_system_font, load_pil_font
 
 # ---------------------------------------------------------------------------
 # Cross-platform system font helpers (Windows + macOS Sonoma/Sequoia)
@@ -72,14 +72,8 @@ def get_fitz_font(role: str) -> fitz.Font:
 
 
 def get_pil_font(role: str, size: int) -> ImageFont.FreeTypeFont:
-    """Load a Pillow TrueType font for ``role``, falling back to PyMuPDF's embedded TTF buffer."""
-    spec = _find_font_spec(role)
-    if spec is not None:
-        font_path, face_idx = spec
-        return ImageFont.truetype(str(font_path), size, index=face_idx)
-    fitz_font = get_fitz_font(role)
-    buf = bytes(fitz_font.buffer) if fitz_font.buffer else bytes(fitz.Font("china-s").buffer)
-    return ImageFont.truetype(io.BytesIO(buf), size)
+    """Load a Pillow TrueType font for ``role`` via ``load_pil_font`` (guaranteed non-blank)."""
+    return load_pil_font(role, size)
 
 
 def _insert_page_font(page: fitz.Page, fontname: str, role: str) -> None:

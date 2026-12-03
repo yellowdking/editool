@@ -489,7 +489,7 @@ def test_settings_page_persistence_workers_and_ocr_card(qapp: QApplication, tmp_
     assert page._ocr_badge.tone == "warn"
     assert page._ocr_badge.text() == "缺少中文包"
     assert page._ocr_banner.isVisibleTo(page) is True
-    assert page._ocr_banner._action_btn.text() == "语言设置"
+    assert page._ocr_banner._action_btn.text() == ("语言设置" if sys.platform == "win32" else "")
 
     page.refresh_ocr_status(OcrStatusInfo(available=False, has_chinese=False, languages=[]))
     assert page._ocr_badge.tone == "warn"
@@ -756,13 +756,21 @@ def test_portable_flag_routing_config_migration_and_readonly_fallback(
     monkeypatch.delenv("EDITOOL_DATA_DIR", raising=False)
     monkeypatch.delenv("INKFLOW_DATA_DIR", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    if sys.platform == "darwin":
+        monkeypatch.setenv("HOME", str(local_appdata))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: local_appdata))
     (exe_dir / PORTABLE_FLAG_NAME).unlink()
 
     # Standard local mode by default
     assert is_portable_mode() is False
     assert can_enable_portable_mode() is True
     std_dir = get_app_data_dir()
-    assert std_dir == local_appdata / "EdiTool"
+    expected_std_dir = (
+        (local_appdata / "Library" / "Application Support" / "EdiTool")
+        if sys.platform == "darwin"
+        else (local_appdata / "EdiTool")
+    )
+    assert std_dir == expected_std_dir
 
     # Seed custom config in standard local dir, then switch to portable mode
     local_cfg_mgr = ConfigManager(std_dir / "config.json")

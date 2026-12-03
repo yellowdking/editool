@@ -677,9 +677,8 @@ class MainWindow(QMainWindow):
             ("history_search", "Ctrl+F", self.trigger_focus_search),
         ]
         for name, seq, callback in defs:
-            if name in menu_bound_on_mac:
-                continue
-            sc = QShortcut(QKeySequence(seq), self)
+            key_seq = QKeySequence() if name in menu_bound_on_mac else QKeySequence(seq)
+            sc = QShortcut(key_seq, self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(callback)
             self._shortcuts[name] = sc

@@ -440,6 +440,7 @@ STRIP_PATH_SEGMENTS = (
 
 def _should_strip(dest_name: str, src_path: str) -> bool:
     norm_dest = "/" + dest_name.replace("\\", "/").lower().lstrip("/")
+    qt_norm = norm_dest.replace("/pyside6/qt/", "/pyside6/")
     base = Path(dest_name).name.lower()
     src_base = Path(src_path).name.lower() if src_path else ""
 
@@ -474,27 +475,27 @@ def _should_strip(dest_name: str, src_path: str) -> bool:
             return True
 
     # Keep Chinese & English Qt base translations only; strip rest
-    if "/pyside6/translations/" in norm_dest:
+    if "/pyside6/translations/" in qt_norm:
         if base in ("qtbase_zh_cn.qm", "qt_zh_cn.qm", "qtbase_en.qm"):
             return False
         return True
 
     # Keep essential Qt platform, style & icon plugins
-    if "/pyside6/plugins/platforms/" in norm_dest:
+    if "/pyside6/plugins/platforms/" in qt_norm:
         if IS_MACOS:
             return base not in ("libqcocoa.dylib", "libqoffscreen.dylib")
         return base not in ("qwindows.dll", "qoffscreen.dll")
-    if "/pyside6/plugins/styles/" in norm_dest:
+    if "/pyside6/plugins/styles/" in qt_norm:
         if IS_MACOS:
             return base not in ("libqmacstyle.dylib",)
         return base not in ("qmodernwindowsstyle.dll", "qwindowsvistastyle.dll")
-    if "/pyside6/plugins/imageformats/" in norm_dest:
+    if "/pyside6/plugins/imageformats/" in qt_norm:
         if IS_MACOS:
             return base not in ("libqicns.dylib", "libqico.dylib")
         return base != "qico.dll"
 
     for seg in STRIP_PATH_SEGMENTS:
-        if seg in norm_dest:
+        if seg in qt_norm:
             return True
 
     return False
