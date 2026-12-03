@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import sys
 from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -397,9 +398,10 @@ class HistoryPage(QWidget):
         toolbar_lay.setContentsMargins(20, 12, 20, 10)
         toolbar_lay.setSpacing(10)
 
+        mod_key = "⌘" if sys.platform == "darwin" else "Ctrl+"
         self._search_input = QLineEdit(toolbar)
-        self._search_input.setPlaceholderText("搜索文件名或路径 (Ctrl+F)")
-        self._search_input.setToolTip("搜索 (Ctrl+F)")
+        self._search_input.setPlaceholderText(f"搜索文件名或路径 ({mod_key}F)")
+        self._search_input.setToolTip(f"搜索 ({mod_key}F)")
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumWidth(240)
         self._search_input.textChanged.connect(self._on_search_changed)
@@ -416,7 +418,7 @@ class HistoryPage(QWidget):
             theme=self._tokens,
             parent=toolbar,
         )
-        self._status_filter.setFixedWidth(310)
+        self._status_filter.setMinimumWidth(320)
         self._status_filter.current_changed.connect(self._on_status_changed)
         toolbar_lay.addWidget(self._status_filter, 0)
 

@@ -29,6 +29,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -49,9 +51,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DIST_DIR = PROJECT_ROOT / "dist"
 RELEASE_EXE = DIST_DIR / "EdiTool-windows-x64.exe"
 RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
+MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
+EXPECTED_VERSION = "1.6.0"
+EXPECTED_VERSION_QUAD = (1, 6, 0, 0)
 MAX_RELEASE_ASSET_BYTES = 100 * 1024 * 1024  # 100 MiB hard gate
+MAX_MACOS_DMG_BYTES = 75 * 1024 * 1024  # 75 MiB macOS DMG gate
 MAX_SLIM_EXE_BYTES = 73 * 1024 * 1024  # 73 MiB V1.3 slimming gate (baseline 74.95 MiB -> ~67 MiB)
 MIN_RELEASE_ASSET_BYTES = 15 * 1024 * 1024  # sanity lower bound
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -112,6 +118,7 @@ def _scrubbed_onefile_env(
     env["INKFLOW_DATA_DIR"] = str(app_data_dir)
     env["TEMP"] = str(isolated_temp_dir)
     env["TMP"] = str(isolated_temp_dir)
+    env["TMPDIR"] = str(isolated_temp_dir)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     if headless:
@@ -170,7 +177,11 @@ def _resolve_t01_pdf(work_dir: Path) -> tuple[Path, list[str]]:
     if gen_script.is_file():
         gen_out = work_dir / "generated_t01_suite"
         gen_out.mkdir(parents=True, exist_ok=True)
-        py_exe = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+        py_exe = (
+            PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+            if sys.platform == "win32"
+            else PROJECT_ROOT / ".venv" / "bin" / "python"
+        )
         py_cmd = str(py_exe) if py_exe.is_file() else sys.executable
         proc = subprocess.run(
             [py_cmd, "-m", "tests.benchmark.generate_suite", "--out", str(gen_out)],
@@ -228,12 +239,33 @@ def _build_fallback_chinese_pdf(target_path: Path) -> tuple[Path, list[str]]:
         "本地离线高保真文档转换验收测试",
         "支持中文公文排版与智能表格还原",
     ]
-    font_candidates = [
-        Path("C:/Windows/Fonts/msyh.ttc"),
-        Path("C:/Windows/Fonts/simsun.ttc"),
-        Path("C:/Windows/Fonts/simhei.ttf"),
-    ]
-    font_file = next((str(p) for p in font_candidates if p.is_file()), None)
+    font_file: str | None = None
+    try:
+        from inkflow_pdf.engine.cjk_fonts import find_system_font
+
+        found = find_system_font("sans")
+        if found is not None:
+            cand = Path(found[0] if isinstance(found, tuple) else found)
+            if cand.is_file():
+                font_file = str(cand)
+    except Exception:
+        pass
+    if font_file is None:
+        font_candidates = (
+            [
+                Path("/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"),
+                Path("/System/Library/Fonts/PingFang.ttc"),
+                Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+                Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+            ]
+            if sys.platform == "darwin"
+            else [
+                Path("C:/Windows/Fonts/msyh.ttc"),
+                Path("C:/Windows/Fonts/simsun.ttc"),
+                Path("C:/Windows/Fonts/simhei.ttf"),
+            ]
+        )
+        font_file = next((str(p) for p in font_candidates if p.is_file()), None)
 
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)
@@ -329,6 +361,7 @@ def isolated_onefile_exe(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
 def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
     """Verify .exe, .zip, and SHA256SUMS.txt exist, <= 100 MiB, and pass checksums."""
     assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
@@ -378,7 +411,7 @@ def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource check")
 def test_single_file_pe_version_info_and_embedded_icon() -> None:
-    """Verify PE VSVersionInfo contains 1.5.0 / 1.5.0.0 / EdiTool and RT_GROUP_ICON is embedded."""
+    """Verify PE VSVersionInfo contains 1.6.0 / 1.6.0.0 / EdiTool and RT_GROUP_ICON is embedded."""
     assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
 
     class _VS_FIXEDFILEINFO(ctypes.Structure):
@@ -431,14 +464,14 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     minor = ffi.dwFileVersionMS & 0xFFFF
     patch = (ffi.dwFileVersionLS >> 16) & 0xFFFF
     build = ffi.dwFileVersionLS & 0xFFFF
-    assert (major, minor, patch, build) == (1, 5, 0, 0), (
+    assert (major, minor, patch, build) == EXPECTED_VERSION_QUAD, (
         f"Unexpected PE fixed version: {(major, minor, patch, build)}"
     )
 
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
-    assert "1.5.0" in utf16_text
-    assert "1.5.0.0" in utf16_text
+    assert EXPECTED_VERSION in utf16_text
+    assert "1.6.0.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
@@ -481,6 +514,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     assert len(icon_groups) >= 1, "No RT_GROUP_ICON resource embedded in EdiTool-windows-x64.exe"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
 def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> None:
     """Inspect PyInstaller CArchive + embedded PYZ TOC in <50ms."""
     from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
@@ -528,6 +562,7 @@ def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> N
     assert not violations, f"Forbidden bloat found in single-file CArchive/PYZ: {violations}"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
 def test_isolated_onefile_version_and_smoke_test_zero_mei_leak(
     isolated_onefile_exe: tuple[Path, Path],
     tmp_path: Path,
@@ -552,7 +587,9 @@ def test_isolated_onefile_version_and_smoke_test_zero_mei_leak(
         timeout=25.0,
     )
     assert ver_proc.returncode == 0, f"--version failed: {ver_proc.stderr}"
-    assert "EdiTool 1.5.0" in ver_proc.stdout, f"Unexpected --version stdout: {ver_proc.stdout!r}"
+    assert f"EdiTool {EXPECTED_VERSION}" in ver_proc.stdout, (
+        f"Unexpected --version stdout: {ver_proc.stdout!r}"
+    )
     _assert_zero_mei_leak(ver_temp, sys_mei_before, "--version")
 
     # 2. --smoke-test check
@@ -607,6 +644,7 @@ def test_isolated_onefile_version_and_smoke_test_zero_mei_leak(
         )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
 @pytest.mark.parametrize("mode", ["flowing", "exact"])
 def test_isolated_onefile_cli_convert_t01_chinese_docx_zero_mei_leak(
     isolated_onefile_exe: tuple[Path, Path],
@@ -674,6 +712,23 @@ def test_isolated_onefile_cli_convert_t01_chinese_docx_zero_mei_leak(
     assert not survivors, f"Zombie children survived single-file convert ({mode}): {survivors}"
     _assert_zero_mei_leak(conv_temp, sys_mei_before, f"convert --mode {mode}")
 
+    _verify_converted_docx_output(
+        out_dir=out_dir,
+        report_json=report_json,
+        t01_pdf=t01_pdf,
+        anchors=anchors,
+        mode=mode,
+    )
+
+
+def _verify_converted_docx_output(
+    *,
+    out_dir: Path,
+    report_json: Path,
+    t01_pdf: Path,
+    anchors: list[str],
+    mode: str,
+) -> None:
     leftover_tmps = list(out_dir.glob("~inkflow_*.tmp"))
     assert not leftover_tmps, f"Leftover temp files found after convert ({mode}): {leftover_tmps}"
 
@@ -692,7 +747,7 @@ def test_isolated_onefile_cli_convert_t01_chinese_docx_zero_mei_leak(
 
     l1 = check_layer1_opc(docx_path)
     assert l1.passed, (
-        f"Layer 1 OPC check failed for single-file {mode} output ({docx_path.name}): {l1.errors}"
+        f"Layer 1 OPC check failed for {mode} output ({docx_path.name}): {l1.errors}"
     )
 
     extracted_text = _extract_docx_text_no_fallback(docx_path)
@@ -723,3 +778,197 @@ def test_isolated_onefile_cli_convert_t01_chinese_docx_zero_mei_leak(
                 f"Low Chinese character overlap between T01 PDF and converted .docx ({mode}): "
                 f"{overlap:.1%} ({len(src_unique & docx_unique)}/{len(src_unique)})"
             )
+
+
+def _macos_dmg_asset() -> Path:
+    arch = "arm64" if platform.machine() == "arm64" else "x64"
+    return DIST_DIR / f"EdiTool-macos-{arch}.dmg"
+
+
+@pytest.fixture(scope="module")
+def isolated_macos_app(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Copy dist/EdiTool.app into an isolated clean temp folder preserving symlinks."""
+    if not MACOS_APP_BUNDLE.is_dir():
+        pytest.fail(
+            f"macOS app bundle not found: {MACOS_APP_BUNDLE}. Run packaging/build_macos.sh first."
+        )
+    isolated_dir = tmp_path_factory.mktemp("editool_macos_isolated")
+    app_copy = isolated_dir / "EdiTool.app"
+    shutil.copytree(MACOS_APP_BUNDLE, app_copy, symlinks=True)
+    exec_path = app_copy / "Contents" / "MacOS" / "EdiTool"
+    assert exec_path.is_file(), f"Missing executable inside copied .app: {exec_path}"
+    return app_copy, exec_path
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS .app/.dmg package check")
+def test_macos_app_and_dmg_within_75mib_signed_and_sha256_verified() -> None:
+    """Verify .app bundle, codesign, single-arch Mach-O, Info.plist, and <=75 MiB .dmg + SHA256."""
+    dmg_path = _macos_dmg_asset()
+    assert MACOS_APP_BUNDLE.is_dir(), f"Missing app bundle: {MACOS_APP_BUNDLE}"
+    assert dmg_path.is_file(), f"Missing macOS DMG: {dmg_path}"
+    assert SHA256_FILE.is_file(), f"Missing SHA256SUMS.txt: {SHA256_FILE}"
+
+    dmg_sz = dmg_path.stat().st_size
+    dmg_mib = dmg_sz / (1024.0 * 1024.0)
+    assert dmg_sz >= MIN_RELEASE_ASSET_BYTES, (
+        f"macOS DMG suspiciously small ({dmg_mib:.2f} MiB): {dmg_path}"
+    )
+    assert dmg_sz <= MAX_MACOS_DMG_BYTES, (
+        f"macOS DMG exceeded 75 MiB gate: {dmg_mib:.2f} MiB "
+        f"({dmg_sz:,} bytes > {MAX_MACOS_DMG_BYTES:,} bytes)"
+    )
+
+    sha_raw = SHA256_FILE.read_bytes()
+    assert not sha_raw.startswith(b"\xef\xbb\xbf"), "SHA256SUMS.txt must NOT contain UTF-8 BOM"
+    sha_lines = sha_raw.decode("utf-8").strip().splitlines()
+    dmg_hash = hashlib.sha256(dmg_path.read_bytes()).hexdigest().lower()
+    assert any(dmg_hash in ln and dmg_path.name in ln for ln in sha_lines), (
+        f"SHA256SUMS.txt missing exact hash for {dmg_path.name} ({dmg_hash}):\n{sha_lines}"
+    )
+
+    info_plist_path = MACOS_APP_BUNDLE / "Contents" / "Info.plist"
+    assert info_plist_path.is_file(), f"Missing Info.plist: {info_plist_path}"
+    plist_data = plistlib.loads(info_plist_path.read_bytes())
+    assert plist_data.get("CFBundleShortVersionString") == EXPECTED_VERSION
+    assert plist_data.get("LSMinimumSystemVersion") == "14.0"
+    doc_types = plist_data.get("CFBundleDocumentTypes") or []
+    assert any("pdf" in (dt.get("CFBundleTypeExtensions") or []) for dt in doc_types), (
+        f"Missing .pdf CFBundleDocumentTypes in Info.plist: {doc_types}"
+    )
+
+    sign_res = subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", str(MACOS_APP_BUNDLE)],
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+    )
+    assert sign_res.returncode == 0, (
+        f"codesign --verify failed for {MACOS_APP_BUNDLE}:\n{sign_res.stderr}"
+    )
+
+    app_exec = MACOS_APP_BUNDLE / "Contents" / "MacOS" / "EdiTool"
+    lipo_res = subprocess.run(
+        ["lipo", "-archs", str(app_exec)],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert lipo_res.returncode == 0, f"lipo -archs failed: {lipo_res.stderr}"
+    expected_lipo = "arm64" if platform.machine() == "arm64" else "x86_64"
+    assert lipo_res.stdout.strip() == expected_lipo, (
+        f"Expected single-arch Mach-O ({expected_lipo}), got: {lipo_res.stdout!r}"
+    )
+
+    all_names = {p.name.lower() for p in MACOS_APP_BUNDLE.rglob("*") if p.is_file() or p.is_symlink()}
+    for req_lib in ("libpdfium.dylib", "libqcocoa.dylib", "libqoffscreen.dylib", "libqicns.dylib"):
+        assert req_lib in all_names, f"Required library/plugin {req_lib} missing from {MACOS_APP_BUNDLE}"
+    for forbidden in ("libqjpeg.dylib",):
+        assert forbidden not in all_names, f"Forbidden library {forbidden} leaked into {MACOS_APP_BUNDLE}"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS .app/.dmg package check")
+def test_macos_isolated_app_version_and_smoke_test(
+    isolated_macos_app: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    """Run isolated EdiTool.app --version and --smoke-test with zero crash or zombie leak."""
+    _app_copy, exec_path = isolated_macos_app
+    ver_appdata = tmp_path / "mac_ver_appdata"
+    ver_temp = tmp_path / "mac_ver_temp"
+    ver_appdata.mkdir(parents=True, exist_ok=True)
+
+    ver_proc = subprocess.run(
+        [str(exec_path), "--version"],
+        cwd=str(tmp_path),
+        env=_scrubbed_onefile_env(ver_appdata, ver_temp, headless=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=25.0,
+    )
+    assert ver_proc.returncode == 0, f"--version failed: {ver_proc.stderr}"
+    assert f"EdiTool {EXPECTED_VERSION}" in ver_proc.stdout, (
+        f"Unexpected --version stdout: {ver_proc.stdout!r}"
+    )
+
+    smoke_appdata = tmp_path / "mac_smoke_appdata"
+    smoke_temp = tmp_path / "mac_smoke_temp"
+    smoke_appdata.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [str(exec_path), "--smoke-test"],
+        cwd=str(tmp_path),
+        env=_scrubbed_onefile_env(smoke_appdata, smoke_temp, headless=True),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    pid = int(proc.pid)
+    stdout, stderr = proc.communicate(timeout=30.0)
+    assert proc.returncode == 0, (
+        f"macOS EdiTool --smoke-test failed (code={proc.returncode})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    assert "Traceback (most recent call last)" not in stderr, f"Uncaught traceback:\n{stderr}"
+    crash_log = smoke_appdata / "crash.log"
+    assert not (crash_log.exists() and crash_log.read_text(encoding="utf-8", errors="replace").strip())
+    survivors = wait_for_no_children(pid)
+    assert not survivors, f"Zombie children survived macOS --smoke-test: {survivors}"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS .app/.dmg package check")
+@pytest.mark.parametrize("mode", ["flowing", "exact"])
+def test_macos_isolated_app_cli_convert_t01_chinese_docx(
+    isolated_macos_app: tuple[Path, Path],
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """Run isolated EdiTool.app convert (--mode flowing/exact) and verify valid Chinese .docx."""
+    _app_copy, exec_path = isolated_macos_app
+    t01_pdf, anchors = _resolve_t01_pdf(tmp_path)
+    assert t01_pdf.is_file(), f"T01 test PDF not found: {t01_pdf}"
+
+    out_dir = tmp_path / f"mac_out_{mode}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_json = tmp_path / f"mac_report_{mode}.json"
+    app_data = tmp_path / f"mac_cli_appdata_{mode}"
+    conv_temp = tmp_path / f"mac_cli_temp_{mode}"
+    app_data.mkdir(parents=True, exist_ok=True)
+
+    proc = subprocess.Popen(
+        [
+            str(exec_path),
+            "convert",
+            str(t01_pdf),
+            "-o",
+            str(out_dir),
+            "--mode",
+            mode,
+            "--json-report",
+            str(report_json),
+        ],
+        cwd=str(tmp_path),
+        env=_scrubbed_onefile_env(app_data, conv_temp, headless=False),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    pid = int(proc.pid)
+    stdout, stderr = proc.communicate(timeout=90.0)
+    assert proc.returncode == 0, (
+        f"macOS EdiTool convert ({mode}) failed (code={proc.returncode})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    assert "Traceback (most recent call last)" not in stderr, f"Uncaught traceback:\n{stderr}"
+    survivors = wait_for_no_children(pid)
+    assert not survivors, f"Zombie children survived macOS convert ({mode}): {survivors}"
+
+    _verify_converted_docx_output(
+        out_dir=out_dir,
+        report_json=report_json,
+        t01_pdf=t01_pdf,
+        anchors=anchors,
+        mode=mode,
+    )

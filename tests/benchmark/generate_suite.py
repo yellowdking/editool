@@ -24,24 +24,11 @@ from typing import Any
 import pymupdf as fitz
 from PIL import Image, ImageDraw, ImageFont
 
-# ---------------------------------------------------------------------------
-# System font helpers (Windows built-in CJK + Latin fonts)
-# ---------------------------------------------------------------------------
+from inkflow_pdf.engine.cjk_fonts import _open_fitz_font_at_index, find_system_font
 
-FONTS_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-
-FONT_CANDIDATES: dict[str, list[str]] = {
-    "yahei": ["msyh.ttc", "simsun.ttc", "simhei.ttf", "mingliub.ttc", "Deng.ttf"],
-    "yahei_bold": ["msyhbd.ttc", "simhei.ttf", "msyh.ttc", "simsun.ttc", "mingliub.ttc"],
-    "simhei": ["simhei.ttf", "msyhbd.ttc", "msyh.ttc", "simsun.ttc", "mingliub.ttc"],
-    "simsun": ["simsun.ttc", "msyh.ttc", "simfang.ttf", "mingliub.ttc", "Deng.ttf"],
-    "simfang": ["simfang.ttf", "STFANGSO.TTF", "simsun.ttc", "msyh.ttc", "mingliub.ttc"],
-    "simkai": ["simkai.ttf", "STKAITI.TTF", "simsun.ttc", "msyh.ttc", "mingliub.ttc"],
-    "simsun_extb": ["simsunb.ttf", "SimsunExtG.ttf", "mingliub.ttc"],
-    "latin": ["arial.ttf", "segoeui.ttf", "calibri.ttf", "times.ttf", "tahoma.ttf", "verdana.ttf"],
-    "latin_bold": ["arialbd.ttf", "segoeuib.ttf", "calibrib.ttf", "timesbd.ttf", "tahomabd.ttf"],
-    "latin_italic": ["timesi.ttf", "ariali.ttf", "segoeuii.ttf", "calibrii.ttf"],
-}
+# ---------------------------------------------------------------------------
+# Cross-platform system font helpers (Windows + macOS Sonoma/Sequoia)
+# ---------------------------------------------------------------------------
 
 _BUILTIN_FONT_FALLBACKS: dict[str, str] = {
     "latin": "helv",
@@ -52,33 +39,32 @@ _BUILTIN_FONT_FALLBACKS: dict[str, str] = {
 _FONT_CACHE: dict[str, fitz.Font] = {}
 
 
+def _find_font_spec(role: str) -> tuple[Path, int] | None:
+    """Locate ``(font_path, face_index)`` via cross-platform ``find_system_font``."""
+    return find_system_font(role, require_ext_b=(role == "simsun_extb"))
+
+
 def find_font_path(role: str) -> Path | None:
-    """Locate an installed Windows font file for ``role``, or return ``None`` if absent."""
-    if not FONTS_DIR.is_dir():
-        return None
-    for name in FONT_CANDIDATES.get(role, []):
-        p = FONTS_DIR / name
-        if p.is_file():
-            return p
-    return None
+    """Locate an installed system font file for ``role``, or return ``None`` if absent."""
+    spec = _find_font_spec(role)
+    return spec[0] if spec is not None else None
 
 
 def resolve_font_path(role: str) -> Path:
-    """Resolve an installed Windows font file path for the requested role."""
+    """Resolve an installed system font file path for the requested role."""
     found = find_font_path(role)
     if found is not None:
         return found
-    raise FileNotFoundError(
-        f"No installed Windows font found for role {role!r} in {FONTS_DIR}"
-    )
+    raise FileNotFoundError(f"No installed system font found for role {role!r}")
 
 
 def get_fitz_font(role: str) -> fitz.Font:
     """Return a cached ``fitz.Font`` instance, safely falling back to PyMuPDF built-ins."""
     if role not in _FONT_CACHE:
-        font_path = find_font_path(role)
-        if font_path is not None:
-            _FONT_CACHE[role] = fitz.Font(fontfile=str(font_path))
+        spec = _find_font_spec(role)
+        if spec is not None:
+            font_path, face_idx = spec
+            _FONT_CACHE[role] = _open_fitz_font_at_index(fitz, font_path, face_idx)
         else:
             builtin_name = _BUILTIN_FONT_FALLBACKS.get(role, "china-s")
             _FONT_CACHE[role] = fitz.Font(builtin_name)
@@ -87,9 +73,10 @@ def get_fitz_font(role: str) -> fitz.Font:
 
 def get_pil_font(role: str, size: int) -> ImageFont.FreeTypeFont:
     """Load a Pillow TrueType font for ``role``, falling back to PyMuPDF's embedded TTF buffer."""
-    font_path = find_font_path(role)
-    if font_path is not None:
-        return ImageFont.truetype(str(font_path), size)
+    spec = _find_font_spec(role)
+    if spec is not None:
+        font_path, face_idx = spec
+        return ImageFont.truetype(str(font_path), size, index=face_idx)
     fitz_font = get_fitz_font(role)
     buf = bytes(fitz_font.buffer) if fitz_font.buffer else bytes(fitz.Font("china-s").buffer)
     return ImageFont.truetype(io.BytesIO(buf), size)
@@ -97,9 +84,9 @@ def get_pil_font(role: str, size: int) -> ImageFont.FreeTypeFont:
 
 def _insert_page_font(page: fitz.Page, fontname: str, role: str) -> None:
     """Register ``fontname`` on ``page`` from system font file or PyMuPDF built-in buffer."""
-    font_path = find_font_path(role)
-    if font_path is not None:
-        page.insert_font(fontname=fontname, fontfile=str(font_path))
+    spec = _find_font_spec(role)
+    if spec is not None and spec[1] == 0:
+        page.insert_font(fontname=fontname, fontfile=str(spec[0]))
     else:
         fitz_font = get_fitz_font(role)
         buf = bytes(fitz_font.buffer) if fitz_font.buffer else bytes(fitz.Font("china-s").buffer)
@@ -250,6 +237,7 @@ def _patch_extb_tounicode_cmap(
                 or "SimSun-ExtB" in basefont
                 or "ExtG" in basefont
                 or "MingLiU" in basefont
+                or "Songti" in basefont
                 or (extb_name_compact and extb_name_compact in bf_compact)
             ):
                 obj = doc.xref_object(xref)
@@ -1515,17 +1503,17 @@ def generate_t08_missing_tounicode(out_dir: Path) -> dict[str, Any]:
     # Pick two distinct CJK fonts so Part 1 (stripped /ToUnicode) and Part 2 (broken CMap -> FFFD/PUA)
     # remain separate font xrefs even on English Windows Server where simhei.ttf / simkai.ttf are absent!
     f_hei = get_fitz_font("simhei")
-    p1_font_path = find_font_path("simhei")
+    p1_spec = _find_font_spec("simhei")
     f_kai: fitz.Font | None = None
     for alt_role in ("simkai", "simsun", "simfang", "yahei", "yahei_bold"):
-        alt_path = find_font_path(alt_role)
-        if alt_path is not None and alt_path != p1_font_path:
-            f_kai = fitz.Font(fontfile=str(alt_path))
+        alt_spec = _find_font_spec(alt_role)
+        if alt_spec is not None and alt_spec != p1_spec:
+            f_kai = _open_fitz_font_at_index(fitz, alt_spec[0], alt_spec[1])
             break
     if f_kai is None:
         base_buf = bytes(fitz.Font("china-s").buffer)
         # Pad 4 zero bytes when reusing built-in china-s so MuPDF allocates a distinct font xref
-        f_kai = fitz.Font(fontbuffer=base_buf + b"\x00\x00\x00\x00") if p1_font_path is None else fitz.Font("china-s")
+        f_kai = fitz.Font(fontbuffer=base_buf + b"\x00\x00\x00\x00") if p1_spec is None else fitz.Font("china-s")
 
     p = doc.new_page(width=595, height=842)
     part1_lines = [

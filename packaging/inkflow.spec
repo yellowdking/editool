@@ -27,17 +27,21 @@ from PyInstaller.utils.hooks import (
     collect_submodules,
 )
 
+IS_WIN = _sys.platform == "win32"
+IS_MACOS = _sys.platform == "darwin"
+APP_VERSION = "1.6.0"
+
 REPO_ROOT = Path(SPECPATH).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
 ENTRY_SCRIPT = SRC_DIR / "inkflow_pdf" / "main.py"
 RTHOOK_CRYPTO = REPO_ROOT / "packaging" / "rthook_stub_crypto.py"
-ICON_PATH = REPO_ROOT / "packaging" / "assets" / "app.ico"
+ICON_PATH = REPO_ROOT / "packaging" / "assets" / ("app.icns" if IS_MACOS else "app.ico")
 VERSION_INFO_PATH = REPO_ROOT / "build" / "version_info.txt"
 
 # Ensure icon and PE version resource exist even when pyinstaller is invoked directly
 if not ICON_PATH.is_file():
     runpy.run_path(str(REPO_ROOT / "packaging" / "icon_gen.py"), run_name="__main__")
-if not VERSION_INFO_PATH.is_file():
+if IS_WIN and not VERSION_INFO_PATH.is_file():
     runpy.run_path(str(REPO_ROOT / "packaging" / "version_info.py"), run_name="__main__")
 
 # ---------------------------------------------------------------------------
@@ -61,75 +65,80 @@ hidden_imports += [
     "inkflow_pdf.engine.ooxml_sanitizer",
 ]
 
-# 2. pypdfium2_raw (pdfium.dll + version.json)
+# 2. pypdfium2_raw (pdfium.dll on Windows / libpdfium.dylib on macOS + version.json)
 collected_binaries += collect_dynamic_libs("pypdfium2_raw")
 collected_datas += collect_data_files("pypdfium2_raw")
+_PDFIUM_LIB_NAME = "libpdfium.dylib" if IS_MACOS else "pdfium.dll"
 try:
     import pypdfium2_raw
 
     raw_dir = Path(pypdfium2_raw.__file__).resolve().parent
-    pdfium_dll = raw_dir / "pdfium.dll"
-    if pdfium_dll.is_file():
-        collected_binaries.append((str(pdfium_dll), "pypdfium2_raw"))
+    pdfium_lib = raw_dir / _PDFIUM_LIB_NAME
+    if pdfium_lib.is_file():
+        collected_binaries.append((str(pdfium_lib), "pypdfium2_raw"))
 except Exception as exc:
-    raise RuntimeError(f"Failed to locate pypdfium2_raw/pdfium.dll: {exc}") from exc
+    raise RuntimeError(f"Failed to locate pypdfium2_raw/{_PDFIUM_LIB_NAME}: {exc}") from exc
 
-# 3. Windows WinRT OCR runtime (_winrt*.pyd + *.pywinrt tables across namespace pkg)
-winrt_submodules = [
-    "winrt",
-    "winrt._winrt",
-    "winrt.runtime",
-    "winrt.runtime._internals",
-    "winrt.runtime.interop",
-    "winrt.system",
-    "winrt.system.hresult",
-    "winrt.windows.foundation",
-    "winrt.windows.foundation.collections",
-    "winrt.windows.globalization",
-    "winrt.windows.graphics.imaging",
-    "winrt.windows.media.ocr",
-    "winrt.windows.storage.streams",
-]
-hidden_imports += winrt_submodules
-try:
-    import winrt
+# 3. Platform-specific offline OCR runtime
+if IS_WIN:
+    winrt_submodules = [
+        "winrt",
+        "winrt._winrt",
+        "winrt.runtime",
+        "winrt.runtime._internals",
+        "winrt.runtime.interop",
+        "winrt.system",
+        "winrt.system.hresult",
+        "winrt.windows.foundation",
+        "winrt.windows.foundation.collections",
+        "winrt.windows.globalization",
+        "winrt.windows.graphics.imaging",
+        "winrt.windows.media.ocr",
+        "winrt.windows.storage.streams",
+    ]
+    hidden_imports += winrt_submodules
+    try:
+        import winrt
 
-    for path_entry in list(winrt.__path__):
-        winrt_root = Path(path_entry).resolve()
-        for fpath in winrt_root.rglob("*"):
-            if not fpath.is_file() or "__pycache__" in fpath.parts:
-                continue
-            rel_parent = fpath.parent.relative_to(winrt_root)
-            dest = str(Path("winrt") / rel_parent) if str(rel_parent) != "." else "winrt"
-            suffix = fpath.suffix.lower()
-            if suffix in (".pyd", ".dll"):
-                collected_binaries.append((str(fpath), dest))
-            elif suffix == ".pywinrt":
-                collected_datas.append((str(fpath), dest))
-except Exception as exc:
-    raise RuntimeError(f"Failed to collect WinRT OCR binaries/tables: {exc}") from exc
+        for path_entry in list(winrt.__path__):
+            winrt_root = Path(path_entry).resolve()
+            for fpath in winrt_root.rglob("*"):
+                if not fpath.is_file() or "__pycache__" in fpath.parts:
+                    continue
+                rel_parent = fpath.parent.relative_to(winrt_root)
+                dest = str(Path("winrt") / rel_parent) if str(rel_parent) != "." else "winrt"
+                suffix = fpath.suffix.lower()
+                if suffix in (".pyd", ".dll"):
+                    collected_binaries.append((str(fpath), dest))
+                elif suffix == ".pywinrt":
+                    collected_datas.append((str(fpath), dest))
+    except Exception as exc:
+        raise RuntimeError(f"Failed to collect WinRT OCR binaries/tables: {exc}") from exc
+
+if IS_MACOS:
+    hidden_imports += ["objc", "Foundation", "Vision"]
 
 # 4. python-docx templates & pdfminer CJK CMaps
 collected_datas += collect_data_files("docx")
 collected_datas += collect_data_files("pdfminer")
 
-# 5. Optional Python 3.15+ abi3t compatibility shim (abi3t-compat/python3t.dll).
-# Only collected when the file actually exists; safely skipped on Python 3.12-3.14.
-_seen_abi3t_dlls: set[str] = set()
-for _py_root in (
-    Path(_sys.base_prefix),
-    Path(_sys.prefix),
-    Path(_sys.executable).resolve().parent,
-):
-    _abi3t_dir = _py_root / "abi3t-compat"
-    if not _abi3t_dir.is_dir():
-        continue
-    for _dll in sorted(_abi3t_dir.glob("*.dll")):
-        if _dll.is_file():
-            _key = _dll.name.lower()
-            if _key not in _seen_abi3t_dlls:
-                collected_binaries.append((str(_dll), "."))
-                _seen_abi3t_dlls.add(_key)
+# 5. Optional Python 3.15+ abi3t compatibility shim (Windows abi3t-compat/python3t.dll).
+if IS_WIN:
+    _seen_abi3t_dlls: set[str] = set()
+    for _py_root in (
+        Path(_sys.base_prefix),
+        Path(_sys.prefix),
+        Path(_sys.executable).resolve().parent,
+    ):
+        _abi3t_dir = _py_root / "abi3t-compat"
+        if not _abi3t_dir.is_dir():
+            continue
+        for _dll in sorted(_abi3t_dir.glob("*.dll")):
+            if _dll.is_file():
+                _key = _dll.name.lower()
+                if _key not in _seen_abi3t_dlls:
+                    collected_binaries.append((str(_dll), "."))
+                    _seen_abi3t_dlls.add(_key)
 
 KEEP_PIL_IMAGE_PLUGINS = {
     "PngImagePlugin",
@@ -327,6 +336,16 @@ EXCLUDED_MODULES = [
     "PySide6.QtLabsStyleKit",
     "PySide6.QtLottie",
 ]
+if IS_MACOS:
+    EXCLUDED_MODULES.extend(
+        [
+            "AppKit",
+            "Cocoa",
+            "CoreML",
+            "Quartz",
+            "PyObjCTools",
+        ]
+    )
 
 STRIP_BINARY_TOKENS = (
     "opencv_videoio_ffmpeg",
@@ -368,20 +387,21 @@ STRIP_BINARY_TOKENS = (
     "pyside6qml",
     "opengl32sw.dll",
     "d3dcompiler_",
-    "qsvg.dll",
-    "qsvgicon.dll",
-    "qpdf.dll",
-    "qtiff.dll",
-    "qwebp.dll",
-    "qicns.dll",
-    "qtga.dll",
-    "qwbmp.dll",
-    "qgif.dll",
-    "qjpeg.dll",
-    "qdirect2d.dll",
-    "qminimal.dll",
+    "qsvg",
+    "qsvgicon",
+    "qpdf",
+    "qtiff",
+    "qwebp",
+    "qtga",
+    "qwbmp",
+    "qgif",
+    "qjpeg",
+    "qdirect2d",
+    "qminimal",
     "_avif.",
 )
+if not IS_MACOS:
+    STRIP_BINARY_TOKENS = STRIP_BINARY_TOKENS + ("qicns",)
 
 STRIP_PATH_SEGMENTS = (
     "/cv2/",
@@ -448,6 +468,8 @@ def _should_strip(dest_name: str, src_path: str) -> bool:
         return True
 
     for tok in STRIP_BINARY_TOKENS:
+        if IS_MACOS and tok == "qicns":
+            continue
         if tok in base or tok in src_base:
             return True
 
@@ -457,12 +479,18 @@ def _should_strip(dest_name: str, src_path: str) -> bool:
             return False
         return True
 
-    # Keep essential Windows Qt platform, style & icon plugins
+    # Keep essential Qt platform, style & icon plugins
     if "/pyside6/plugins/platforms/" in norm_dest:
+        if IS_MACOS:
+            return base not in ("libqcocoa.dylib", "libqoffscreen.dylib")
         return base not in ("qwindows.dll", "qoffscreen.dll")
     if "/pyside6/plugins/styles/" in norm_dest:
+        if IS_MACOS:
+            return base not in ("libqmacstyle.dylib",)
         return base not in ("qmodernwindowsstyle.dll", "qwindowsvistastyle.dll")
     if "/pyside6/plugins/imageformats/" in norm_dest:
+        if IS_MACOS:
+            return base not in ("libqicns.dylib", "libqico.dylib")
         return base != "qico.dll"
 
     for seg in STRIP_PATH_SEGMENTS:
@@ -512,16 +540,24 @@ a.pure = [
 _bin_names = [Path(item[0]).name.lower() for item in a.binaries]
 _pure_names = [item[0] for item in a.pure]
 
-assert any(name == "pdfium.dll" for name in _bin_names), (
-    "Build error: pypdfium2_raw/pdfium.dll missing from PyInstaller binaries!"
+assert any(name == _PDFIUM_LIB_NAME.lower() for name in _bin_names), (
+    f"Build error: pypdfium2_raw/{_PDFIUM_LIB_NAME} missing from PyInstaller binaries!"
 )
-assert any(
-    "winrt" in item[0].lower() and Path(item[0]).suffix.lower() in (".pyd", ".dll")
-    for item in a.binaries
-), "Build error: WinRT binary extensions missing from PyInstaller binaries!"
-assert "qwindows.dll" in _bin_names and "qoffscreen.dll" in _bin_names, (
-    "Build error: Required Qt platform plugins (qwindows.dll / qoffscreen.dll) missing!"
-)
+if IS_WIN:
+    assert any(
+        "winrt" in item[0].lower() and Path(item[0]).suffix.lower() in (".pyd", ".dll")
+        for item in a.binaries
+    ), "Build error: WinRT binary extensions missing from PyInstaller binaries!"
+    assert "qwindows.dll" in _bin_names and "qoffscreen.dll" in _bin_names, (
+        "Build error: Required Qt platform plugins (qwindows.dll / qoffscreen.dll) missing!"
+    )
+elif IS_MACOS:
+    assert "libqcocoa.dylib" in _bin_names and "libqoffscreen.dylib" in _bin_names, (
+        "Build error: Required Qt platform plugins (libqcocoa.dylib / libqoffscreen.dylib) missing!"
+    )
+    assert "libqicns.dylib" in _bin_names, (
+        "Build error: Required Qt imageformat plugin (libqicns.dylib) missing!"
+    )
 assert any(name.startswith(("_ssl", "libssl", "libcrypto")) for name in _bin_names), (
     "Build error: OpenSSL/_ssl runtime missing from PyInstaller binaries!"
 )
@@ -529,7 +565,7 @@ assert not any("opencv_videoio_ffmpeg" in name or name.startswith("cv2.") for na
     "Build error: cv2 / opencv_videoio_ffmpeg binary was NOT stripped!"
 )
 assert not any(
-    "_rust." in name or name.startswith("_cffi_backend") or name == "qjpeg.dll"
+    "_rust." in name or name.startswith("_cffi_backend") or name in ("qjpeg.dll", "libqjpeg.dylib")
     for name in _bin_names
 ), "Build error: cryptography/_cffi_backend/qjpeg binary was NOT stripped!"
 assert not any(
@@ -540,26 +576,79 @@ assert not any(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    exclude_binaries=False,
-    name="EdiTool",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,
-    disable_windowed_traceback=True,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=str(ICON_PATH),
-    version=str(VERSION_INFO_PATH),
-)
+if IS_MACOS:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="EdiTool",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        disable_windowed_traceback=True,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=str(ICON_PATH),
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="EdiTool",
+    )
+    app = BUNDLE(
+        coll,
+        name="EdiTool.app",
+        icon=str(ICON_PATH),
+        bundle_identifier="io.github.yellowdking.editool",
+        version=APP_VERSION,
+        info_plist={
+            "CFBundleName": "EdiTool",
+            "CFBundleDisplayName": "EdiTool",
+            "CFBundleIdentifier": "io.github.yellowdking.editool",
+            "CFBundleVersion": APP_VERSION,
+            "CFBundleShortVersionString": APP_VERSION,
+            "LSMinimumSystemVersion": "14.0",
+            "NSHighResolutionCapable": True,
+            "LSApplicationCategoryType": "public.app-category.productivity",
+            "CFBundleDocumentTypes": [
+                {
+                    "CFBundleTypeName": "PDF Document",
+                    "CFBundleTypeRole": "Alternate",
+                    "LSHandlerRank": "Alternate",
+                    "LSItemContentTypes": ["com.adobe.pdf"],
+                    "CFBundleTypeExtensions": ["pdf"],
+                }
+            ],
+        },
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=False,
+        name="EdiTool",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=True,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=str(ICON_PATH),
+        version=str(VERSION_INFO_PATH),
+    )

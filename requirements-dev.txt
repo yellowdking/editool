@@ -1,4 +1,4 @@
 -r requirements.txt
-opencv-python-headless>=4.10.0
+opencv-python-headless>=4.10.0,<5.1
 pytest>=9.0
 pyinstaller>=6.22.0

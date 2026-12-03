@@ -81,7 +81,13 @@ from inkflow_pdf.core.models import (
 from inkflow_pdf.core.page_range import PageRangeError, format_page_range, parse_page_range
 from inkflow_pdf.ui.contracts import QueueItemState, ThemeMode, ThemeTokens
 from inkflow_pdf.ui.icons import get_icon, paint_icon
-from inkflow_pdf.ui.theme import get_mono_font, get_theme_manager, get_ui_font, resolve_theme_tokens
+from inkflow_pdf.ui.theme import (
+    get_mono_font,
+    get_theme_manager,
+    get_ui_font,
+    resolve_theme_tokens,
+    ui_pt,
+)
 from inkflow_pdf.ui.widgets.common import IconButton, StatusBadge
 from inkflow_pdf.ui.widgets.drop_zone import normalize_pdf_key
 
@@ -536,12 +542,12 @@ class QueueItemDelegate(QStyledItemDelegate):
         self._thumb_requester = thumb_requester
         self._hovered_row: int = -1
         self._hovered_action: str = ""
-        self._ui_font = get_ui_font(9.5)
-        self._title_font = get_ui_font(9.5, QFont.Weight.DemiBold)
-        self._badge_font = get_ui_font(8.2, QFont.Weight.DemiBold)
-        self._btn_font = get_ui_font(8.2, QFont.Weight.Medium)
-        self._meta_font = get_mono_font(8.5)
-        self._summary_font = get_ui_font(8.5, QFont.Weight.Medium)
+        self._ui_font = get_ui_font(ui_pt(9.5))
+        self._title_font = get_ui_font(ui_pt(9.5), QFont.Weight.DemiBold)
+        self._badge_font = get_ui_font(ui_pt(8.2), QFont.Weight.DemiBold)
+        self._btn_font = get_ui_font(ui_pt(8.2), QFont.Weight.Medium)
+        self._meta_font = get_mono_font(ui_pt(8.5))
+        self._summary_font = get_ui_font(ui_pt(8.5), QFont.Weight.Medium)
 
     def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
         self._tokens = _current_tokens(theme)
@@ -1098,6 +1104,7 @@ class QueueListView(QListView):
             hotzone button is clicked (``open_word``, ``reveal``, ``report``,
             ``force_ocr``, ``unlock``, ``retry``, ``remove``, ``preview``).
     """
+
     item_selected = Signal(str)
     action_triggered = Signal(str, str)
 

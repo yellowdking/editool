@@ -131,6 +131,89 @@ _ALIGN_MAP = {
 
 _RASTER_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp"}
 
+# Bidirectional Windows <-> macOS CJK font fallback map for word/fontTable.xml (<w:altName>)
+_CJK_FONT_ALT_NAMES: dict[str, str] = {
+    "microsoft yahei": "PingFang SC",
+    "微软雅黑": "PingFang SC",
+    "simsun": "Songti SC",
+    "宋体": "Songti SC",
+    "simhei": "Heiti SC",
+    "黑体": "Heiti SC",
+    "kaiti": "Kaiti SC",
+    "楷体": "Kaiti SC",
+    "fangsong": "Kaiti SC",
+    "仿宋": "Kaiti SC",
+    "pingfang sc": "Microsoft YaHei",
+    "songti sc": "SimSun",
+    "heiti sc": "SimHei",
+    "kaiti sc": "KaiTi",
+}
+
+
+def _lookup_cjk_alt_name(font_name: str) -> str | None:
+    key = (font_name or "").strip().lower()
+    return _CJK_FONT_ALT_NAMES.get(key)
+
+
+def _sanitize_font_table_xml(
+    font_table_root: etree._Element,
+    content_roots: list[etree._Element],
+) -> int:
+    """Write bidirectional ``<w:altName>`` entries in ``word/fontTable.xml`` for CJK fonts."""
+    updated = 0
+    existing_by_lower: dict[str, etree._Element] = {}
+    for font_el in font_table_root.findall(f"{W}font"):
+        fname = (font_el.get(f"{W}name") or "").strip()
+        if not fname:
+            continue
+        existing_by_lower[fname.lower()] = font_el
+        alt_name = _lookup_cjk_alt_name(fname)
+        if not alt_name:
+            continue
+        alt_el = font_el.find(f"{W}altName")
+        if alt_el is None:
+            alt_el = etree.Element(f"{W}altName")
+            alt_el.set(f"{W}val", alt_name)
+            # Per ECMA-376 CT_Font schema, w:altName must be the first child of w:font
+            font_el.insert(0, alt_el)
+            updated += 1
+        elif not (alt_el.get(f"{W}val") or "").strip():
+            alt_el.set(f"{W}val", alt_name)
+            updated += 1
+
+    # Collect CJK fonts referenced across document/styles/headers/footers and ensure entries exist
+    referenced_fonts: list[str] = []
+    seen_ref_lower: set[str] = set()
+    for root in content_roots:
+        for rf in root.findall(f".//{W}rFonts"):
+            for attr in (f"{W}eastAsia", f"{W}ascii", f"{W}hAnsi", f"{W}cs"):
+                val = (rf.get(attr) or "").strip()
+                if val and val.lower() not in seen_ref_lower:
+                    seen_ref_lower.add(val.lower())
+                    referenced_fonts.append(val)
+
+    for fname in referenced_fonts:
+        low = fname.lower()
+        if low in existing_by_lower:
+            continue
+        alt_name = _lookup_cjk_alt_name(fname)
+        if not alt_name:
+            continue
+        font_el = etree.SubElement(font_table_root, f"{W}font")
+        font_el.set(f"{W}name", fname)
+        alt_el = etree.SubElement(font_el, f"{W}altName")
+        alt_el.set(f"{W}val", alt_name)
+        charset_el = etree.SubElement(font_el, f"{W}charset")
+        charset_el.set(f"{W}val", "86")
+        family_el = etree.SubElement(font_el, f"{W}family")
+        family_el.set(f"{W}val", "auto")
+        pitch_el = etree.SubElement(font_el, f"{W}pitch")
+        pitch_el.set(f"{W}val", "variable")
+        existing_by_lower[low] = font_el
+        updated += 1
+
+    return updated
+
 
 def strip_invalid_xml_chars(text: str) -> tuple[str, int]:
     """Strip XML 1.0 illegal control chars, numeric entities, and lone UTF-16 surrogates.
@@ -1897,6 +1980,13 @@ def sanitize_docx_bytes(
         _clean_dangling_rids_in_part(part_name, root, valid_rids, rep)
 
     _reindex_docpr_ids_global([parsed_xml[n] for n in content_part_names], rep)
+
+    # 5b. Enforce bidirectional Windows <-> macOS <w:altName> entries in word/fontTable.xml
+    if "word/fontTable.xml" in parsed_xml:
+        font_ref_roots = [parsed_xml[n] for n in content_part_names]
+        if "word/styles.xml" in parsed_xml:
+            font_ref_roots.append(parsed_xml["word/styles.xml"])
+        _sanitize_font_table_xml(parsed_xml["word/fontTable.xml"], font_ref_roots)
 
     # 6. Reserialize modified XML parts and write clean ZIP archive
     for name, root in parsed_xml.items():

@@ -10,13 +10,30 @@ supersampled 1024x1024 -> 512x512 Pillow vector geometry and exports a
 from __future__ import annotations
 
 import io
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 ICO_SIZES: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256)
+ICNS_ICONSET_SPECS: tuple[tuple[str, int], ...] = (
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024),
+)
 DEFAULT_ICO_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
+DEFAULT_ICNS_PATH = Path(__file__).resolve().parent / "assets" / "app.icns"
 
 
 def render_brand_master(master_size: int = 512) -> Image.Image:
@@ -203,6 +220,58 @@ def inspect_ico_sizes(ico_path: str | Path) -> list[int]:
     return widths
 
 
+def render_macos_icon_master(canvas_size: int = 1024) -> Image.Image:
+    """Render macOS Big Sur+ squircle-padded icon (824/1024 safe area inside transparent canvas)."""
+    inner_size = max(16, int(round(canvas_size * (824.0 / 1024.0))))
+    inner = render_brand_master(inner_size)
+
+    # Clip to crisp macOS rounded-rectangle silhouette (squircle-like radius)
+    mask = Image.new("L", (inner_size, inner_size), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    radius = max(4, int(round(inner_size * (185.0 / 824.0))))
+    mask_draw.rounded_rectangle([0, 0, inner_size - 1, inner_size - 1], radius=radius, fill=255)
+    clipped = Image.new("RGBA", (inner_size, inner_size), (0, 0, 0, 0))
+    clipped.paste(inner, (0, 0), mask)
+
+    canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    offset = (canvas_size - inner_size) // 2
+    canvas.paste(clipped, (offset, offset), clipped)
+    return canvas
+
+
+def generate_app_icns(output_path: str | Path = DEFAULT_ICNS_PATH) -> Path:
+    """Generate `packaging/assets/app.icns` via `iconutil` on macOS or Pillow fallback."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    master_1024 = render_macos_icon_master(1024)
+
+    if sys.platform == "darwin" and shutil.which("iconutil"):
+        with tempfile.TemporaryDirectory(prefix="editool_iconset_") as tmp_dir:
+            iconset_dir = Path(tmp_dir) / "EdiTool.iconset"
+            iconset_dir.mkdir(parents=True, exist_ok=True)
+            for fname, px in ICNS_ICONSET_SPECS:
+                frame = (
+                    master_1024
+                    if px == 1024
+                    else master_1024.resize((px, px), Image.Resampling.LANCZOS)
+                )
+                frame.save(iconset_dir / fname, format="PNG", optimize=True)
+            subprocess.run(
+                ["iconutil", "-c", "icns", str(iconset_dir), "-o", str(out)],
+                check=True,
+            )
+    else:
+        append_frames = [
+            master_1024.resize((sz, sz), Image.Resampling.LANCZOS)
+            for sz in (16, 32, 64, 128, 256, 512)
+        ]
+        master_1024.save(out, format="ICNS", append_images=append_frames)
+
+    if not out.is_file() or out.stat().st_size <= 0:
+        raise RuntimeError(f"Failed to generate ICNS icon at {out}")
+    return out
+
+
 def generate_app_ico(output_path: str | Path = DEFAULT_ICO_PATH) -> Path:
     """Generate `packaging/assets/app.ico` with all 7 standard Windows icon sizes."""
     out = Path(output_path)
@@ -218,5 +287,10 @@ def generate_app_ico(output_path: str | Path = DEFAULT_ICO_PATH) -> Path:
 
 
 if __name__ == "__main__":
-    generated = generate_app_ico()
-    print(f"[icon_gen] Wrote {generated} ({generated.stat().st_size:,} bytes, sizes={list(ICO_SIZES)})")
+    want_icns = "--icns" in sys.argv[1:] or sys.platform == "darwin"
+    if "--ico" in sys.argv[1:] or not want_icns:
+        generated = generate_app_ico()
+        print(f"[icon_gen] Wrote {generated} ({generated.stat().st_size:,} bytes, sizes={list(ICO_SIZES)})")
+    if want_icns:
+        icns_out = generate_app_icns()
+        print(f"[icon_gen] Wrote {icns_out} ({icns_out.stat().st_size:,} bytes)")

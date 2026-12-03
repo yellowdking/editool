@@ -233,8 +233,31 @@ def apply_win32_window_theme(
         return False
 
 
+def apply_native_titlebar_theme(
+    widget: Optional[QWidget] = None,
+    theme: ThemeTokens | ThemeMode | str = ThemeMode.LIGHT,
+) -> bool:
+    """Apply native titlebar dark/light chrome on Windows DWM or macOS Cocoa."""
+    if sys.platform == "darwin":
+        if QGuiApplication.instance() is None:
+            return False
+        try:
+            if QGuiApplication.platformName().lower() == "offscreen":
+                return False
+            tokens = resolve_theme_tokens(theme)
+            QGuiApplication.styleHints().setColorScheme(
+                Qt.ColorScheme.Dark if tokens.is_dark else Qt.ColorScheme.Light
+            )
+            return True
+        except Exception:
+            return False
+    if widget is not None:
+        return apply_win32_window_theme(widget, theme)
+    return False
+
+
 class Win32WindowStyler(QObject):
-    """Application event filter syncing native Win11 DWM titlebars across all windows."""
+    """Application event filter syncing native Win11 DWM / macOS titlebars across windows."""
 
     def __init__(
         self,
@@ -255,6 +278,8 @@ class Win32WindowStyler(QObject):
         return self.apply_to_all_windows()
 
     def apply_to_all_windows(self) -> int:
+        if sys.platform == "darwin":
+            return 1 if apply_native_titlebar_theme(None, self._tokens) else 0
         if not is_windows_native_platform():
             return 0
         count = 0
@@ -289,13 +314,15 @@ def install_win32_window_styler(
 
 
 def sync_win32_theme(theme: ThemeTokens | ThemeMode | str) -> int:
-    """Sync native DWM titlebars across all top-level windows."""
+    """Sync native DWM / macOS titlebars across all top-level windows."""
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return 0
     styler = getattr(app, _STYLER_ATTR, None)
     if isinstance(styler, Win32WindowStyler):
         return styler.set_theme(theme)
+    if sys.platform == "darwin":
+        return 1 if apply_native_titlebar_theme(None, theme) else 0
     if not is_windows_native_platform():
         return 0
     tokens = resolve_theme_tokens(theme)

@@ -18,6 +18,7 @@ from typing import Any, Optional, Sequence
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
     QCloseEvent,
     QGuiApplication,
     QIcon,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -73,7 +75,7 @@ from inkflow_pdf.ui.preview_service import PreviewService
 from inkflow_pdf.ui.theme import ThemeManager, resolve_theme_tokens
 from inkflow_pdf.ui.widgets.common import BannerWidget, Divider, IconButton, ToastNotification
 from inkflow_pdf.ui.widgets.drop_zone import collect_pdf_paths
-from inkflow_pdf.ui.win32_style import apply_win32_window_theme
+from inkflow_pdf.ui.win32_style import apply_native_titlebar_theme, apply_win32_window_theme
 
 APP_NAME = "EdiTool"
 APP_SUBTITLE = "PDF 转 Word"
@@ -99,16 +101,16 @@ def open_file_in_os(path: str | Path) -> bool:
         if sys.platform == "win32":
             os.startfile(str(target))  # type: ignore[attr-defined]
         elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(target)])
+            subprocess.run(["open", str(target)], check=False, timeout=5)
         else:
-            subprocess.Popen(["xdg-open", str(target)])
+            subprocess.run(["xdg-open", str(target)], check=False, timeout=5)
         return True
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
 def reveal_in_explorer(path: str | Path) -> bool:
-    """Highlight ``path`` in Windows Explorer (or open parent directory)."""
+    """Highlight ``path`` in Windows Explorer or macOS Finder (or open parent directory)."""
     if not str(path).strip():
         return False
     target = Path(path)
@@ -120,6 +122,12 @@ def reveal_in_explorer(path: str | Path) -> bool:
                 subprocess.Popen(["explorer", f"/select,{os.path.normpath(str(target))}"])
                 return True
             except OSError:
+                return open_file_in_os(target.parent)
+        if sys.platform == "darwin":
+            try:
+                subprocess.run(["open", "-R", str(target)], check=False, timeout=5)
+                return True
+            except (OSError, subprocess.SubprocessError):
                 return open_file_in_os(target.parent)
         return open_file_in_os(target.parent)
     if target.parent.is_dir():
@@ -363,6 +371,17 @@ class MainWindow(QMainWindow):
         if self._persist_geometry and cfg.window_geometry:
             w = max(MIN_WINDOW_WIDTH, int(cfg.window_geometry.get("width", w)))
             h = max(MIN_WINDOW_HEIGHT, int(cfg.window_geometry.get("height", h)))
+
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None and QGuiApplication.platformName().lower() != "offscreen":
+            avail = screen.availableGeometry()
+            if avail.width() >= 480 and avail.height() >= 480:
+                min_w = min(MIN_WINDOW_WIDTH, avail.width())
+                min_h = min(MIN_WINDOW_HEIGHT, avail.height())
+                self.setMinimumSize(min_w, min_h)
+                w = max(min_w, min(w, avail.width()))
+                h = max(min_h, min(h, avail.height()))
+
         self.resize(w, h)
         self.setWindowIcon(_resolve_shell_window_icon(self._tokens))
 
@@ -420,12 +439,13 @@ class MainWindow(QMainWindow):
         rail_lay.addSpacing(2)
 
         # 3 navigation icon buttons
+        mod_label = "⌘" if sys.platform == "darwin" else "Ctrl+"
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         nav_defs = [
-            ("workbench", "workbench", "工作台 (Ctrl+1)"),
-            ("history", "history", "历史记录 (Ctrl+2)"),
-            ("settings", "settings", "设置 (Ctrl+3)"),
+            ("workbench", "workbench", f"工作台 ({mod_label}1)"),
+            ("history", "history", f"历史记录 ({mod_label}2)"),
+            ("settings", "settings", f"设置 ({mod_label}3)"),
         ]
         for key, icon_name, tooltip in nav_defs:
             btn = QToolButton(self._nav_rail)
@@ -499,6 +519,9 @@ class MainWindow(QMainWindow):
         # Non-blocking floating toast
         self.toast = ToastNotification(self, theme=self._tokens)
 
+        if sys.platform == "darwin":
+            self._setup_macos_menu_bar()
+
         self.set_current_page("workbench")
 
     def _connect_signals(self) -> None:
@@ -543,7 +566,104 @@ class MainWindow(QMainWindow):
         self.settings_page.toast_requested.connect(self._on_toast_requested)
         self.settings_page.open_data_dir_requested.connect(self._on_open_data_dir)
 
+    def _setup_macos_menu_bar(self) -> None:
+        menu_bar = self.menuBar()
+        if menu_bar is None:
+            return
+
+        file_menu = menu_bar.addMenu("文件")
+        act_open = QAction("打开文件...", self)
+        act_open.setShortcut(QKeySequence("Ctrl+O"))
+        act_open.triggered.connect(self.trigger_add_files)
+        file_menu.addAction(act_open)
+
+        act_folder = QAction("添加文件夹...", self)
+        act_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_folder.triggered.connect(self.trigger_add_folder)
+        file_menu.addAction(act_folder)
+
+        file_menu.addSeparator()
+
+        act_start = QAction("开始转换", self)
+        act_start.setShortcut(QKeySequence("Ctrl+Return"))
+        act_start.triggered.connect(self.trigger_start_conversion)
+        file_menu.addAction(act_start)
+
+        act_stop = QAction("停止转换", self)
+        act_stop.triggered.connect(self.trigger_stop_conversion)
+        file_menu.addAction(act_stop)
+
+        act_prefs = QAction("设置...", self)
+        act_prefs.setMenuRole(QAction.MenuRole.PreferencesRole)
+        act_prefs.setShortcut(QKeySequence("Ctrl+,"))
+        act_prefs.triggered.connect(lambda: self.set_current_page("settings"))
+        file_menu.addAction(act_prefs)
+
+        act_about = QAction(f"关于 {APP_NAME}", self)
+        act_about.setMenuRole(QAction.MenuRole.AboutRole)
+        act_about.triggered.connect(self._show_about_dialog)
+        file_menu.addAction(act_about)
+
+        act_quit = QAction(f"退出 {APP_NAME}", self)
+        act_quit.setMenuRole(QAction.MenuRole.QuitRole)
+        act_quit.triggered.connect(self.close)
+        file_menu.addAction(act_quit)
+
+        edit_menu = menu_bar.addMenu("编辑")
+        act_paste = QAction("粘贴", self)
+        act_paste.setShortcut(QKeySequence.StandardKey.Paste)
+        act_paste.triggered.connect(self._trigger_edit_paste)
+        edit_menu.addAction(act_paste)
+
+        act_select_all = QAction("全选", self)
+        act_select_all.setShortcut(QKeySequence.StandardKey.SelectAll)
+        act_select_all.triggered.connect(self._trigger_edit_select_all)
+        edit_menu.addAction(act_select_all)
+
+        act_clear = QAction("清空", self)
+        act_clear.triggered.connect(self._trigger_edit_clear)
+        edit_menu.addAction(act_clear)
+
+    def _show_about_dialog(self) -> None:
+        QMessageBox.about(self, APP_NAME, f"{APP_NAME} v{__version__}")
+
+    def _trigger_edit_paste(self) -> None:
+        fw = QApplication.focusWidget()
+        if fw is not None and hasattr(fw, "paste"):
+            fw.paste()
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return
+        md = clipboard.mimeData()
+        if md is not None and md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+            if paths:
+                self.add_files(paths)
+
+    def _trigger_edit_select_all(self) -> None:
+        fw = QApplication.focusWidget()
+        if fw is not None and hasattr(fw, "selectAll"):
+            fw.selectAll()
+            return
+        fn = getattr(self.workbench_page, "select_all", None)
+        if callable(fn):
+            fn()
+
+    def _trigger_edit_clear(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.clear()
+            return
+        if self.current_page_key() == "workbench":
+            for attr in ("clear_queue", "_clear_queue"):
+                fn = getattr(self.workbench_page, attr, None)
+                if callable(fn):
+                    fn()
+                    return
+
     def _setup_shortcuts(self) -> None:
+        menu_bound_on_mac = {"add_files", "add_folder", "start_return"} if sys.platform == "darwin" else set()
         defs = [
             ("nav_workbench", "Ctrl+1", lambda: self.set_current_page("workbench")),
             ("nav_history", "Ctrl+2", lambda: self.set_current_page("history")),
@@ -557,6 +677,8 @@ class MainWindow(QMainWindow):
             ("history_search", "Ctrl+F", self.trigger_focus_search),
         ]
         for name, seq, callback in defs:
+            if name in menu_bound_on_mac:
+                continue
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(callback)
@@ -715,8 +837,13 @@ class MainWindow(QMainWindow):
         self._brand_lbl.setPixmap(get_brand_pixmap(30, theme=tokens))
         self._refresh_nav_styles()
 
+        mod_label = "⌘" if sys.platform == "darwin" else "Ctrl+"
         toggle_icon = "sun" if tokens.is_dark else "moon"
-        toggle_tip = "切换至浅色主题 (Ctrl+Shift+T)" if tokens.is_dark else "切换至深色主题 (Ctrl+Shift+T)"
+        toggle_tip = (
+            f"切换至浅色主题 ({mod_label}Shift+T)"
+            if tokens.is_dark
+            else f"切换至深色主题 ({mod_label}Shift+T)"
+        )
         self._theme_toggle_btn.setIcon(get_icon(toggle_icon, 18, theme=tokens))
         self._theme_toggle_btn.setToolTip(toggle_tip)
 
@@ -728,7 +855,7 @@ class MainWindow(QMainWindow):
         self.history_page.apply_theme(tokens)
         self.settings_page.apply_theme(tokens)
         self.toast.apply_theme(tokens)
-        apply_win32_window_theme(self, tokens)
+        apply_native_titlebar_theme(self, tokens)
 
     def _refresh_nav_styles(self) -> None:
         t = self._tokens
@@ -895,7 +1022,7 @@ class MainWindow(QMainWindow):
             theme=self._tokens,
             parent=self,
         )
-        apply_win32_window_theme(dlg, self._tokens)
+        apply_native_titlebar_theme(dlg, self._tokens)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return None
         pw = dlg.password()
@@ -1374,7 +1501,7 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
-        apply_win32_window_theme(self, self._tokens)
+        apply_native_titlebar_theme(self, self._tokens)
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)

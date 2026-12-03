@@ -27,6 +27,7 @@ from inkflow_pdf.core.models import (
     HeaderFooterMode,
     PageType,
 )
+from inkflow_pdf.engine.cjk_fonts import _open_fitz_font_at_index, find_system_font
 from inkflow_pdf.engine.ir import (
     PageGeometry,
     ParagraphBlock,
@@ -37,6 +38,7 @@ from inkflow_pdf.engine.ocr import (
     OCRLine,
     OCRPageResult,
     OCRWord,
+    VisionOCRBackend,
     WinRTOCRBackend,
     get_default_ocr_backend,
     rebuild_ocr_page,
@@ -48,56 +50,41 @@ from inkflow_pdf.engine.preprocessor import ConversionCancelledError, preprocess
 
 
 def _find_cjk_font_path() -> str | None:
-    """Locate a built-in Windows CJK TrueType/TTC font for test image/PDF generation."""
-    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    candidates = [
-        "msyh.ttc",
-        "msyhbd.ttc",
-        "simsun.ttc",
-        "simhei.ttf",
-        "simfang.ttf",
-        "simkai.ttf",
-        "mingliub.ttc",
-        "Deng.ttf",
-    ]
-    for name in candidates:
-        p = fonts_dir / name
-        if p.is_file():
-            return str(p)
-    return None
+    """Locate a built-in system CJK TrueType/TTC font for test image/PDF generation."""
+    spec = find_system_font("sans")
+    return str(spec[0]) if spec is not None else None
 
 
 def _find_latin_font_path() -> str | None:
-    """Locate a built-in Windows Latin TrueType font for English OCR test images."""
-    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    for name in ("arial.ttf", "segoeui.ttf", "calibri.ttf", "times.ttf", "tahoma.ttf"):
-        p = fonts_dir / name
-        if p.is_file():
-            return str(p)
-    return None
+    """Locate a built-in system Latin TrueType font for English OCR test images."""
+    spec = find_system_font("latin")
+    return str(spec[0]) if spec is not None else None
 
 
 def _load_pil_cjk_font(size: int) -> ImageFont.FreeTypeFont:
-    """Load a PIL CJK font from Windows Fonts, falling back to PyMuPDF's built-in china-s TTF."""
-    font_path = _find_cjk_font_path()
-    if font_path:
-        return ImageFont.truetype(font_path, size)
+    """Load a PIL CJK font from system fonts, falling back to PyMuPDF's built-in china-s TTF."""
+    spec = find_system_font("sans")
+    if spec is not None:
+        return ImageFont.truetype(str(spec[0]), size, index=spec[1])
     return ImageFont.truetype(io.BytesIO(bytes(pymupdf.Font("china-s").buffer)), size)
 
 
 def _load_pil_latin_font(size: int) -> ImageFont.FreeTypeFont:
-    """Load a PIL Latin font from Windows Fonts, falling back to PyMuPDF's built-in china-s TTF."""
-    font_path = _find_latin_font_path()
-    if font_path:
-        return ImageFont.truetype(font_path, size)
+    """Load a PIL Latin font from system fonts, falling back to PyMuPDF's built-in china-s TTF."""
+    spec = find_system_font("latin")
+    if spec is not None:
+        return ImageFont.truetype(str(spec[0]), size, index=spec[1])
     return _load_pil_cjk_font(size)
 
 
 def _insert_cjk_font(page: pymupdf.Page, fontname: str) -> str:
     """Embed a real TrueType CJK font into ``page`` (system font or PyMuPDF built-in china-s)."""
-    cjk_font = _find_cjk_font_path()
-    if cjk_font:
-        page.insert_font(fontname=fontname, fontfile=cjk_font)
+    spec = find_system_font("sans")
+    if spec is not None and spec[1] == 0:
+        page.insert_font(fontname=fontname, fontfile=str(spec[0]))
+    elif spec is not None:
+        f_obj = _open_fitz_font_at_index(pymupdf, spec[0], spec[1])
+        page.insert_font(fontname=fontname, fontbuffer=bytes(f_obj.buffer))
     else:
         page.insert_font(fontname=fontname, fontbuffer=bytes(pymupdf.Font("china-s").buffer))
     return fontname
@@ -750,7 +737,7 @@ def test_null_ocr_backend_contract() -> None:
     null_ocr = NullOCRBackend()
     assert not null_ocr.is_available()
     assert null_ocr.available_languages() == []
-    assert "语言" in null_ocr.unavailable_reason()
+    assert "离线识别不可用" in null_ocr.unavailable_reason()
     img = Image.new("RGB", (320, 200), (255, 255, 255))
     res = null_ocr.recognize(img)
     assert res.is_empty
@@ -790,7 +777,7 @@ def test_winrt_ocr_real_cjk_english_accuracy_and_downscale() -> None:
         assert res_null.warnings
         return
 
-    assert isinstance(backend, WinRTOCRBackend)
+    assert isinstance(backend, (WinRTOCRBackend, VisionOCRBackend))
     langs = backend.available_languages()
     assert len(langs) >= 1
 
@@ -879,20 +866,27 @@ def test_winrt_ocr_real_cjk_english_accuracy_and_downscale() -> None:
 
 
 def test_winrt_ocr_graceful_degradation_when_zh_hans_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify OCR language fallback and NullOCRBackend degradation when zh-Hans pack is absent."""
+    """Verify OCR language fallback and NullOCRBackend degradation when offline OCR packs are absent."""
     from inkflow_pdf.engine.ocr import winrt_ocr
 
-    # 1. Simulate zero installed WinRT language packs -> get_default_ocr_backend returns NullOCRBackend
-    orig_init = WinRTOCRBackend._initialize
+    # 1. Simulate zero installed offline OCR language packs -> get_default_ocr_backend returns NullOCRBackend
+    orig_winrt_init = WinRTOCRBackend._initialize
+    orig_vision_init = VisionOCRBackend._initialize
 
-    def _init_no_langs(self: WinRTOCRBackend) -> None:
+    def _init_no_winrt_langs(self: WinRTOCRBackend) -> None:
         self._available_langs = []
         self._available = False
-        self._unavailable_reason = "未检测到任何 Windows WinRT OCR 语言包（模拟英文 Server 环境）"
+        self._unavailable_reason = "离线识别不可用，已保留原页图像"
+
+    def _init_no_vision_langs(self: VisionOCRBackend) -> None:
+        self._available_langs = []
+        self._available = False
+        self._unavailable_reason = "离线识别不可用，已保留原页图像"
 
     winrt_ocr.reset_default_ocr_backend()
     try:
-        monkeypatch.setattr(WinRTOCRBackend, "_initialize", _init_no_langs)
+        monkeypatch.setattr(WinRTOCRBackend, "_initialize", _init_no_winrt_langs)
+        monkeypatch.setattr(VisionOCRBackend, "_initialize", _init_no_vision_langs)
         fallback_backend = winrt_ocr.get_default_ocr_backend()
         assert isinstance(fallback_backend, NullOCRBackend)
         assert not fallback_backend.is_available()
@@ -903,7 +897,8 @@ def test_winrt_ocr_graceful_degradation_when_zh_hans_missing(monkeypatch: pytest
         assert res.image_width == 640 and res.image_height == 360
         assert res.warnings
     finally:
-        monkeypatch.setattr(WinRTOCRBackend, "_initialize", orig_init)
+        monkeypatch.setattr(WinRTOCRBackend, "_initialize", orig_winrt_init)
+        monkeypatch.setattr(VisionOCRBackend, "_initialize", orig_vision_init)
         winrt_ocr.reset_default_ocr_backend()
 
     # 2. Verify language detection helpers classify en-US-only vs zh-Hans cleanly
@@ -4035,6 +4030,343 @@ def test_v15_narrow_band_blank_detector_preserves_single_digit_page_number() -> 
     assert hdr_res is not None and hdr_res.lines == []
     assert ftr_res is not None and len(ftr_res.lines) == 1 and ftr_res.lines[0].text == "1"
     assert body_res.lines[0].text == "正文第一段"
+
+
+# ---------------------------------------------------------------------------
+# v1.6.0: macOS VisionOCRBackend, Platform Routing & SSL Fallback Tests
+# ---------------------------------------------------------------------------
+
+
+def test_vision_ocr_mock_coordinates_reading_order_and_utf16_nsrange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify VisionOCRBackend contracts, bottom-left -> top-left bbox, reading order, and UTF-16 NSRange."""
+    import types
+
+    from inkflow_pdf.engine.ocr import vision_ocr as vision_mod
+
+    # 1. On non-darwin (Windows/Linux), VisionOCRBackend loads with zero errors and is_available() == False
+    if sys.platform != "darwin":
+        win_vis = VisionOCRBackend()
+        assert win_vis.name == "vision"
+        assert win_vis.preferred_dpi == 250
+        assert win_vis.max_image_dimension == 3840
+        assert win_vis.needs_stroke_enhancement is False
+        assert win_vis.is_available() is False
+        assert win_vis.available_languages() == []
+
+    # 2. Mock darwin + PyObjC objc/Foundation/Vision
+    pool_events: list[str] = []
+
+    @contextlib.contextmanager
+    def _mock_autorelease_pool():
+        pool_events.append("enter")
+        try:
+            yield
+        finally:
+            pool_events.append("exit")
+
+    mock_objc = types.SimpleNamespace(autorelease_pool=_mock_autorelease_pool)
+
+    class _NSRange:
+        def __init__(self, loc: int, length: int) -> None:
+            self.location = loc
+            self.length = length
+
+    class _NSData:
+        @staticmethod
+        def dataWithBytes_length_(raw: bytes, length: int) -> bytes:
+            assert len(raw) == length
+            return raw
+
+    mock_foundation = types.SimpleNamespace(
+        NSData=_NSData,
+        NSMakeRange=lambda loc, length: _NSRange(loc, length),
+    )
+
+    class _Pt:
+        def __init__(self, x: float, y: float) -> None:
+            self.x = x
+            self.y = y
+
+    class _Sz:
+        def __init__(self, w: float, h: float) -> None:
+            self.width = w
+            self.height = h
+
+    class _CGRect:
+        def __init__(self, x: float, y: float, w: float, h: float) -> None:
+            self.origin = _Pt(x, y)
+            self.size = _Sz(w, h)
+
+    captured_ns_ranges: list[tuple[str, int, int]] = []
+    captured_config: dict[str, object] = {}
+
+    class _FakeCandidate:
+        def __init__(self, text: str, conf: float, line_rect: _CGRect) -> None:
+            self._text = text
+            self._conf = conf
+            self._line_rect = line_rect
+            self._u16_total = len(text.encode("utf-16-le")) // 2
+
+        def string(self) -> str:
+            return self._text
+
+        def confidence(self) -> float:
+            return self._conf
+
+        def boundingBoxForRange_error_(self, ns_range: _NSRange, err: object):
+            loc, length = int(ns_range.location), int(ns_range.length)
+            if loc < 0 or length <= 0 or (loc + length) > self._u16_total:
+                raise RuntimeError(f"NSRangeException: ({loc}, {length}) > {self._u16_total}")
+            # Decode exact UTF-16 slice to verify surrogate-pair alignment
+            u16_bytes = self._text.encode("utf-16-le")
+            tok_decoded = u16_bytes[loc * 2 : (loc + length) * 2].decode("utf-16-le")
+            captured_ns_ranges.append((tok_decoded, loc, length))
+            frac0 = loc / float(max(1, self._u16_total))
+            frac_w = length / float(max(1, self._u16_total))
+            wx = self._line_rect.origin.x + self._line_rect.size.width * frac0
+            ww = self._line_rect.size.width * frac_w
+            return _CGRect(wx, self._line_rect.origin.y, ww, self._line_rect.size.height), None
+
+    class _FakeObservation:
+        def __init__(self, text: str, conf: float, rect: _CGRect) -> None:
+            self._cand = _FakeCandidate(text, conf, rect)
+            self._rect = rect
+
+        def topCandidates_(self, k: int):
+            return [self._cand][:k]
+
+        def boundingBox(self) -> _CGRect:
+            return self._rect
+
+    # Return observations deliberately OUT OF ORDER (bottom line first, right-col before left-col)
+    fake_observations = [
+        _FakeObservation("底部行", 0.95, _CGRect(0.10, 0.10, 0.30, 0.05)),
+        _FakeObservation("右栏", 0.96, _CGRect(0.60, 0.80, 0.20, 0.05)),
+        _FakeObservation("姓𠮷田 Hello", 0.99, _CGRect(0.10, 0.80, 0.40, 0.05)),
+    ]
+
+    class _FakeRequest:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+        @staticmethod
+        def supportedRecognitionLanguagesForTextRecognitionLevel_revision_error_(level, rev, err):
+            captured_config["probe_level"] = level
+            captured_config["probe_rev"] = rev
+            return (["zh-Hans", "zh-Hant", "en-US"], None)
+
+        def setRevision_(self, rev: int) -> None:
+            captured_config["revision"] = rev
+
+        def setRecognitionLevel_(self, level: int) -> None:
+            captured_config["level"] = level
+
+        def setRecognitionLanguages_(self, langs: list[str]) -> None:
+            captured_config["langs"] = list(langs)
+
+        def setUsesLanguageCorrection_(self, flag: bool) -> None:
+            captured_config["lang_corr"] = flag
+
+        def results(self):
+            return fake_observations
+
+    class _FakeHandler:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def initWithData_orientation_options_(self, data, orientation, options):
+            captured_config["orientation"] = orientation
+            captured_config["options"] = options
+            captured_config["data_len"] = len(data)
+            return self
+
+        def performRequests_error_(self, reqs, err):
+            captured_config["num_reqs"] = len(reqs)
+            return (True, None)
+
+    mock_vision = types.SimpleNamespace(
+        VNRecognizeTextRequestRevision3=3,
+        VNRequestTextRecognitionLevelAccurate=0,
+        VNRecognizeTextRequest=_FakeRequest,
+        VNImageRequestHandler=_FakeHandler,
+    )
+
+    monkeypatch.setattr(vision_mod.sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "objc", mock_objc)
+    monkeypatch.setitem(sys.modules, "Foundation", mock_foundation)
+    monkeypatch.setitem(sys.modules, "Vision", mock_vision)
+
+    backend = VisionOCRBackend()
+    assert backend.is_available() is True
+    assert backend.name == "vision"
+    assert backend.preferred_dpi == 250
+    assert backend.max_image_dimension == 3840
+    assert backend.needs_stroke_enhancement is False
+    assert "zh-Hans" in backend.available_languages()
+
+    img = Image.new("RGB", (1000, 2000), (255, 255, 255))
+    res = backend.recognize(img, lang_hint="zh-Hans")
+
+    # Verify Vision request configuration
+    assert captured_config["revision"] == 3
+    assert captured_config["level"] == 0
+    assert captured_config["langs"] == ["zh-Hans", "zh-Hant", "en-US"]
+    assert captured_config["lang_corr"] is True
+    assert captured_config["orientation"] == 1
+    assert captured_config["options"] == {}
+    assert pool_events.count("enter") >= 2 and pool_events.count("exit") == pool_events.count("enter")
+
+    # Verify reading order: ("姓𠮷田Hello" -> "右栏" -> "底部行")
+    assert [ln.text for ln in res.lines] == ["姓𠮷田Hello", "右栏", "底部行"]
+
+    # Verify bottom-left -> top-left bbox transform on 1000x2000:
+    # origin.y=0.80, height=0.05 -> y0=(1-0.85)*2000=300, y1=(1-0.80)*2000=400
+    assert res.lines[0].bbox == pytest.approx((100.0, 300.0, 500.0, 400.0))
+    # origin.y=0.10, height=0.05 -> y0=(1-0.15)*2000=1700, y1=(1-0.10)*2000=1800
+    assert res.lines[2].bbox == pytest.approx((100.0, 1700.0, 400.0, 1800.0))
+
+    # Verify UTF-16 NSRange offsets on "姓𠮷田 Hello" (𠮷 is 2 UTF-16 code units!)
+    assert captured_ns_ranges[5:9] == [
+        ("姓", 0, 1),
+        ("𠮷", 1, 2),
+        ("田", 3, 1),
+        ("Hello", 5, 5),
+    ]
+
+    # Verify max_image_dimension downscaling + back-projection into original coords
+    backend._max_dim = 500
+    res_scaled = backend.recognize(img)
+    assert res_scaled.image_width == 1000 and res_scaled.image_height == 2000
+    assert any("降采样" in w for w in res_scaled.warnings)
+    assert res_scaled.lines[0].bbox == pytest.approx((100.0, 300.0, 500.0, 400.0))
+
+
+def test_get_default_ocr_backend_platform_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify get_default_ocr_backend routes darwin -> VisionOCRBackend, win32 -> WinRTOCRBackend."""
+    import inkflow_pdf.engine.ocr as ocr_pkg
+    from inkflow_pdf.engine.ocr import OCRBackend
+    from inkflow_pdf.engine.ocr import vision_ocr as vision_mod
+    from inkflow_pdf.engine.ocr import winrt_ocr as winrt_mod
+
+    ocr_pkg.reset_default_ocr_backend()
+    try:
+        class _StubVision(OCRBackend):
+            def __init__(self) -> None:
+                pass
+
+            @property
+            def name(self) -> str:
+                return "vision"
+
+            def is_available(self) -> bool:
+                return True
+
+            def available_languages(self) -> list[str]:
+                return ["zh-Hans", "en-US"]
+
+            def unavailable_reason(self) -> str:
+                return ""
+
+            def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
+                return OCRPageResult()
+
+        monkeypatch.setattr(ocr_pkg.sys, "platform", "darwin")
+        monkeypatch.setattr(vision_mod, "VisionOCRBackend", _StubVision)
+        b_mac = ocr_pkg.get_default_ocr_backend()
+        assert b_mac.name == "vision"
+
+        ocr_pkg.reset_default_ocr_backend()
+        monkeypatch.setattr(ocr_pkg.sys, "platform", "linux")
+        b_lin = ocr_pkg.get_default_ocr_backend()
+        assert isinstance(b_lin, NullOCRBackend)
+
+        ocr_pkg.reset_default_ocr_backend()
+        monkeypatch.setattr(ocr_pkg.sys, "platform", "win32")
+
+        class _StubWinRT(OCRBackend):
+            def __init__(self) -> None:
+                pass
+
+            @property
+            def name(self) -> str:
+                return "winrt"
+
+            def is_available(self) -> bool:
+                return True
+
+            def available_languages(self) -> list[str]:
+                return ["zh-Hans"]
+
+            def unavailable_reason(self) -> str:
+                return ""
+
+            def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
+                return OCRPageResult()
+
+        monkeypatch.setattr(winrt_mod, "WinRTOCRBackend", _StubWinRT)
+        b_win = ocr_pkg.get_default_ocr_backend()
+        assert b_win.name == "winrt"
+    finally:
+        ocr_pkg.reset_default_ocr_backend()
+
+
+def test_ocr_hub_macos_ssl_cert_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _build_https_ssl_context loads /etc/ssl/cert.pem on darwin when cafile is missing."""
+    import ssl
+    import types
+
+    from inkflow_pdf.engine.ocr import ocr_hub
+
+    loaded_cafiles: list[str] = []
+
+    class _FakeSSLContext:
+        def load_verify_locations(self, cafile: str | None = None, **kwargs) -> None:
+            if cafile:
+                loaded_cafiles.append(cafile)
+
+    monkeypatch.setattr(ocr_hub.sys, "platform", "darwin")
+    monkeypatch.setattr(ocr_hub.ssl, "create_default_context", lambda: _FakeSSLContext())
+    monkeypatch.setattr(
+        ocr_hub.ssl,
+        "get_default_verify_paths",
+        lambda: types.SimpleNamespace(cafile=None),
+    )
+    monkeypatch.setattr(
+        ocr_hub.os.path,
+        "exists",
+        lambda p: str(p) == "/etc/ssl/cert.pem",
+    )
+
+    ctx = ocr_hub._build_https_ssl_context()
+    assert isinstance(ctx, _FakeSSLContext)
+    assert loaded_cafiles == ["/etc/ssl/cert.pem"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Vision OCR live test")
+def test_vision_ocr_macos_live() -> None:
+    """Conditional live macOS test verifying VisionOCRBackend on CJK + English + astral Ext-B."""
+    backend = VisionOCRBackend()
+    if not backend.is_available():
+        pytest.skip(f"Vision OCR unavailable: {backend.unavailable_reason()}")
+
+    img = Image.new("RGB", (1400, 520), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    f_cjk = _load_pil_cjk_font(36)
+    draw.text((80, 60), "年度技术工作报告", fill=(0, 0, 0), font=f_cjk)
+    draw.text((80, 150), "InkFlow PDF macOS Vision 离线识别验证 2026。", fill=(0, 0, 0), font=f_cjk)
+
+    res = backend.recognize(img, lang_hint="zh-Hans")
+    assert not res.is_empty
+    assert res.backend_name == "vision"
+    assert 1.0 - _cer("年度技术工作报告InkFlow PDF macOS Vision 离线识别验证 2026。", res.full_text) >= 0.85
+
 
 
 

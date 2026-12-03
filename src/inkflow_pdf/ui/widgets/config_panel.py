@@ -13,6 +13,7 @@ Design highlights:
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -982,8 +983,9 @@ class ConfigPanel(QWidget):
         else:
             n = self._convertible_count
             if n > 0:
+                start_shortcut = "⌘↩" if sys.platform == "darwin" else "Ctrl+Enter"
                 self._cta_btn.setText(f"开始转换 ({n})")
-                self._cta_btn.setToolTip("开始转换 (Ctrl+Enter)")
+                self._cta_btn.setToolTip(f"开始转换 ({start_shortcut})")
                 self._cta_btn.setEnabled(True)
             elif self._empty_pages_count > 0:
                 self._cta_btn.setText("请至少勾选 1 页")

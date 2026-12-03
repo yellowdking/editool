@@ -14,20 +14,25 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from inkflow_pdf.ui.contracts import ThemeMode, ThemeTokens
 
 UI_FONT_FAMILIES: tuple[str, ...] = (
+    ".AppleSystemUIFont",
+    "PingFang SC",
+    "Hiragino Sans GB",
     "Segoe UI Variable Text",
     "Segoe UI",
     "Microsoft YaHei UI",
-    "PingFang SC",
 )
 
 MONO_FONT_FAMILIES: tuple[str, ...] = (
+    "SF Mono",
+    "Menlo",
+    "Monaco",
     "Cascadia Mono",
     "Consolas",
     "JetBrains Mono",
@@ -35,9 +40,10 @@ MONO_FONT_FAMILIES: tuple[str, ...] = (
 )
 
 UI_FONT_CSS: str = (
+    '.AppleSystemUIFont, -apple-system, "PingFang SC", "Hiragino Sans GB", '
     '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
 )
-MONO_FONT_CSS: str = '"Cascadia Mono", "Consolas", monospace'
+MONO_FONT_CSS: str = '"SF Mono", "Menlo", "Monaco", "Cascadia Mono", "Consolas", monospace'
 
 
 LIGHT_TOKENS = ThemeTokens(
@@ -179,7 +185,14 @@ DARK_TOKENS = ThemeTokens(
 
 
 def detect_system_dark_mode() -> bool:
-    """Detect Windows dark mode from HKCU Personalize registry (safe fallback: False)."""
+    """Detect OS dark mode (Windows registry or macOS Qt styleHints; safe fallback: False)."""
+    if sys.platform == "darwin":
+        try:
+            if QGuiApplication.instance() is not None:
+                return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        except Exception:
+            pass
+        return False
     if sys.platform != "win32":
         return False
     try:
@@ -221,12 +234,20 @@ def _pick_installed_family(candidates: tuple[str, ...], fallback: str) -> str:
     return fallback
 
 
+def ui_pt(point_size: float) -> float:
+    """Scale 96-DPI point sizes to match physical pixel size on macOS 72-DPI logical screens."""
+    if sys.platform == "darwin":
+        return round(float(point_size) * (96.0 / 72.0), 2)
+    return float(point_size)
+
+
 def get_ui_font(
     point_size: float = 9.5,
     weight: Optional[QFont.Weight] = None,
 ) -> QFont:
-    """Return UI sans font prioritizing Segoe UI Variable -> Segoe UI -> Microsoft YaHei UI."""
-    primary = _pick_installed_family(UI_FONT_FAMILIES, "Microsoft YaHei UI")
+    """Return UI sans font prioritizing native macOS/Windows system UI & CJK families."""
+    fallback = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+    primary = _pick_installed_family(UI_FONT_FAMILIES, fallback)
     font = QFont(primary)
     font.setFamilies(list(UI_FONT_FAMILIES))
     font.setPointSizeF(point_size)
@@ -239,8 +260,9 @@ def get_mono_font(
     point_size: float = 9.5,
     weight: Optional[QFont.Weight] = None,
 ) -> QFont:
-    """Return crisp monospace font (Cascadia Mono -> Consolas) for numbers and ranges."""
-    primary = _pick_installed_family(MONO_FONT_FAMILIES, "Consolas")
+    """Return crisp monospace font (SF Mono/Menlo on macOS, Cascadia Mono/Consolas on Windows)."""
+    fallback = "Menlo" if sys.platform == "darwin" else "Consolas"
+    primary = _pick_installed_family(MONO_FONT_FAMILIES, fallback)
     font = QFont(primary)
     font.setFamilies(list(MONO_FONT_FAMILIES))
     font.setStyleHint(QFont.StyleHint.Monospace)

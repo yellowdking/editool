@@ -503,36 +503,48 @@ def test_mixed_orientation_sections_astral_cjk_and_styles(tmp_path: Path) -> Non
     p1.insert_text((60, 125), "Bold Red Accent Line", fontsize=12, fontname="hebo", color=(0.75, 0.0, 0.0))
     p1.insert_text((60, 155), "Italic Emphasis Sample", fontsize=11, fontname="heit", color=(0.0, 0.0, 0.0))
 
-    # Insert astral CJK using Windows SimSun-ExtB with spec-compliant UTF-16BE ToUnicode CMap
-    extb = Path(r"C:\Windows\Fonts\simsunb.ttf")
-    if extb.exists():
-        extb_font = pymupdf.Font(fontfile=str(extb))
-        tw = pymupdf.TextWriter(p1.rect)
-        tw.append((60, 190), "𠮷𠀀", font=extb_font, fontsize=12)
-        tw.write_text(p1)
-        # Patch PyMuPDF's 5-hex-digit ToUnicode into ISO-32000 UTF-16BE surrogate pairs
-        bf_entries = []
-        for ch in ("𠮷", "𠀀"):
-            gid = extb_font.has_glyph(ord(ch))
-            if gid > 0:
-                bf_entries.append(f"<{gid:04X}> <{ch.encode('utf-16-be').hex().upper()}>")
-        if bf_entries:
-            cmap = (
-                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
-                "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
-                "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
-                "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
-                f"{len(bf_entries)} beginbfchar\n" + "\n".join(bf_entries) + "\nendbfchar\n"
-                "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
-            ).encode("ascii")
-            import re as _re
+    # Insert astral CJK using cross-platform Ext-B font (SimSun-ExtB on Windows, Songti.ttc on macOS)
+    from inkflow_pdf.engine.cjk_fonts import _open_fitz_font_at_index, find_system_font
 
-            for finfo in p1.get_fonts(full=True):
-                if "ExtB" in finfo[3] or "SimSun-ExtB" in finfo[3]:
-                    obj = pdf.xref_object(finfo[0])
-                    m = _re.search(r"/ToUnicode\s+(\d+)\s+0\s+R", obj)
-                    if m:
-                        pdf.update_stream(int(m.group(1)), cmap)
+    extb_spec = find_system_font("simsun_extb", require_ext_b=True)
+    has_extb = False
+    if extb_spec is not None:
+        extb_font = _open_fitz_font_at_index(pymupdf, extb_spec[0], extb_spec[1])
+        if extb_font.has_glyph(ord("𠮷")) > 0 and extb_font.has_glyph(ord("𠀀")) > 0:
+            has_extb = True
+            tw = pymupdf.TextWriter(p1.rect)
+            tw.append((60, 190), "𠮷𠀀", font=extb_font, fontsize=12)
+            tw.write_text(p1)
+            # Patch PyMuPDF's 5-hex-digit ToUnicode into ISO-32000 UTF-16BE surrogate pairs
+            bf_entries = []
+            for ch in ("𠮷", "𠀀"):
+                gid = extb_font.has_glyph(ord(ch))
+                if gid > 0:
+                    bf_entries.append(f"<{gid:04X}> <{ch.encode('utf-16-be').hex().upper()}>")
+            if bf_entries:
+                cmap = (
+                    "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+                    "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+                    "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+                    "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                    f"{len(bf_entries)} beginbfchar\n" + "\n".join(bf_entries) + "\nendbfchar\n"
+                    "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+                ).encode("ascii")
+                import re as _re
+
+                extb_compact = (extb_font.name or "").replace(" ", "")
+                for finfo in p1.get_fonts(full=True):
+                    bf_cmp = finfo[3].replace(" ", "")
+                    if (
+                        "ExtB" in finfo[3]
+                        or "SimSun-ExtB" in finfo[3]
+                        or "Songti" in finfo[3]
+                        or (extb_compact and extb_compact in bf_cmp)
+                    ):
+                        obj = pdf.xref_object(finfo[0])
+                        m = _re.search(r"/ToUnicode\s+(\d+)\s+0\s+R", obj)
+                        if m:
+                            pdf.update_stream(int(m.group(1)), cmap)
 
     # Page 2: Landscape A4
     p2 = pdf.new_page(width=842, height=595)
@@ -563,7 +575,7 @@ def test_mixed_orientation_sections_astral_cjk_and_styles(tmp_path: Path) -> Non
     assert has_bold_red
     assert has_italic
 
-    if extb.exists():
+    if has_extb:
         all_txt = "\n".join(p.text for p in doc.paragraphs)
         assert "𠮷" in all_txt and "𠀀" in all_txt
 
@@ -2096,4 +2108,129 @@ def test_v15_flowing_ocr_zoned_scheduler_and_footer_page_num(tmp_path: Path, mon
         )
         assert "PAGE" in ftr_xmls
 
+
+def test_font_table_bidirectional_alt_name_and_find_system_font(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify word/fontTable.xml bidirectional <w:altName> and cross-platform find_system_font."""
+    from tests.benchmark.verify_docx import check_layer1_opc
+    from inkflow_pdf.engine import cjk_fonts
+    from inkflow_pdf.engine.cjk_fonts import find_system_font
+    from inkflow_pdf.engine.ooxml_sanitizer import NS_W as W_NS, sanitize_docx_bytes
+
+    # 1. Verify bidirectional <w:altName> injection into word/fontTable.xml
+    doc = Document()
+    font_pairs = [
+        ("微软雅黑", "PingFang SC"),
+        ("Microsoft YaHei", "PingFang SC"),
+        ("宋体", "Songti SC"),
+        ("SimSun", "Songti SC"),
+        ("黑体", "Heiti SC"),
+        ("SimHei", "Heiti SC"),
+        ("楷体", "Kaiti SC"),
+        ("仿宋", "Kaiti SC"),
+        ("KaiTi", "Kaiti SC"),
+        ("FangSong", "Kaiti SC"),
+        ("PingFang SC", "Microsoft YaHei"),
+        ("Songti SC", "SimSun"),
+        ("Heiti SC", "SimHei"),
+        ("Kaiti SC", "KaiTi"),
+    ]
+    for fname, _ in font_pairs:
+        p = doc.add_paragraph()
+        r = p.add_run("中文交叉字体测试")
+        rpr = r._r.get_or_add_rPr()
+        rf = etree.SubElement(rpr, qn("w:rFonts"))
+        rf.set(qn("w:eastAsia"), fname)
+
+    raw_bytes = _save_doc_bytes(doc)
+    sanitized_bytes = sanitize_docx_bytes(raw_bytes)
+    out_docx = tmp_path / "font_table_altname.docx"
+    out_docx.write_bytes(sanitized_bytes)
+    assert check_layer1_opc(out_docx).passed
+    reloaded = Document(str(out_docx))
+    assert len(reloaded.paragraphs) == len(font_pairs)
+
+    with zipfile.ZipFile(io.BytesIO(sanitized_bytes), "r") as zf:
+        ft_root = etree.fromstring(zf.read("word/fontTable.xml"))
+
+    alt_by_name: dict[str, tuple[str, int]] = {}
+    for font_el in ft_root.findall(f"{{{W_NS}}}font"):
+        nm = font_el.get(f"{{{W_NS}}}name") or ""
+        alt_el = font_el.find(f"{{{W_NS}}}altName")
+        if alt_el is not None:
+            alt_by_name[nm] = (alt_el.get(f"{{{W_NS}}}val") or "", list(font_el).index(alt_el))
+
+    for fname, expected_alt in font_pairs:
+        assert fname in alt_by_name, f"Missing fontTable entry for {fname!r}"
+        assert alt_by_name[fname][0] == expected_alt
+        # Per ECMA-376 CT_Font, w:altName must be the first child of w:font
+        assert alt_by_name[fname][1] == 0
+
+    # 2. Verify real find_system_font on current platform
+    sans_spec = find_system_font("sans")
+    assert sans_spec is not None and sans_spec[0].is_file() and sans_spec[1] >= 0
+    extb_spec = find_system_font("simsun_extb", require_ext_b=True)
+    if extb_spec is not None:
+        assert extb_spec[0].is_file()
+
+    # 3. Mock macOS Sonoma/Sequoia .ttc selection: PingFangUI.ttc (Sequoia) + Songti.ttc (Ext-B)
+    sequoia_pf = Path(
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"
+    )
+    songti_ttc = Path("/System/Library/Fonts/Supplemental/Songti.ttc")
+
+    class _FakeFitzFont:
+        def __init__(self, fontfile: str = "", fontindex: int = 0) -> None:
+            p = Path(fontfile)
+            if p == sequoia_pf:
+                faces = [
+                    ("PingFangHK-Ultralight", False),
+                    ("PingFangTC-Regular", False),
+                    ("PingFangSC-Ultralight", False),
+                    ("PingFangSC-Regular", False),
+                    ("PingFangSC-Semibold", False),
+                ]
+                if fontindex >= len(faces):
+                    raise IndexError("end of ttc")
+                self.name, self._extb = faces[fontindex]
+            elif p == songti_ttc:
+                faces = [
+                    ("Songti TC Regular", False),
+                    ("Songti SC Light", True),
+                    ("Songti SC Regular", True),
+                ]
+                if fontindex >= len(faces):
+                    raise IndexError("end of ttc")
+                self.name, self._extb = faces[fontindex]
+            else:
+                raise FileNotFoundError(fontfile)
+
+        def has_glyph(self, cp: int) -> int:
+            if cp == 0x20BB7:
+                return 123 if self._extb else 0
+            if cp == 0x4E2D:
+                return 100
+            return 0
+
+    import pymupdf as real_fitz
+
+    monkeypatch.setattr(cjk_fonts.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: str(self).replace("\\", "/") in {str(sequoia_pf).replace("\\", "/"), str(songti_ttc).replace("\\", "/")},
+    )
+    monkeypatch.setattr(real_fitz, "Font", _FakeFitzFont)
+
+    mac_sans = find_system_font("sans")
+    assert mac_sans is not None
+    assert mac_sans[0].name == "PingFangUI.ttc"
+    assert mac_sans[1] == 3  # PingFangSC-Regular!
+
+    mac_extb = find_system_font("serif", require_ext_b=True)
+    assert mac_extb is not None
+    assert mac_extb[0].name == "Songti.ttc"
+    assert mac_extb[1] == 2  # Songti SC Regular with Ext-B glyph!
 

@@ -33,6 +33,7 @@ import re
 import secrets
 import socket
 import ssl
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterator, Sequence
@@ -42,6 +43,7 @@ from PIL import Image
 
 from inkflow_pdf.engine.cjk_fonts import clean_cjk_fake_spaces
 
+from . import get_default_ocr_backend
 from .base import (
     DEFAULT_OCR_UNAVAILABLE_GUIDE,
     NullOCRBackend,
@@ -51,8 +53,8 @@ from .base import (
     OCRPageResult,
     OCRWord,
     PixelBBox,
+    _to_pil_image,
 )
-from .winrt_ocr import _to_pil_image, get_default_ocr_backend
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +314,17 @@ class _DirectHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
 
 
+def _build_https_ssl_context() -> ssl.SSLContext:
+    """Create default HTTPS SSLContext with macOS ``/etc/ssl/cert.pem`` fallback."""
+    ctx = ssl.create_default_context()
+    if sys.platform == "darwin":
+        verify_paths = ssl.get_default_verify_paths()
+        cafile = getattr(verify_paths, "cafile", None)
+        if (not cafile or not os.path.exists(cafile)) and os.path.exists("/etc/ssl/cert.pem"):
+            ctx.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    return ctx
+
+
 class _KeepAliveTransport:
     """Thread-safe HTTP/1.1 Keep-Alive connection wrapper with split connect/read timeouts."""
 
@@ -322,7 +335,7 @@ class _KeepAliveTransport:
         self._lock = threading.RLock()
         self._conn: http.client.HTTPConnection | None = None
         self._ssl_ctx: ssl.SSLContext | None = (
-            ssl.create_default_context() if scheme == "https" else None
+            _build_https_ssl_context() if scheme == "https" else None
         )
 
     def _new_conn(self, connect_timeout: float) -> http.client.HTTPConnection:

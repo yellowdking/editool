@@ -101,17 +101,73 @@ def snapshot_processes() -> list[tuple[int, int, str]]:
 
 def find_child_processes(parent_pid: int) -> list[tuple[int, str]]:
     """Return currently running ``(pid, exe_name)`` whose parent is ``parent_pid``."""
-    return [
-        (pid, exe)
-        for pid, ppid, exe in snapshot_processes()
-        if ppid == parent_pid and pid != parent_pid
-    ]
+    if sys.platform == "win32":
+        return [
+            (pid, exe)
+            for pid, ppid, exe in snapshot_processes()
+            if ppid == parent_pid and pid != parent_pid
+        ]
+    try:
+        res = subprocess.run(
+            ["pgrep", "-P", str(int(parent_pid))],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except OSError:
+        return []
+    if res.returncode not in (0, 1):
+        return []
+    children: list[tuple[int, str]] = []
+    for line in res.stdout.splitlines():
+        raw = line.strip()
+        if not raw.isdigit():
+            continue
+        cpid = int(raw)
+        if cpid == parent_pid:
+            continue
+        comm = ""
+        try:
+            ps_res = subprocess.run(
+                ["ps", "-p", str(cpid), "-o", "comm="],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            comm = ps_res.stdout.strip()
+        except OSError:
+            pass
+        children.append((cpid, comm or str(cpid)))
+    return children
 
 
 def is_pid_alive(pid: int) -> bool:
-    """Check whether ``pid`` is still active on Windows without psutil."""
-    if pid <= 0 or sys.platform != "win32":
+    """Check whether ``pid`` is still active without psutil."""
+    if pid <= 0:
         return False
+    if sys.platform != "win32":
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        except OSError:
+            return False
+        try:
+            ps_res = subprocess.run(
+                ["ps", "-p", str(int(pid)), "-o", "stat="],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            stat = ps_res.stdout.strip()
+            if not stat or stat.startswith("Z"):
+                return False
+        except OSError:
+            pass
+        return True
+
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     STILL_ACTIVE = 259
 
@@ -161,7 +217,10 @@ def wait_for_pids_dead(pids: Iterable[int], timeout: float = 2.5) -> list[int]:
 
 
 def _venv_python() -> str:
-    candidate = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+    if sys.platform == "win32":
+        candidate = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+    else:
+        candidate = PROJECT_ROOT / ".venv" / "bin" / "python"
     if candidate.is_file():
         return str(candidate)
     return sys.executable
@@ -402,7 +461,8 @@ def test_capture_dir_outputs_12_valid_dual_theme_pngs(tmp_path: Path) -> None:
 
 def test_single_instance_mutex_and_duplicate_gui_guard(tmp_path: Path) -> None:
     """Verify OS-level single-instance exclusion across processes and duplicate GUI exit."""
-    test_mutex = f"Local\\InkFlowPDF_E2E_Mutex_{os.getpid()}_{int(time.time() * 1000)}"
+    prefix = "Local\\" if sys.platform == "win32" else ""
+    test_mutex = f"{prefix}InkFlowPDF_E2E_Mutex_{os.getpid()}_{int(time.time() * 1000)}"
     probe_script = (
         "import sys; "
         "from inkflow_pdf.core.fs_utils import SingleInstanceLock; "

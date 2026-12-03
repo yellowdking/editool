@@ -185,7 +185,11 @@ def _expand_input_paths(raw_paths: Sequence[str]) -> list[Path]:
         else:
             p = Path(raw)
             if p.is_dir():
-                pdfs = sorted(p.glob("*.pdf"))
+                pdfs = sorted(
+                    child
+                    for child in p.iterdir()
+                    if child.is_file() and child.suffix.lower() == ".pdf"
+                )
                 expanded.extend(pdfs if pdfs else [p])
             else:
                 expanded.append(p)
@@ -386,7 +390,7 @@ def run_cli(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Console script entry point (``editool`` / ``inkflow``)."""
-    # Ensure UTF-8 stdout/stderr on Windows terminals
+    # Ensure UTF-8 stdout/stderr across terminals
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:

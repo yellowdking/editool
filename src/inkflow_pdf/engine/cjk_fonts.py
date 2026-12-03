@@ -19,8 +19,11 @@ Responsibilities:
 from __future__ import annotations
 
 import copy
+import os
+from pathlib import Path
 import re
-from typing import Iterable
+import sys
+from typing import Any, Iterable
 
 from docx.document import Document
 from docx.oxml import OxmlElement
@@ -68,7 +71,10 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
         (
             "fangsong",
             "fangsong_gb2312",
+            "fangsongsc",
+            "fangsongtc",
             "stfangsong",
+            "stfangsongti",
             "stfangso",
             "fzfangsong",
             "fzfs",
@@ -88,8 +94,15 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
         (
             "kaiti",
             "kaiti_gb2312",
+            "kaitisc",
+            "kaititc",
             "stkaiti",
+            "stkai",
             "stxingkai",
+            "xingkai",
+            "baoli",
+            "yuppy",
+            "wawati",
             "fzkai",
             "fzkt",
             "fzxk",
@@ -98,7 +111,10 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "biaukai",
             "dfkai",
             "楷体",
+            "楷体-简",
+            "楷体-繁",
             "楷体_gb2312",
+            "标楷体",
             "华文楷体",
             "华文行楷",
             "方正楷体",
@@ -123,7 +139,14 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "msyh",
             "微软雅黑",
             "pingfang",
+            "pingfangsc",
+            "pingfangtc",
+            "pingfanghk",
+            "pingfangui",
             "苹方",
+            "苹方-简",
+            "苹方-繁",
+            "苹方-港",
             "sourcehansans",
             "shsans",
             "notosanssc",
@@ -139,10 +162,22 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "alibabapuhuiti",
             "阿里巴巴普惠体",
             "fzlth",
+            "lantinghei",
+            "lantingheisc",
+            "lantingheitc",
+            "lthei",
             "方正兰亭黑",
             "兰亭黑",
+            "yuanti",
+            "yuantisc",
+            "圆体-简",
+            "weibei",
+            "weibeisc",
             "hiraginosans",
+            "hiraginosansgb",
             "hiraginokakugothic",
+            "冬青黑体",
+            "applesdgothicneo",
             "youyuan",
             "幼圆",
         ),
@@ -155,6 +190,13 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "stheiti",
             "stxihei",
             "heiti",
+            "heitisc",
+            "heititc",
+            "stheitisc",
+            "stheititc",
+            "lihei",
+            "liheipro",
+            "applegothic",
             "fzhei",
             "fzht",
             "fzdbs",
@@ -163,8 +205,11 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "fzzy",
             "adobeheiti",
             "黑体",
+            "黑体-简",
+            "黑体-繁",
             "华文黑体",
             "华文细黑",
+            "丽黑",
             "方正黑体",
             "方正大标宋",
             "方正大黑",
@@ -182,7 +227,15 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "stzhongsong",
             "stzhongs",
             "songti",
+            "songtisc",
+            "songtitc",
+            "stsongti",
+            "stsongtisc",
+            "stsongtitc",
             "song",
+            "lisong",
+            "lisongpro",
+            "applemyungjo",
             "fzshusong",
             "fzss",
             "fzsong",
@@ -204,7 +257,11 @@ _CJK_FONT_ALIASES: list[tuple[tuple[str, ...], str, str]] = [
             "china-t",
             "chinat",
             "宋体",
+            "宋体-简",
+            "宋体-繁",
             "新宋体",
+            "细明体",
+            "新细明体",
             "华文宋体",
             "华文中宋",
             "方正书宋",
@@ -232,6 +289,8 @@ _LATIN_FONT_ALIASES: list[tuple[tuple[str, ...], str]] = [
             "firacode",
             "menlo",
             "monaco",
+            "sfmono",
+            "andalemono",
             "monospace",
             "inconsolata",
             "cmtt",
@@ -250,6 +309,10 @@ _LATIN_FONT_ALIASES: list[tuple[tuple[str, ...], str]] = [
             "cambria",
             "garamond",
             "palatino",
+            "baskerville",
+            "hoefler",
+            "didot",
+            "cochin",
             "century",
             "cmr",
             "cmbx",
@@ -272,6 +335,13 @@ _LATIN_FONT_ALIASES: list[tuple[tuple[str, ...], str]] = [
         (
             "arial",
             "helvetica",
+            "sfns",
+            "sfpro",
+            "sfcompact",
+            "lucidagrande",
+            "geneva",
+            "avenir",
+            "optima",
             "nimbussan",
             "liberationsans",
             "verdana",
@@ -1054,6 +1124,347 @@ def apply_cjk_typography(
     return warnings
 
 
+# ---------------------------------------------------------------------------
+# Cross-platform System Font Discovery (Windows + macOS Sonoma/Sequoia)
+# ---------------------------------------------------------------------------
+
+_ROLE_ALIASES: dict[str, str] = {
+    "sans": "sans",
+    "yahei": "sans",
+    "sans_bold": "sans_bold",
+    "yahei_bold": "sans_bold",
+    "hei": "simhei",
+    "simhei": "simhei",
+    "serif": "serif",
+    "song": "serif",
+    "simsun": "serif",
+    "fangsong": "simfang",
+    "simfang": "simfang",
+    "kai": "simkai",
+    "kaiti": "simkai",
+    "simkai": "simkai",
+    "extb": "simsun_extb",
+    "simsun_extb": "simsun_extb",
+    "mono": "mono",
+    "consolas": "mono",
+    "menlo": "mono",
+    "latin": "latin",
+    "latin_sans": "latin",
+    "latin_bold": "latin_bold",
+    "latin_italic": "latin_italic",
+}
+
+_WIN_FONT_FILES: dict[str, tuple[str, ...]] = {
+    "sans": ("msyh.ttc", "simsun.ttc", "simhei.ttf", "mingliub.ttc", "Deng.ttf"),
+    "sans_bold": ("msyhbd.ttc", "simhei.ttf", "msyh.ttc", "simsun.ttc", "mingliub.ttc"),
+    "simhei": ("simhei.ttf", "msyhbd.ttc", "msyh.ttc", "simsun.ttc", "mingliub.ttc"),
+    "serif": ("simsun.ttc", "msyh.ttc", "simfang.ttf", "mingliub.ttc", "Deng.ttf"),
+    "simfang": ("simfang.ttf", "STFANGSO.TTF", "simsun.ttc", "msyh.ttc", "mingliub.ttc"),
+    "simkai": ("simkai.ttf", "STKAITI.TTF", "simsun.ttc", "msyh.ttc", "mingliub.ttc"),
+    "simsun_extb": ("simsunb.ttf", "SimsunExtG.ttf", "mingliub.ttc"),
+    "mono": ("consola.ttf", "cour.ttf", "lucon.ttf"),
+    "latin": ("arial.ttf", "segoeui.ttf", "calibri.ttf", "times.ttf", "tahoma.ttf", "verdana.ttf"),
+    "latin_bold": ("arialbd.ttf", "segoeuib.ttf", "calibrib.ttf", "timesbd.ttf", "tahomabd.ttf"),
+    "latin_italic": ("timesi.ttf", "ariali.ttf", "segoeuii.ttf", "calibrii.ttf"),
+}
+
+_MAC_FONT_FILES: dict[str, tuple[str, ...]] = {
+    "sans": (
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+    ),
+    "sans_bold": (
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+    ),
+    "simhei": (
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    ),
+    "serif": (
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ),
+    "simfang": (
+        "/System/Library/Fonts/Supplemental/STFangsong.ttf",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+    ),
+    "simkai": (
+        "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+    ),
+    "simsun_extb": (
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ),
+    "mono": (
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Monaco.ttf",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/DFonts/Courier.dfont",
+        "/System/Library/Fonts/DFonts/Monaco.dfont",
+    ),
+    "latin": (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/DFonts/Helvetica.dfont",
+    ),
+    "latin_bold": (
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    ),
+    "latin_italic": (
+        "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Menlo.ttc",
+    ),
+}
+
+_TTC_EXTENSIONS = frozenset({".ttc", ".otc", ".dfont"})
+
+
+def _open_fitz_font_at_index(fitz_mod: Any, font_path: Path, index: int) -> Any:
+    """Open a ``fitz.Font`` at ``index`` across PyMuPDF versions and test mocks."""
+    try:
+        return fitz_mod.Font(fontfile=str(font_path), fontindex=index)
+    except TypeError:
+        if index == 0:
+            return fitz_mod.Font(fontfile=str(font_path))
+        if hasattr(fitz_mod, "mupdf") and hasattr(fitz_mod.mupdf, "fz_new_font_from_file"):
+            fz_font = fitz_mod.mupdf.fz_new_font_from_file(None, str(font_path), index, 0)
+            font_obj = fitz_mod.Font.__new__(fitz_mod.Font)
+            font_obj.this = fz_font
+            return font_obj
+        raise
+
+
+def _score_ttc_face(face_name: str, norm_role: str, *, has_20000: bool = False) -> int:
+    """Score a TTC subfont face name to lock Simplified Chinese Regular (or Bold/Italic)."""
+    low = (face_name or "").lower()
+    norm = re.sub(r"[\s_\-]+", "", low)
+    score = 0
+
+    if norm_role not in ("mono", "latin", "latin_bold", "latin_italic"):
+        if (
+            re.search(r"(?:^|[^a-z])sc(?:[^a-z]|$)", low)
+            or "pingfangsc" in norm
+            or "songtisc" in norm
+            or "kaitisc" in norm
+            or "heitisc" in norm
+            or "simsun" in norm
+            or "yahei" in norm
+        ):
+            score += 60
+        if (
+            re.search(r"(?:^|[^a-z])(?:tc|hk|mo)(?:[^a-z]|$)", low)
+            or "pingfangtc" in norm
+            or "pingfanghk" in norm
+            or "songtitc" in norm
+            or "kaititc" in norm
+            or "heititc" in norm
+            or "pmingliu" in norm
+        ):
+            score -= 50
+        if "ui" in low:
+            score -= 10
+        if "nsimsun" in norm:
+            score -= 10
+
+    if "bold" in norm_role:
+        if "semibold" in norm or "bold" in norm:
+            score += 50
+        elif "medium" in norm:
+            score += 35
+        if "italic" in norm or "oblique" in norm:
+            score -= 30
+        if "ultralight" in norm or "thin" in norm or "light" in norm:
+            score -= 40
+    elif "italic" in norm_role:
+        if "italic" in norm or "oblique" in norm:
+            score += 50
+        if "bold" in norm:
+            score -= 20
+    else:
+        if "regular" in norm or "normal" in norm:
+            score += 50
+        elif "medium" in norm:
+            score += 15
+        if any(
+            w in norm
+            for w in (
+                "ultralight",
+                "thin",
+                "extralight",
+                "light",
+                "semibold",
+                "demibold",
+                "bold",
+                "heavy",
+                "black",
+                "italic",
+                "oblique",
+            )
+        ):
+            score -= 45
+
+    if has_20000:
+        score += 10
+    return score
+
+
+def _select_font_face_index(
+    fitz_mod: Any,
+    font_path: Path,
+    norm_role: str,
+    *,
+    require_ext_b: bool,
+) -> int | None:
+    """Inspect ``font_path`` (single font or TTC collection) and return matching face index."""
+    is_ttc = font_path.suffix.lower() in _TTC_EXTENSIONS
+    if not is_ttc:
+        try:
+            font = _open_fitz_font_at_index(fitz_mod, font_path, 0)
+        except Exception:
+            return None
+        if require_ext_b and int(font.has_glyph(0x20BB7)) <= 0:
+            return None
+        return 0
+
+    best_idx: int | None = None
+    best_score = -10_000
+    is_cjk_role = norm_role not in ("mono", "latin", "latin_bold", "latin_italic")
+
+    for idx in range(64):
+        try:
+            font = _open_fitz_font_at_index(fitz_mod, font_path, idx)
+        except Exception:
+            break
+
+        if require_ext_b and int(font.has_glyph(0x20BB7)) <= 0:
+            continue
+        if is_cjk_role and not require_ext_b and int(font.has_glyph(0x4E2D)) <= 0:
+            continue
+
+        has_20000 = bool(require_ext_b and int(font.has_glyph(0x20000)) > 0)
+        score = _score_ttc_face(
+            str(getattr(font, "name", "") or ""),
+            norm_role,
+            has_20000=has_20000,
+        )
+        if best_idx is None or score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx
+
+
+def _candidate_font_paths(norm_role: str, *, require_ext_b: bool) -> list[Path]:
+    """Return ordered candidate system font paths for the current OS platform."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            candidates.append(p)
+
+    if sys.platform == "win32":
+        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        roles_to_check = ["simsun_extb"] if require_ext_b else [norm_role]
+        if require_ext_b and norm_role != "simsun_extb":
+            roles_to_check = [norm_role, "simsun_extb"]
+        for r_key in roles_to_check:
+            for fname in _WIN_FONT_FILES.get(r_key, _WIN_FONT_FILES["sans"]):
+                _add(fonts_dir / fname)
+        return candidates
+
+    if sys.platform == "darwin":
+        extra_dirs = (
+            Path("/System/Library/Fonts/DFonts"),
+            Path("/Library/Fonts"),
+            Path.home() / "Library" / "Fonts",
+        )
+        roles_to_check = [norm_role, "simsun_extb"] if (require_ext_b and norm_role != "simsun_extb") else [norm_role]
+        for r_key in roles_to_check:
+            raw_list = _MAC_FONT_FILES.get(r_key, _MAC_FONT_FILES["sans"])
+            for raw_path in raw_list:
+                _add(Path(raw_path))
+            for raw_path in raw_list:
+                base_name = Path(raw_path).name
+                for d in extra_dirs:
+                    _add(d / base_name)
+        return candidates
+
+    return candidates
+
+
+def find_system_font(
+    role: str = "sans",
+    require_ext_b: bool = False,
+) -> tuple[Path, int] | None:
+    """Locate an installed system font ``(path, face_index)`` across Windows and macOS.
+
+    - On Windows, searches ``%WINDIR%/Fonts``.
+    - On macOS (14 Sonoma & 15 Sequoia), searches ``/System/Library/Fonts``,
+      ``FontServices.framework/.../Reserved/PingFangUI.ttc``, ``Supplemental/``,
+      ``DFonts/``, and ``Library/Fonts``, iterating ``.ttc`` faces to lock
+      Simplified Chinese Regular (or Bold/Italic when requested).
+    - When ``require_ext_b=True``, ensures ``has_glyph(0x20BB7) > 0`` (e.g.
+      ``simsunb.ttf`` on Windows, ``Songti.ttc`` on macOS).
+    """
+    norm_role = _ROLE_ALIASES.get((role or "sans").strip().lower(), "sans")
+    candidates = _candidate_font_paths(norm_role, require_ext_b=require_ext_b)
+    if not candidates:
+        return None
+
+    try:
+        import pymupdf as fitz_mod
+    except ImportError:
+        import fitz as fitz_mod  # type: ignore[no-redef]
+
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+        except OSError:
+            continue
+        face_idx = _select_font_face_index(
+            fitz_mod,
+            cand,
+            norm_role,
+            require_ext_b=require_ext_b,
+        )
+        if face_idx is not None:
+            return cand, face_idx
+
+    return None
+
+
 __all__ = [
     "DEFAULT_CJK_FONT",
     "DEFAULT_EXTB_FONT",
@@ -1067,6 +1478,7 @@ __all__ = [
     "clean_cjk_fake_spaces",
     "contains_astral_cjk",
     "contains_cjk",
+    "find_system_font",
     "has_subset_prefix",
     "is_astral_cjk",
     "is_cjk_char",

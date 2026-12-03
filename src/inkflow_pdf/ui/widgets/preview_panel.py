@@ -24,6 +24,7 @@ Two integrated sub-views switched via a top ``SegmentedControl``:
 from __future__ import annotations
 
 import re
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -49,6 +50,7 @@ from PySide6.QtGui import (
     QImage,
     QKeyEvent,
     QMouseEvent,
+    QNativeGestureEvent,
     QPainter,
     QPainterPath,
     QPaintEvent,
@@ -96,7 +98,13 @@ from inkflow_pdf.core.presets import PRESETS
 from inkflow_pdf.ui.contracts import PreviewKind, QueueItemState, ThemeMode, ThemeTokens
 from inkflow_pdf.ui.icons import get_icon, paint_icon, render_icon_pixmap
 from inkflow_pdf.ui.preview_service import PreviewService
-from inkflow_pdf.ui.theme import get_mono_font, get_theme_manager, get_ui_font, resolve_theme_tokens
+from inkflow_pdf.ui.theme import (
+    get_mono_font,
+    get_theme_manager,
+    get_ui_font,
+    resolve_theme_tokens,
+    ui_pt,
+)
 from inkflow_pdf.ui.widgets.common import (
     Divider,
     EmptyStateWidget,
@@ -264,7 +272,7 @@ class PageThumbDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self._tokens = theme
         self._thumb_requester = thumb_requester
-        self._mono_font = get_mono_font(8.0, QFont.Weight.DemiBold)
+        self._mono_font = get_mono_font(ui_pt(8.0), QFont.Weight.DemiBold)
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -675,8 +683,8 @@ class PdfZoneCanvas(QWidget):
         self._add_footer_rect: QRectF = QRectF()
         self._close_tag_rects: dict[str, QRectF] = {}
 
-        self._tag_font = get_ui_font(8.0, QFont.Weight.DemiBold)
-        self._msg_font = get_ui_font(9.0)
+        self._tag_font = get_ui_font(ui_pt(8.0), QFont.Weight.DemiBold)
+        self._msg_font = get_ui_font(ui_pt(9.0))
 
         self.setObjectName("PdfCanvasLabel")
         self.setMouseTracking(True)
@@ -1361,13 +1369,14 @@ class PdfZoneCanvas(QWidget):
         for pt in self._handle_points(box).values():
             painter.drawEllipse(pt, _HANDLE_RADIUS, _HANDLE_RADIUS)
 
-        # Minimal top-left micro-tag pill
+        # Minimal micro-tag pill: place header tag at top-right to avoid colliding with body top-left tag
         tag_text = f"{label} ×" if closable else label
         painter.setFont(self._tag_font)
         fm = QFontMetrics(self._tag_font)
         tw = fm.horizontalAdvance(tag_text) + 12.0
         th = 18.0
-        tx = max(2.0, min(float(self.width()) - tw - 2.0, box.left() + 4.0))
+        raw_tx = (box.right() - tw - 4.0) if zone_key == "header" else (box.left() + 4.0)
+        tx = max(2.0, min(float(self.width()) - tw - 2.0, raw_tx))
         ty = box.top() - th - 2.0
         if ty < 2.0:
             ty = min(float(self.height()) - th - 2.0, box.top() + 4.0)
@@ -1698,7 +1707,8 @@ class PreviewPanel(QWidget):
 
         nav_row.addStretch(1)
 
-        self._btn_zoom_out = IconButton("zoom-out", tooltip="缩小 (Ctrl+-)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        mod_key = "⌘" if sys.platform == "darwin" else "Ctrl+"
+        self._btn_zoom_out = IconButton("zoom-out", tooltip=f"缩小 ({mod_key}-)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_zoom_out.clicked.connect(lambda: self._step_zoom(-0.2))
         nav_row.addWidget(self._btn_zoom_out, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1710,11 +1720,11 @@ class PreviewPanel(QWidget):
         self._zoom_lbl.setFixedHeight(26)
         nav_row.addWidget(self._zoom_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_zoom_in = IconButton("zoom-in", tooltip="放大 (Ctrl++)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_zoom_in = IconButton("zoom-in", tooltip=f"放大 ({mod_key}+)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_zoom_in.clicked.connect(lambda: self._step_zoom(0.2))
         nav_row.addWidget(self._btn_zoom_in, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_fit_width = IconButton("fit-width", tooltip="适应宽度 (Ctrl+0)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
+        self._btn_fit_width = IconButton("fit-width", tooltip=f"适应宽度 ({mod_key}0)", icon_size=14, button_size=26, theme=self._tokens, parent=canvas_card)
         self._btn_fit_width.clicked.connect(self._set_fit_width)
         nav_row.addWidget(self._btn_fit_width, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -2697,7 +2707,22 @@ class PreviewPanel(QWidget):
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         etype = event.type()
-        if etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+        if etype == QEvent.Type.NativeGesture and isinstance(event, QNativeGestureEvent):
+            if watched in (self._canvas_scroll, self._canvas_scroll.viewport()):
+                if event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+                    if (
+                        self.current_subtab == "pages"
+                        and self._item is not None
+                        and not self._item.is_locked
+                        and self._item.page_count > 0
+                        and self._pages_state_stack.currentIndex() == 3
+                    ):
+                        delta = float(event.value())
+                        if abs(delta) > 1e-4:
+                            self._step_zoom(delta)
+                            event.accept()
+                            return True
+        elif etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
             if watched in (self._canvas_scroll, self._canvas_scroll.viewport()):
                 if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                     if self._handle_ctrl_wheel(event):

@@ -31,6 +31,7 @@ import collections
 import importlib.util
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -254,6 +255,20 @@ def is_pid_in_job(pid: int, job_handle: int | None) -> bool:
         return False
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Force-terminate a worker subprocess (and its POSIX process group if detached)."""
+    if sys.platform != "win32":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def build_worker_command(frozen: bool | None = None) -> list[str]:
     """Build the subprocess argv for launching the headless EdiTool worker."""
     is_frozen = getattr(sys, "frozen", False) if frozen is None else frozen
@@ -389,8 +404,11 @@ class WorkerManager:
             env.update(self._worker_env)
 
         creationflags = 0
+        start_new_session = sys.platform != "win32"
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        else:
+            env["EDITOOL_PARENT_PID"] = str(os.getpid())
 
         with self._pool_lock:
             if self._closed:
@@ -411,6 +429,7 @@ class WorkerManager:
             bufsize=1,
             env=env,
             creationflags=creationflags,
+            start_new_session=start_new_session,
         )
 
         # Bind strictly the worker child handle (never parent GUI!) to Job Object
@@ -614,10 +633,7 @@ class WorkerManager:
                 except subprocess.TimeoutExpired:
                     pass
             if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _kill_process_tree(proc)
                 try:
                     proc.wait(timeout=max(self._kill_wait_sec, 0.5))
                 except subprocess.TimeoutExpired:
@@ -1083,10 +1099,7 @@ class WorkerManager:
         proc = slot.proc
         slot.alive = False
         if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            _kill_process_tree(proc)
         try:
             proc.wait(timeout=max(self._kill_wait_sec, 0.5))
         except subprocess.TimeoutExpired:
@@ -1101,10 +1114,10 @@ class WorkerManager:
         try:
             proc.wait(timeout=self._kill_wait_sec)
         except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
             try:
-                proc.kill()
                 proc.wait(timeout=self._kill_wait_sec)
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
                 pass
         self._cleanup_task_temps(slot)
         self._close_pipes_and_join_threads(slot, join_timeout=0.2)

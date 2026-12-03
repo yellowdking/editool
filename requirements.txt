@@ -6,8 +6,12 @@ python-docx==1.2.0
 lxml>=6.1.0
 Pillow>=13.0.0
 numpy>=2.0.0
-winrt-runtime
-winrt-Windows.Media.Ocr
-winrt-Windows.Graphics.Imaging
-winrt-Windows.Storage.Streams
-winrt-Windows.Globalization
+winrt-runtime; sys_platform == 'win32'
+winrt-Windows.Media.Ocr; sys_platform == 'win32'
+winrt-Windows.Graphics.Imaging; sys_platform == 'win32'
+winrt-Windows.Storage.Streams; sys_platform == 'win32'
+winrt-Windows.Globalization; sys_platform == 'win32'
+pyobjc-core>=10.3; sys_platform == 'darwin'
+pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'
+pyobjc-framework-Vision>=10.3; sys_platform == 'darwin'
+cryptography>=36.0.0,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'

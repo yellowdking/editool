@@ -1,29 +1,36 @@
 """Filesystem, process memory, single-instance lock, and path utilities for EdiTool.
 
 Key guarantees:
-- User data lives strictly under ``%LOCALAPPDATA%\\EdiTool\\`` (overridable
-  via ``EDITOOL_DATA_DIR`` or ``INKFLOW_DATA_DIR`` for tests), supporting
+- User data lives strictly under the platform app-data directory
+  (``%LOCALAPPDATA%\\EdiTool\\`` on Windows,
+  ``~/Library/Application Support/EdiTool/`` on macOS, overridable via
+  ``EDITOOL_DATA_DIR`` or ``INKFLOW_DATA_DIR`` for tests), supporting
   portable read-only installs.
 - Atomic output writes go through sibling ``~inkflow_<uuid>.tmp`` files with
   3-retry backoff ``os.replace`` and friendly ``ERR_FILE_LOCKED`` / ``ERR_DISK_FULL``
-  exceptions.
+  exceptions (including macOS Office lock-file & ``libSystem`` handle checks).
 - Safe reading & optional ASCII short temp staging for non-ASCII / spaces /
-  Emoji / >260-char Windows paths (e.g. ``中文 路径(测试)_🚀.pdf``).
-- Zero ``psutil`` dependency: Win32 ``GetProcessMemoryInfo`` via ``ctypes``.
+  Emoji / long paths (e.g. ``中文 路径(测试)_🚀.pdf``).
+- Zero ``psutil`` dependency: Win32 ``GetProcessMemoryInfo`` & macOS
+  ``proc_pid_rusage`` via ``ctypes``.
 """
 
 from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -35,10 +42,18 @@ APP_DIR_NAME = "EdiTool"
 PORTABLE_FLAG_NAME = "portable.flag"
 PORTABLE_DATA_DIR_NAME = "EdiTool_Data"
 IPC_INBOX_DIR_NAME = "ipc_inbox"
+SINGLE_INSTANCE_MUTEX_NAME = "Local\\EdiTool_SingleInstance_Mutex"
 _INVALID_WIN_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _TEMP_PREFIX = "~inkflow_"
 _TEMP_SUFFIX = ".tmp"
 DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
+_MACOS_OFFICE_PROC_NAMES = frozenset({"Microsoft Word", "Word", "wpsoffice"})
+_MACOS_RUSAGE_INFO_V4 = 4
+_MACOS_RUSAGE_BUF_SIZE = 512
+_MACOS_RI_RESIDENT_SIZE_OFFSET = 64
+_MACOS_RI_LIFETIME_MAX_PHYS_FOOTPRINT_OFFSET = 240
+_PROC_ALL_PIDS = 1
+_PROC_LISTPIDSPATH_EXCLUDE_EVTONLY = 2
 
 
 class FileLockedError(OSError):
@@ -69,13 +84,68 @@ def get_exe_dir() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def get_portable_base_dir() -> Path:
+    """Return the directory where ``portable.flag`` and ``EdiTool_Data`` live.
+
+    On frozen macOS ``*.app/Contents/MacOS/<bin>`` bundles, resolves to the
+    sibling directory containing the ``.app`` bundle (``exe_path.parents[3]``).
+    Otherwise delegates to :func:`get_exe_dir`.
+    """
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        if (
+            len(exe_path.parents) >= 4
+            and exe_path.parent.name == "MacOS"
+            and exe_path.parents[1].name == "Contents"
+            and exe_path.parents[2].name.endswith(".app")
+        ):
+            return exe_path.parents[3]
+    return get_exe_dir()
+
+
 def _get_standard_local_data_dir() -> Path:
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
             return Path(local_app_data) / APP_DIR_NAME
         return Path.home() / "AppData" / "Local" / APP_DIR_NAME
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_DIR_NAME
     return Path.home() / ".local" / "share" / APP_DIR_NAME
+
+
+def _is_restricted_darwin_portable_path(base_dir: Path) -> bool:
+    """Return True if ``base_dir`` is inside a restricted/read-only macOS location."""
+    user_apps = Path.home() / "Applications"
+    candidates = [base_dir]
+    try:
+        candidates.append(base_dir.resolve())
+    except OSError:
+        pass
+    user_apps_candidates = [user_apps]
+    try:
+        user_apps_candidates.append(user_apps.resolve())
+    except OSError:
+        pass
+
+    for cand in candidates:
+        posix = cand.as_posix()
+        if "AppTranslocation" in cand.parts or "/AppTranslocation/" in posix:
+            return True
+        if posix == "/Volumes" or posix.startswith("/Volumes/"):
+            return True
+        if posix == "/Applications" or posix.startswith("/Applications/"):
+            return True
+        for uapp in user_apps_candidates:
+            u_posix = uapp.as_posix().rstrip("/")
+            if (
+                cand == uapp
+                or uapp in cand.parents
+                or posix == u_posix
+                or posix.startswith(f"{u_posix}/")
+            ):
+                return True
+    return False
 
 
 def _probe_dir_writable(directory: Path) -> bool:
@@ -93,15 +163,17 @@ def _probe_dir_writable(directory: Path) -> bool:
 
 
 def can_enable_portable_mode() -> bool:
-    """Return True if ``get_exe_dir()`` permits creating ``portable.flag`` & ``EdiTool_Data``."""
+    """Return True if ``get_portable_base_dir()`` permits ``portable.flag`` & ``EdiTool_Data``."""
     try:
-        exe_dir = get_exe_dir()
-        if not _probe_dir_writable(exe_dir):
+        base_dir = get_portable_base_dir()
+        if sys.platform == "darwin" and _is_restricted_darwin_portable_path(base_dir):
             return False
-        flag_path = exe_dir / PORTABLE_FLAG_NAME
+        if not _probe_dir_writable(base_dir):
+            return False
+        flag_path = base_dir / PORTABLE_FLAG_NAME
         if flag_path.exists() and not flag_path.is_file():
             return False
-        portable_dir = exe_dir / PORTABLE_DATA_DIR_NAME
+        portable_dir = base_dir / PORTABLE_DATA_DIR_NAME
         if portable_dir.exists():
             return portable_dir.is_dir() and _probe_dir_writable(portable_dir)
         return True
@@ -110,13 +182,13 @@ def can_enable_portable_mode() -> bool:
 
 
 def is_portable_mode() -> bool:
-    """Return True when ``portable.flag`` exists beside the EXE and ``EdiTool_Data`` is writable."""
+    """Return True when ``portable.flag`` exists beside the app and ``EdiTool_Data`` is writable."""
     try:
-        exe_dir = get_exe_dir()
-        flag_path = exe_dir / PORTABLE_FLAG_NAME
+        base_dir = get_portable_base_dir()
+        flag_path = base_dir / PORTABLE_FLAG_NAME
         if not flag_path.is_file():
             return False
-        portable_dir = exe_dir / PORTABLE_DATA_DIR_NAME
+        portable_dir = base_dir / PORTABLE_DATA_DIR_NAME
         portable_dir.mkdir(parents=True, exist_ok=True)
         return _probe_dir_writable(portable_dir)
     except OSError:
@@ -128,15 +200,16 @@ def get_app_data_dir(override: str | Path | None = None) -> Path:
 
     1. ``override`` explicit argument
     2. ``EDITOOL_DATA_DIR`` / ``INKFLOW_DATA_DIR`` environment variable (test isolation)
-    3. ``get_exe_dir() / "EdiTool_Data"`` when ``portable.flag`` exists and is writable
-    4. ``%LOCALAPPDATA%\\EdiTool`` (automatic fallback on read-only media)
+    3. ``get_portable_base_dir() / "EdiTool_Data"`` when ``portable.flag`` exists and is writable
+    4. Standard platform local data directory (``%LOCALAPPDATA%\\EdiTool`` or
+       ``~/Library/Application Support/EdiTool``)
     """
     if override is not None:
         base = Path(override)
     elif env_dir := (os.environ.get("EDITOOL_DATA_DIR") or os.environ.get("INKFLOW_DATA_DIR")):
         base = Path(env_dir)
     elif is_portable_mode():
-        base = get_exe_dir() / PORTABLE_DATA_DIR_NAME
+        base = get_portable_base_dir() / PORTABLE_DATA_DIR_NAME
     else:
         base = _get_standard_local_data_dir()
     base.mkdir(parents=True, exist_ok=True)
@@ -152,9 +225,9 @@ def set_portable_mode(
 
     Returns ``(ok, effective_data_dir, message_zh)``.
     """
-    exe_dir = get_exe_dir()
-    flag_path = exe_dir / PORTABLE_FLAG_NAME
-    portable_dir = exe_dir / PORTABLE_DATA_DIR_NAME
+    base_dir = get_portable_base_dir()
+    flag_path = base_dir / PORTABLE_FLAG_NAME
+    portable_dir = base_dir / PORTABLE_DATA_DIR_NAME
 
     if enabled:
         prev_dir = get_app_data_dir()
@@ -177,10 +250,10 @@ def set_portable_mode(
                     prev_dir,
                     "便携数据目录 EdiTool_Data 不可写，已保持标准本地模式。",
                 )
-            tmp_flag = exe_dir / f"{_TEMP_PREFIX}pflag_{uuid.uuid4().hex[:8]}{_TEMP_SUFFIX}"
+            tmp_flag = base_dir / f"{_TEMP_PREFIX}pflag_{uuid.uuid4().hex[:8]}{_TEMP_SUFFIX}"
             try:
                 tmp_flag.write_text(
-                    "EdiTool portable mode enabled. Remove this file to use %LOCALAPPDATA%\\EdiTool.\n",
+                    "EdiTool portable mode enabled. Remove this file to use the standard local data directory.\n",
                     encoding="utf-8",
                 )
                 os.replace(tmp_flag, flag_path)
@@ -315,7 +388,7 @@ def drain_ipc_inbox() -> tuple[list[str], bool]:
                 s = str(entry or "").strip()
                 if not s:
                     continue
-                key = os.path.normcase(os.path.normpath(s))
+                key = unicodedata.normalize("NFC", os.path.normcase(os.path.normpath(s)))
                 if key not in seen:
                     seen.add(key)
                     collected.append(s)
@@ -401,7 +474,7 @@ class RollingFileWriter:
 
 
 # ---------------------------------------------------------------------------
-# Single-instance lock (Windows named mutex with lockfile fallback)
+# Single-instance lock (Win32 named mutex / POSIX flock lockfile)
 # ---------------------------------------------------------------------------
 
 
@@ -410,7 +483,7 @@ class SingleInstanceLock:
 
     def __init__(
         self,
-        name: str = "Local\\EdiTool_SingleInstance_Mutex",
+        name: str = SINGLE_INSTANCE_MUTEX_NAME,
         lock_file: str | Path | None = None,
     ) -> None:
         self.name = name
@@ -422,6 +495,14 @@ class SingleInstanceLock:
     @property
     def acquired(self) -> bool:
         return self._acquired
+
+    def _resolve_lock_file_path(self) -> Path:
+        if self.lock_file is not None:
+            return self.lock_file
+        if sys.platform != "win32" and self.name != SINGLE_INSTANCE_MUTEX_NAME:
+            digest = hashlib.sha1(self.name.encode("utf-8")).hexdigest()[:12]
+            return get_app_data_dir() / f"instance_{digest}.lock"
+        return get_app_data_dir() / "instance.lock"
 
     def acquire(self) -> bool:
         if self._acquired:
@@ -451,11 +532,15 @@ class SingleInstanceLock:
             self._acquired = True
             return True
 
-        # File-based fallback (or explicit lock_file in tests)
-        path = self.lock_file or (get_app_data_dir() / "instance.lock")
+        # File-based lock (POSIX default or explicit lock_file in tests)
+        path = self._resolve_lock_file_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(path, "a+b")
         try:
+            try:
+                os.set_inheritable(fh.fileno(), False)
+            except OSError:
+                pass
             if sys.platform == "win32":
                 import msvcrt
 
@@ -521,8 +606,9 @@ class SingleInstanceLock:
 
 
 def sanitize_filename_stem(stem: str) -> str:
-    """Clean illegal Windows filename characters while preserving Unicode/CJK/Emoji."""
-    cleaned = _INVALID_WIN_FILENAME_RE.sub("_", stem).strip().rstrip(".")
+    """Clean illegal cross-platform filename characters while preserving Unicode/CJK/Emoji."""
+    normalized = unicodedata.normalize("NFC", stem)
+    cleaned = _INVALID_WIN_FILENAME_RE.sub("_", normalized).strip().rstrip(".")
     return cleaned or "document"
 
 
@@ -586,6 +672,94 @@ def _is_locked_error(exc: OSError) -> bool:
     return winerr in (5, 32, 33) or exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
 
 
+def _macos_office_lock_candidates(target: Path) -> list[Path]:
+    """Return Word / WPS lock-file sibling paths for ``target`` on macOS."""
+    stem = target.stem
+    suffix = target.suffix
+    names: list[str] = [f"~${stem}{suffix}"]
+    if len(stem) <= 6:
+        word_name = f"~${stem}{suffix}"
+    elif len(stem) == 7:
+        word_name = f"~${stem[1:]}{suffix}"
+    else:
+        word_name = f"~${stem[2:]}{suffix}"
+    if word_name not in names:
+        names.append(word_name)
+    return [target.parent / name for name in names]
+
+
+def _has_active_macos_office_process() -> bool:
+    """Return True if Microsoft Word or WPS Office is running on macOS."""
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        for line in res.stdout.splitlines():
+            proc_name = line.strip().rsplit("/", 1)[-1]
+            if proc_name in _MACOS_OFFICE_PROC_NAMES:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _is_macos_file_in_use(target: Path) -> bool:
+    """Detect whether ``target`` is actively held by Office or another process on macOS."""
+    now = time.time()
+    for lock_path in _macos_office_lock_candidates(target):
+        try:
+            if not lock_path.exists():
+                continue
+            age = now - lock_path.stat().st_mtime
+        except OSError:
+            continue
+        if age < 3.0 or _has_active_macos_office_process():
+            return True
+
+    if not target.exists():
+        return False
+
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        proc_listpidspath = lib.proc_listpidspath
+        proc_listpidspath.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        proc_listpidspath.restype = ctypes.c_int
+
+        target_bytes = os.fsencode(target.resolve())
+        pid_buf = (ctypes.c_int32 * 64)()
+        nbytes = proc_listpidspath(
+            _PROC_ALL_PIDS,
+            0,
+            target_bytes,
+            _PROC_LISTPIDSPATH_EXCLUDE_EVTONLY,
+            pid_buf,
+            ctypes.sizeof(pid_buf),
+        )
+        if nbytes > 0:
+            count = min(len(pid_buf), nbytes // ctypes.sizeof(ctypes.c_int32))
+            self_pid = os.getpid()
+            for idx in range(count):
+                pid_val = int(pid_buf[idx])
+                if pid_val > 0 and pid_val != self_pid:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def atomic_replace(
     tmp_path: str | Path,
     target_path: str | Path,
@@ -609,6 +783,8 @@ def atomic_replace(
 
     for attempt in range(attempts):
         try:
+            if sys.platform == "darwin" and _is_macos_file_in_use(target):
+                raise PermissionError(errno.EACCES, f"Target file is in use: {target}")
             os.replace(tmp, target)
             return target
         except OSError as exc:
@@ -642,7 +818,7 @@ def atomic_replace(
 def safe_remove(
     path: str | Path | None, retries: int = 3, delay: float = 0.08
 ) -> bool:
-    """Remove a file if it exists, retrying briefly on transient Windows locks."""
+    """Remove a file if it exists, retrying briefly on transient file locks."""
     if path is None:
         return False
     p = Path(path)
@@ -679,7 +855,7 @@ def cleanup_stale_temps(
 
 
 # ---------------------------------------------------------------------------
-# Non-ASCII / spaces / Emoji / Windows long-path safe PDF reading & staging
+# Non-ASCII / spaces / Emoji / long-path safe PDF reading & staging
 # ---------------------------------------------------------------------------
 
 
@@ -721,6 +897,8 @@ def _pick_ascii_temp_dir(preferred: str | Path | None = None) -> Path:
     candidates.append(Path(tempfile.gettempdir()))
     if sys.platform == "win32":
         candidates.append(Path(os.environ.get("SystemRoot", "C:\\Windows")) / "Temp")
+    else:
+        candidates.append(Path("/tmp"))
 
     for cand in candidates:
         try:
@@ -762,7 +940,7 @@ def staged_ascii_pdf(
 
 
 # ---------------------------------------------------------------------------
-# Win32 GetProcessMemoryInfo ctypes RSS inspection (zero psutil)
+# Cross-platform ctypes RSS inspection (zero psutil)
 # ---------------------------------------------------------------------------
 
 
@@ -836,20 +1014,64 @@ def _query_win32_memory_counters(pid: int | None = None) -> _PROCESS_MEMORY_COUN
             kernel32.CloseHandle(handle)
 
 
+def _query_darwin_rusage(pid: int | None = None) -> tuple[int, int] | None:
+    if sys.platform != "darwin":
+        return None
+    target_pid = os.getpid() if pid is None else int(pid)
+    if target_pid <= 0:
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        proc_pid_rusage = lib.proc_pid_rusage
+        proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        proc_pid_rusage.restype = ctypes.c_int
+        buf = (ctypes.c_ubyte * _MACOS_RUSAGE_BUF_SIZE)()
+        if proc_pid_rusage(target_pid, _MACOS_RUSAGE_INFO_V4, buf) != 0:
+            return None
+        raw = bytes(buf)
+        resident = struct.unpack_from("<Q", raw, _MACOS_RI_RESIDENT_SIZE_OFFSET)[0]
+        peak_footprint = struct.unpack_from(
+            "<Q", raw, _MACOS_RI_LIFETIME_MAX_PHYS_FOOTPRINT_OFFSET
+        )[0]
+        return int(resident), int(peak_footprint)
+    except Exception:
+        return None
+
+
 def get_process_rss_mb(pid: int | None = None) -> float:
-    """Return current WorkingSetSize (RSS) in MiB via Win32 ctypes (0.0 if unavailable)."""
+    """Return current process RSS in MiB via ctypes (0.0 if unavailable)."""
+    if sys.platform == "darwin":
+        info = _query_darwin_rusage(pid)
+        if info is None:
+            return 0.0
+        return round(info[0] / 1048576.0, 2)
     counters = _query_win32_memory_counters(pid)
     if counters is None:
         return 0.0
-    return round(counters.WorkingSetSize / (1024.0 * 1024.0), 2)
+    return round(counters.WorkingSetSize / 1048576.0, 2)
 
 
 def get_process_peak_rss_mb(pid: int | None = None) -> float:
-    """Return PeakWorkingSetSize in MiB via Win32 ctypes (0.0 if unavailable)."""
+    """Return peak process memory in MiB via ctypes (0.0 if unavailable)."""
+    if sys.platform == "darwin":
+        info = _query_darwin_rusage(pid)
+        peak_bytes = info[1] if info is not None else 0
+        if pid is None or int(pid) == os.getpid():
+            try:
+                import resource
+
+                self_max = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+                if self_max > peak_bytes:
+                    peak_bytes = self_max
+            except Exception:
+                pass
+        if peak_bytes <= 0:
+            return 0.0
+        return round(peak_bytes / 1048576.0, 2)
     counters = _query_win32_memory_counters(pid)
     if counters is None:
         return 0.0
-    return round(counters.PeakWorkingSetSize / (1024.0 * 1024.0), 2)
+    return round(counters.PeakWorkingSetSize / 1048576.0, 2)
 
 
 __all__ = [
@@ -861,6 +1083,7 @@ __all__ = [
     "PORTABLE_DATA_DIR_NAME",
     "PORTABLE_FLAG_NAME",
     "RollingFileWriter",
+    "SINGLE_INSTANCE_MUTEX_NAME",
     "SingleInstanceLock",
     "atomic_replace",
     "can_enable_portable_mode",
@@ -872,6 +1095,7 @@ __all__ = [
     "get_exe_dir",
     "get_ipc_inbox_dir",
     "get_log_path",
+    "get_portable_base_dir",
     "get_process_peak_rss_mb",
     "get_process_rss_mb",
     "is_portable_mode",

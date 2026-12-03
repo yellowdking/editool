@@ -17,6 +17,7 @@ Integrates:
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import uuid
 from copy import deepcopy
@@ -103,12 +104,34 @@ def _current_tokens(theme: Optional[ThemeTokens | ThemeMode | str] = None) -> Th
 
 
 def _find_windows_cjk_font() -> Optional[str]:
-    for candidate in (
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-    ):
+    try:
+        from inkflow_pdf.engine.cjk_fonts import find_system_font
+
+        found = find_system_font("sans")
+        if found is not None:
+            path = found[0] if isinstance(found, tuple) else found
+            if Path(path).is_file():
+                return str(path)
+    except Exception:
+        pass
+
+    candidates = (
+        (
+            "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+        )
+        if sys.platform == "darwin"
+        else (
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+        )
+    )
+    for candidate in candidates:
         if Path(candidate).is_file():
             return candidate
     return None
@@ -462,12 +485,13 @@ class WorkbenchPage(QWidget):
         tb_lay.setContentsMargins(2, 0, 2, 0)
         tb_lay.setSpacing(4)
 
+        mod_key = "⌘" if sys.platform == "darwin" else "Ctrl+"
         self._btn_add_files = QPushButton("添加 PDF", self._toolbar)
         self._btn_add_files.setObjectName("ToolbarAddFilesBtn")
         self._btn_add_files.setProperty("compact", True)
         self._btn_add_files.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_add_files.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._btn_add_files.setToolTip("添加要转换的 PDF 文件 (Ctrl+O)")
+        self._btn_add_files.setToolTip(f"添加要转换的 PDF 文件 ({mod_key}O)")
         self._btn_add_files.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_add_files.setIconSize(QSize(14, 14))
         self._btn_add_files.clicked.connect(self._pick_files)
@@ -478,7 +502,7 @@ class WorkbenchPage(QWidget):
         self._btn_add_folder.setProperty("compact", True)
         self._btn_add_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_add_folder.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._btn_add_folder.setToolTip("递归扫描并添加文件夹内的全部 PDF (Ctrl+Shift+O)")
+        self._btn_add_folder.setToolTip(f"递归扫描并添加文件夹内的全部 PDF ({mod_key}Shift+O)")
         self._btn_add_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_add_folder.setIconSize(QSize(14, 14))
         self._btn_add_folder.clicked.connect(self._pick_folder)

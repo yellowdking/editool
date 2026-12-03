@@ -17,6 +17,7 @@ import ctypes
 import inspect
 import os
 import queue
+import select
 import sys
 import threading
 import time
@@ -68,6 +69,49 @@ class _IPCChannel:
         with self._lock:
             self._stream.write(line)
             self._stream.flush()
+
+
+def _hide_macos_dock_icon() -> None:
+    """Transform worker process to a UIElement (no secondary Dock icon) on macOS."""
+    if sys.platform != "darwin":
+        return
+    try:
+        app_services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+
+        class _ProcessSerialNumber(ctypes.Structure):
+            _fields_ = [
+                ("highLongOfPSN", ctypes.c_uint32),
+                ("lowLongOfPSN", ctypes.c_uint32),
+            ]
+
+        psn = _ProcessSerialNumber(0, 2)  # kCurrentProcess
+        app_services.TransformProcessType.argtypes = [
+            ctypes.POINTER(_ProcessSerialNumber),
+            ctypes.c_uint32,
+        ]
+        app_services.TransformProcessType.restype = ctypes.c_int32
+        app_services.TransformProcessType(ctypes.byref(psn), 4)
+    except Exception:
+        pass
+
+
+def _check_parent_pid_or_exit() -> None:
+    """Exit immediately with code 0 if worker is orphaned or parent PID mismatches."""
+    if sys.platform == "win32":
+        return
+    ppid = os.getppid()
+    if ppid == 1:
+        os._exit(0)
+    expected_raw = os.environ.get("EDITOOL_PARENT_PID", "").strip()
+    if expected_raw:
+        try:
+            expected_pid = int(expected_raw)
+        except ValueError:
+            os._exit(0)
+        if expected_pid <= 0 or ppid != expected_pid:
+            os._exit(0)
 
 
 def _isolate_ipc_stdout() -> TextIO:
@@ -157,6 +201,7 @@ class _WorkerSession:
         self._active_task_id: str | None = None
         self._active_cancel_event: threading.Event | None = None
         self._stop_requested = False
+        self._hard_exit_timer: threading.Timer | None = None
 
     def _iter_stdin_lines(self) -> Iterator[str]:
         """Yield lines from stdin without holding a blocking Win32 ReadFile on idle pipes.
@@ -235,7 +280,71 @@ class _WorkerSession:
                 break
             yield raw_line
 
+    def _arm_hard_exit_timer(
+        self, delay_sec: float = 0.8, exit_code: int = 1
+    ) -> threading.Timer:
+        """Arm a daemon self-destruct timer if cooperative cancellation hangs."""
+        with self._state_lock:
+            if self._hard_exit_timer is not None:
+                return self._hard_exit_timer
+            timer = threading.Timer(delay_sec, os._exit, args=(exit_code,))
+            timer.daemon = True
+            timer.name = "worker-hard-exit-timer"
+            timer.start()
+            self._hard_exit_timer = timer
+            return timer
+
+    def _parent_kqueue_watcher_loop(self, parent_pid: int) -> None:
+        """Monitor parent PID exit via macOS ``select.kqueue`` (``KQ_FILTER_PROC``)."""
+        if parent_pid <= 1:
+            self._stop_requested = True
+            self._trigger_cancel("")
+            self._arm_hard_exit_timer(0.8, exit_code=1)
+            self._cmd_queue.put(None)
+            return
+
+        kq = None
+        try:
+            kq = select.kqueue()
+            ev = select.kevent(
+                parent_pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            kq.control([ev], 0, 0)
+            if os.getppid() != parent_pid:
+                raise ProcessLookupError("Parent exited during kqueue registration")
+            kq.control(None, 1, None)
+        except Exception:
+            pass
+        finally:
+            if kq is not None:
+                try:
+                    kq.close()
+                except OSError:
+                    pass
+
+        if not self._stop_requested:
+            self._stop_requested = True
+            self._trigger_cancel("")
+            self._arm_hard_exit_timer(0.8, exit_code=1)
+            self._cmd_queue.put(None)
+
+    def _start_darwin_parent_kqueue_watcher(self) -> None:
+        if sys.platform != "darwin":
+            return
+        parent_pid = os.getppid()
+        watcher = threading.Thread(
+            target=self._parent_kqueue_watcher_loop,
+            args=(parent_pid,),
+            name="worker-darwin-kqueue-watchdog",
+            daemon=True,
+        )
+        watcher.start()
+
     def _stdin_reader_loop(self) -> None:
+        graceful = False
         try:
             for raw_line in self._iter_stdin_lines():
                 if not raw_line:
@@ -253,6 +362,7 @@ class _WorkerSession:
                     self._trigger_cancel(msg.task_id)
                     continue
                 if msg.type == MessageType.SHUTDOWN:
+                    graceful = True
                     self._stop_requested = True
                     self._trigger_cancel("")
                     self._cmd_queue.put(msg)
@@ -263,9 +373,11 @@ class _WorkerSession:
             sys.stderr.write(f"[worker] stdin reader error: {exc}\n")
             sys.stderr.flush()
         finally:
-            # Parent closed pipe -> cancel active work and exit cleanly
+            # Parent closed pipe -> cancel active work; arm hard exit on unexpected EOF
             self._stop_requested = True
             self._trigger_cancel("")
+            if not graceful:
+                self._arm_hard_exit_timer(0.8, exit_code=1)
             self._cmd_queue.put(None)
 
     def _trigger_cancel(self, task_id: str) -> None:
@@ -276,6 +388,9 @@ class _WorkerSession:
                 self._active_cancel_event.set()
 
     def run(self) -> int:
+        if sys.platform == "darwin":
+            self._start_darwin_parent_kqueue_watcher()
+
         reader = threading.Thread(
             target=self._stdin_reader_loop,
             name="worker-stdin-reader",
@@ -522,7 +637,10 @@ class _WorkerSession:
 
 def run_worker() -> int:
     """Entry point invoked by ``main.py --worker`` or ``python -m inkflow_pdf.worker_entry``."""
-    # Reconfigure stdin to UTF-8 safely on Windows
+    _check_parent_pid_or_exit()
+    _hide_macos_dock_icon()
+
+    # Reconfigure stdin/stderr to UTF-8 safely across platforms
     if hasattr(sys.stdin, "reconfigure"):
         try:
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")

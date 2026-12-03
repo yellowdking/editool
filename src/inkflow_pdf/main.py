@@ -278,30 +278,62 @@ def _install_crash_handler() -> None:
     threading.excepthook = _handle_thread_exception
 
 
-def _register_offscreen_windows_fonts() -> None:
-    """Register core Windows UI/CJK/Mono fonts when running under Qt ``offscreen``."""
-    if sys.platform != "win32":
+def _register_offscreen_fonts() -> None:
+    """Register core UI/CJK/Mono fonts when running under Qt ``offscreen``."""
+    if sys.platform not in ("win32", "darwin"):
         return
     try:
         from PySide6.QtGui import QFontDatabase, QGuiApplication
 
         if QGuiApplication.platformName().lower() != "offscreen":
             return
-        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-        for fname in (
-            "msyh.ttc",
-            "msyhbd.ttc",
-            "segoeui.ttf",
-            "seguisb.ttf",
-            "segoeuib.ttf",
-            "consola.ttf",
-            "consolab.ttf",
-        ):
-            fpath = fonts_dir / fname
-            if fpath.is_file():
+
+        font_paths: list[Path] = []
+        if sys.platform == "win32":
+            fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+            for fname in (
+                "msyh.ttc",
+                "msyhbd.ttc",
+                "segoeui.ttf",
+                "seguisb.ttf",
+                "segoeuib.ttf",
+                "consola.ttf",
+                "consolab.ttf",
+            ):
+                font_paths.append(fonts_dir / fname)
+        else:
+            try:
+                from inkflow_pdf.engine.cjk_fonts import find_system_font
+
+                for role in ("sans", "mono", "serif"):
+                    found = find_system_font(role)
+                    if found is not None:
+                        p = Path(found[0] if isinstance(found, tuple) else found)
+                        if p.is_file():
+                            font_paths.append(p)
+            except Exception:
+                pass
+            font_paths.extend(
+                [
+                    Path("/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc"),
+                    Path("/System/Library/Fonts/PingFang.ttc"),
+                    Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+                    Path("/System/Library/Fonts/Menlo.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+                    Path("/System/Library/Fonts/Supplemental/Kaiti.ttc"),
+                ]
+            )
+
+        seen: set[Path] = set()
+        for fpath in font_paths:
+            if fpath not in seen and fpath.is_file():
+                seen.add(fpath)
                 QFontDatabase.addApplicationFont(str(fpath))
     except Exception:
         pass
+
+
+_register_offscreen_windows_fonts = _register_offscreen_fonts
 
 
 def _set_windows_app_user_model_id() -> None:
@@ -318,21 +350,24 @@ def _set_windows_app_user_model_id() -> None:
 
 
 def _resolve_window_icon() -> Any:
-    """Load multi-size ``packaging/assets/app.ico`` if present, else fallback vector icon."""
+    """Load platform icon (``app.icns`` on macOS / ``app.ico`` on Windows), else fallback vector icon."""
     from PySide6.QtGui import QIcon
 
     from inkflow_pdf.core.fs_utils import get_exe_dir
     from inkflow_pdf.ui.icons import get_brand_icon
 
+    icon_names = ("app.icns", "app.ico") if sys.platform == "darwin" else ("app.ico",)
     candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        mp = Path(meipass)
-        candidates.append(mp / "packaging" / "assets" / "app.ico")
-        candidates.append(mp / "app.ico")
     exe_dir = get_exe_dir()
-    candidates.append(exe_dir / "packaging" / "assets" / "app.ico")
-    candidates.append(Path(__file__).resolve().parents[2] / "packaging" / "assets" / "app.ico")
+    repo_root = Path(__file__).resolve().parents[2]
+    for icon_name in icon_names:
+        if meipass:
+            mp = Path(meipass)
+            candidates.append(mp / "packaging" / "assets" / icon_name)
+            candidates.append(mp / icon_name)
+        candidates.append(exe_dir / "packaging" / "assets" / icon_name)
+        candidates.append(repo_root / "packaging" / "assets" / icon_name)
 
     for ico_path in candidates:
         try:
@@ -349,24 +384,69 @@ def _create_qapplication(argv: Sequence[str]) -> Any:
     _set_windows_app_user_model_id()
 
     if (
-        sys.platform == "win32"
-        and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
         and "QT_QPA_FONTDIR" not in os.environ
     ):
-        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-        if fonts_dir.is_dir():
-            os.environ["QT_QPA_FONTDIR"] = str(fonts_dir)
+        if sys.platform == "win32":
+            fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+            if fonts_dir.is_dir():
+                os.environ["QT_QPA_FONTDIR"] = str(fonts_dir)
+        elif sys.platform == "darwin":
+            mac_fonts_dir = Path("/System/Library/Fonts")
+            if mac_fonts_dir.is_dir():
+                os.environ["QT_QPA_FONTDIR"] = str(mac_fonts_dir)
 
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QEvent, Qt, QTimer
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtWidgets import QApplication
 
+    class _EdiToolApplication(QApplication):
+        """QApplication subclass handling macOS ``QEvent.Type.FileOpen`` on cold start and runtime."""
+
+        def __init__(self, app_argv: list[str]) -> None:
+            super().__init__(app_argv)
+            self._pending_open_files: list[str] = []
+            self._file_open_handler: Any = None
+            self._flush_timer = QTimer(self)
+            self._flush_timer.setSingleShot(True)
+            self._flush_timer.setInterval(50)
+            self._flush_timer.timeout.connect(self._flush_open_files)
+
+        def bind_file_open_handler(self, handler: Any) -> None:
+            self._file_open_handler = handler
+            if handler is not None and self._pending_open_files:
+                self._flush_timer.start()
+
+        def take_pending_open_files(self) -> list[str]:
+            batch = list(self._pending_open_files)
+            self._pending_open_files.clear()
+            return batch
+
+        def _flush_open_files(self) -> None:
+            if self._file_open_handler is None or not self._pending_open_files:
+                return
+            batch = self.take_pending_open_files()
+            if batch:
+                self._file_open_handler(batch)
+
+        def event(self, ev: QEvent) -> bool:
+            if ev.type() == QEvent.Type.FileOpen:
+                file_fn = getattr(ev, "file", None)
+                raw_path = str(file_fn() if callable(file_fn) else "").strip()
+                if raw_path and raw_path not in self._pending_open_files:
+                    self._pending_open_files.append(raw_path)
+                if self._file_open_handler is not None:
+                    self._flush_timer.start()
+                ev.accept()
+                return True
+            return super().event(ev)
+
     existing = QApplication.instance()
     if isinstance(existing, QApplication):
-        _register_offscreen_windows_fonts()
+        _register_offscreen_fonts()
         return existing
 
-    # Windows High-DPI fractional scaling support (must be called before QApplication())
+    # High-DPI fractional scaling support (must be called before QApplication())
     try:
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -374,7 +454,7 @@ def _create_qapplication(argv: Sequence[str]) -> Any:
     except Exception:
         pass
 
-    app = QApplication(list(argv) or ["EdiTool"])
+    app = _EdiToolApplication(list(argv) or ["EdiTool"])
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(__version__)
@@ -382,7 +462,7 @@ def _create_qapplication(argv: Sequence[str]) -> Any:
         app.setWindowIcon(_resolve_window_icon())
     except Exception:
         pass
-    _register_offscreen_windows_fonts()
+    _register_offscreen_fonts()
     return app
 
 
@@ -463,7 +543,21 @@ def _run_capture_mode(app: Any, capture_dir: str) -> int:
     return 0 if summary.ok else 1
 
 
+def _filter_existing_paths(raw_paths: Sequence[str]) -> list[str]:
+    valid: list[str] = []
+    for raw_p in raw_paths:
+        if not raw_p:
+            continue
+        try:
+            if Path(raw_p).exists() and raw_p not in valid:
+                valid.append(raw_p)
+        except OSError:
+            continue
+    return valid
+
+
 def _run_interactive_gui(app: Any, initial_files: list[str]) -> int:
+    from PySide6.QtCore import QCoreApplication, QEventLoop
     from PySide6.QtGui import QGuiApplication
 
     from inkflow_pdf.core.config import ConfigManager
@@ -472,18 +566,16 @@ def _run_interactive_gui(app: Any, initial_files: list[str]) -> int:
     from inkflow_pdf.ui.main_window import MainWindow
     from inkflow_pdf.ui.theme import ThemeManager
 
-    initial_paths: list[str] = []
-    for raw_p in initial_files:
-        if not raw_p:
-            continue
-        try:
-            if Path(raw_p).exists():
-                initial_paths.append(raw_p)
-        except OSError:
-            continue
+    initial_paths = _filter_existing_paths(initial_files)
 
     lock = SingleInstanceLock()
     if not lock.acquire():
+        if sys.platform == "darwin" and hasattr(app, "take_pending_open_files"):
+            for _ in range(3):
+                QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
+            for p in _filter_existing_paths(app.take_pending_open_files()):
+                if p not in initial_paths:
+                    initial_paths.append(p)
         is_offscreen = (
             os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
             or QGuiApplication.platformName().lower() == "offscreen"
@@ -516,13 +608,35 @@ def _run_interactive_gui(app: Any, initial_files: list[str]) -> int:
         )
         window.show()
 
+        if hasattr(app, "take_pending_open_files"):
+            for p in _filter_existing_paths(app.take_pending_open_files()):
+                if p not in initial_paths:
+                    initial_paths.append(p)
+
         if initial_paths:
             added = window.add_files(initial_paths)
             if added:
                 window.toast.show_message(f"已导入 {len(added)} 个 PDF 文件", tone="ok")
 
+        def _on_runtime_file_open(batch: list[str]) -> None:
+            if window is None:
+                return
+            valid_batch = _filter_existing_paths(batch)
+            window._restore_and_activate_window()
+            if valid_batch:
+                added_files = window.add_files(valid_batch)
+                if added_files:
+                    window.toast.show_message(
+                        f"已导入 {len(added_files)} 个 PDF 文件", tone="ok"
+                    )
+
+        if hasattr(app, "bind_file_open_handler"):
+            app.bind_file_open_handler(_on_runtime_file_open)
+
         return int(app.exec())
     finally:
+        if hasattr(app, "bind_file_open_handler"):
+            app.bind_file_open_handler(None)
         if window is not None:
             window.cleanup()
         lock.release()

@@ -1177,7 +1177,7 @@ def _is_win_pid_alive(pid: int) -> bool:
 
 
 def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> None:
-    """Verify v1.5.0 brand/version constants, lean manifests, icon_gen, and version_info."""
+    """Verify v1.6.0 brand/version constants, PEP 508 markers, icon_gen, and version_info."""
     import importlib.util
     import tomllib
     import inkflow_pdf
@@ -1194,35 +1194,50 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "1.5.0"
+    assert inkflow_pdf.__version__ == "1.6.0"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "1.5.0"
+    assert pyproj["project"]["version"] == "1.6.0"
+    assert "Windows & macOS" in pyproj["project"]["description"]
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
     assert not any("pdf2docx" in d for d in deps)
     assert not any("opencv" in d for d in deps)
-    assert any("opencv-python-headless" in d for d in dev_deps)
+    assert any("opencv-python-headless>=4.10.0,<5.1" in d for d in dev_deps)
+
+    winrt_deps = [d for d in deps if d.startswith("winrt-")]
+    assert len(winrt_deps) == 5
+    assert all("sys_platform == 'win32'" in d for d in winrt_deps)
+    assert any("pyobjc-core>=10.3" in d and "sys_platform == 'darwin'" in d for d in deps)
+    assert any("pyobjc-framework-cocoa>=10.3" in d and "sys_platform == 'darwin'" in d for d in deps)
+    assert any("pyobjc-framework-vision>=10.3" in d and "sys_platform == 'darwin'" in d for d in deps)
+    assert any(
+        "cryptography>=36.0.0,<49" in d
+        and "sys_platform == 'darwin'"
+        and "platform_machine == 'x86_64'" in d
+        for d in deps
+    )
 
     req_txt = (repo_root / "requirements.txt").read_text(encoding="utf-8").lower()
     req_dev_txt = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8").lower()
     assert "numpy>=2.0.0" in req_txt
     assert "pdf2docx" not in req_txt
     assert "opencv-python-headless" not in req_txt
-    assert "opencv-python-headless" in req_dev_txt
+    assert "opencv-python-headless>=4.10.0,<5.1" in req_dev_txt
+    assert "pyobjc-framework-vision>=10.3; sys_platform == 'darwin'" in req_txt
 
     ico_out = icon_gen.generate_app_ico(tmp_path / "test_app.ico")
     assert ico_out.is_file() and ico_out.stat().st_size > 4096
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "1.5.0"
-    assert version_info.parse_version_quad(ver_str) == (1, 5, 0, 0)
+    assert ver_str == "1.6.0"
+    assert version_info.parse_version_quad(ver_str) == (1, 6, 0, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "1.5.0.0" in ver_content
+    assert "1.6.0.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1700,7 +1715,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "1.5.0"
+    assert data1["version"] == "1.6.0"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -2238,6 +2253,398 @@ def test_v150_recognition_zones_ipc_roundtrip_and_contracts() -> None:
     assert spec_on.options.zones == zones
     assert spec_on.options.zones is not zones
     assert global_opts.zones is None
+
+
+# ===========================================================================
+# 13. V1.6 macOS System Base, Portable Guards, Lockfile, Office Locks & IPC
+# ===========================================================================
+
+
+def test_v160_darwin_app_data_dir_and_app_portable_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify macOS Application Support dir, .app portable base dir, and restricted path guards."""
+    from inkflow_pdf.core import fs_utils
+
+    monkeypatch.delenv("EDITOOL_DATA_DIR", raising=False)
+    monkeypatch.delenv("INKFLOW_DATA_DIR", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    fake_home = tmp_path / "mac_home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # Non-portable -> ~/Library/Application Support/EdiTool
+    monkeypatch.setattr(fs_utils, "is_portable_mode", lambda: False)
+    app_data = fs_utils.get_app_data_dir()
+    assert app_data == fake_home / "Library" / "Application Support" / "EdiTool"
+    assert app_data.is_dir()
+
+    # Frozen .app bundle -> get_exe_dir() keeps MacOS dir, get_portable_base_dir() returns .app sibling
+    bundle_parent = tmp_path / "PortableApps"
+    bin_path = bundle_parent / "EdiTool.app" / "Contents" / "MacOS" / "EdiTool"
+    bin_path.parent.mkdir(parents=True)
+    bin_path.write_bytes(b"")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(bin_path))
+    assert fs_utils.get_exe_dir() == bin_path.parent.resolve()
+    assert fs_utils.get_portable_base_dir() == bundle_parent.resolve()
+    assert fs_utils.can_enable_portable_mode() is True
+
+    # Restricted macOS locations must return False
+    for bad_dir in (
+        Path("/private/var/folders/xx/AppTranslocation/1234/d"),
+        Path("/Volumes/EdiTool"),
+        Path("/Applications"),
+        fake_home / "Applications",
+    ):
+        monkeypatch.setattr(fs_utils, "get_portable_base_dir", lambda d=bad_dir: d)
+        assert fs_utils.can_enable_portable_mode() is False, f"Should reject {bad_dir}"
+
+
+def test_v160_single_instance_lock_custom_name_hash_and_non_inheritable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify non-win32 SingleInstanceLock maps custom names to hashed lockfiles & sets cloexec."""
+    import hashlib
+    from inkflow_pdf.core import fs_utils
+
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # Inject a lightweight fcntl stub on Windows so POSIX lock path can be exercised directly
+    if "fcntl" not in sys.modules:
+        import types
+
+        locked_fds: set[int] = set()
+        fake_fcntl = types.ModuleType("fcntl")
+        fake_fcntl.LOCK_EX = 2  # type: ignore[attr-defined]
+        fake_fcntl.LOCK_NB = 4  # type: ignore[attr-defined]
+        fake_fcntl.LOCK_UN = 8  # type: ignore[attr-defined]
+
+        def _flock(fd: int, op: int) -> None:
+            if op & 8:
+                locked_fds.discard(fd)
+                return
+            if fd in locked_fds:
+                raise OSError(11, "locked")
+            locked_fds.add(fd)
+
+        fake_fcntl.flock = _flock  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+
+    default_lock = SingleInstanceLock()
+    assert default_lock._resolve_lock_file_path() == tmp_path / "instance.lock"
+
+    custom_a = SingleInstanceLock(name="EdiTool_Custom_A")
+    custom_b = SingleInstanceLock(name="EdiTool_Custom_B")
+    expected_a = (
+        tmp_path
+        / f"instance_{hashlib.sha1(b'EdiTool_Custom_A').hexdigest()[:12]}.lock"
+    )
+    assert custom_a._resolve_lock_file_path() == expected_a
+    assert custom_a._resolve_lock_file_path() != custom_b._resolve_lock_file_path()
+
+    assert custom_a.acquire() is True
+    assert custom_b.acquire() is True  # distinct names do not collide
+    assert custom_a._file_fh is not None
+    assert os.get_inheritable(custom_a._file_fh.fileno()) is False  # type: ignore[attr-defined]
+    custom_a.release()
+    custom_b.release()
+
+
+def test_v160_macos_office_lock_detection_and_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Word/WPS ~$ lockfile rules, mtime/process checks, and atomic_replace fallback."""
+    from inkflow_pdf.core import fs_utils
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(fs_utils, "_has_active_macos_office_process", lambda: False)
+
+    # Word lockfile length variants: <=6, ==7, >=8 + WPS
+    assert [p.name for p in fs_utils._macos_office_lock_candidates(tmp_path / "short.docx")] == [
+        "~$short.docx"
+    ]
+    assert [p.name for p in fs_utils._macos_office_lock_candidates(tmp_path / "reports.docx")] == [
+        "~$reports.docx",
+        "~$eports.docx",
+    ]
+    assert [p.name for p in fs_utils._macos_office_lock_candidates(tmp_path / "annual_rep.docx")] == [
+        "~$annual_rep.docx",
+        "~$nual_rep.docx",
+    ]
+
+    target = tmp_path / "annual_rep.docx"
+    target.write_bytes(b"existing-docx")
+    word_lock = tmp_path / "~$nual_rep.docx"
+    word_lock.write_bytes(b"lock")
+
+    # Fresh lock (<3s) blocks atomic_replace even without ps process match
+    tmp_out = make_temp_output_path(target)
+    tmp_out.write_bytes(b"new-payload")
+    renamed = atomic_replace(
+        tmp_out,
+        target,
+        conflict_policy=ConflictPolicy.AUTO_RENAME,
+        retries=2,
+        base_delay=0.01,
+    )
+    assert renamed.name == "annual_rep (1).docx"
+    assert renamed.read_bytes() == b"new-payload"
+
+    # OVERWRITE raises FileLockedError
+    tmp_out2 = make_temp_output_path(target)
+    tmp_out2.write_bytes(b"new-payload-2")
+    with pytest.raises(FileLockedError):
+        atomic_replace(
+            tmp_out2,
+            target,
+            conflict_policy=ConflictPolicy.OVERWRITE,
+            retries=2,
+            base_delay=0.01,
+        )
+
+    # Stale lock (>3s) with no active Office process does NOT block
+    old_ts = time.time() - 60.0
+    os.utime(word_lock, (old_ts, old_ts))
+    tmp_out3 = make_temp_output_path(target)
+    tmp_out3.write_bytes(b"unlocked-overwrite")
+    replaced = atomic_replace(
+        tmp_out3,
+        target,
+        conflict_policy=ConflictPolicy.OVERWRITE,
+        retries=1,
+        base_delay=0.01,
+    )
+    assert replaced == target
+    assert target.read_bytes() == b"unlocked-overwrite"
+
+    # Stale lock WITH active Office process blocks again
+    monkeypatch.setattr(fs_utils, "_has_active_macos_office_process", lambda: True)
+    assert fs_utils._is_macos_file_in_use(target) is True
+
+    # proc_listpidspath external PID detection (when no Office lock file exists)
+    word_lock.unlink()
+    monkeypatch.setattr(fs_utils, "_has_active_macos_office_process", lambda: False)
+
+    def _make_fake_lib(pids: list[int]) -> object:
+        def _proc_listpidspath(
+            ptype: int, typeinfo: int, path: bytes, flags: int, buf: object, bufsize: int
+        ) -> int:
+            for idx, pid_val in enumerate(pids):
+                buf[idx] = pid_val  # type: ignore[index]
+            return len(pids) * 4
+
+        return types.SimpleNamespace(proc_listpidspath=_proc_listpidspath)
+
+    import types
+
+    monkeypatch.setattr(
+        fs_utils.ctypes, "CDLL", lambda p: _make_fake_lib([os.getpid()])
+    )
+    assert fs_utils._is_macos_file_in_use(target) is False
+
+    monkeypatch.setattr(
+        fs_utils.ctypes, "CDLL", lambda p: _make_fake_lib([os.getpid(), os.getpid() + 100])
+    )
+    assert fs_utils._is_macos_file_in_use(target) is True
+
+
+def test_v160_darwin_rss_nfc_temp_dir_presets_and_case_insensitive_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify macOS proc_pid_rusage RSS parsing, NFC dedup, /tmp fallback, presets, and CLI."""
+    import struct
+    import types
+    import unicodedata
+    from inkflow_pdf.core import fs_utils
+
+    # 1. Mock darwin proc_pid_rusage + resource.getrusage
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    def _fake_proc_pid_rusage(pid: int, flavor: int, buf: object) -> int:
+        assert flavor == 4
+        payload = bytearray(512)
+        struct.pack_into("<Q", payload, 64, 48 * 1048576)
+        struct.pack_into("<Q", payload, 240, 96 * 1048576)
+        for i, b in enumerate(payload):
+            buf[i] = b  # type: ignore[index]
+        return 0
+
+    fake_lib = types.SimpleNamespace(proc_pid_rusage=_fake_proc_pid_rusage)
+    monkeypatch.setattr(fs_utils.ctypes, "CDLL", lambda path: fake_lib)
+
+    fake_resource = types.ModuleType("resource")
+    fake_resource.RUSAGE_SELF = 0  # type: ignore[attr-defined]
+    fake_resource.getrusage = lambda who: types.SimpleNamespace(ru_maxrss=110 * 1048576)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
+
+    assert fs_utils.get_process_rss_mb(os.getpid()) == 48.0
+    assert fs_utils.get_process_peak_rss_mb(os.getpid()) == 110.0
+    assert fs_utils.get_process_peak_rss_mb(999999) == 96.0
+
+    # 2. NFC normalization in sanitize_filename_stem & drain_ipc_inbox
+    nfd_name = unicodedata.normalize("NFD", "café_测试")
+    nfc_name = unicodedata.normalize("NFC", "café_测试")
+    assert fs_utils.sanitize_filename_stem(nfd_name) == nfc_name
+
+    monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "ipc_data"))
+    fs_utils.enqueue_ipc_paths([f"/tmp/{nfd_name}.pdf", f"/tmp/{nfc_name}.pdf"])
+    paths, should_focus = fs_utils.drain_ipc_inbox()
+    assert should_focus is True
+    assert len(paths) == 1
+
+    # 3. _pick_ascii_temp_dir POSIX /tmp fallback when TEMP is non-ASCII
+    monkeypatch.setattr(fs_utils.tempfile, "gettempdir", lambda: str(tmp_path / "中文目录"))
+    orig_mkdir = Path.mkdir
+
+    def _safe_tmp_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        if self == Path("/tmp"):
+            return
+        orig_mkdir(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "mkdir", _safe_tmp_mkdir)
+    assert fs_utils._pick_ascii_temp_dir() == Path("/tmp")
+
+    # 4. Presets neutral text (no hardcoded Windows)
+    scan_spec = get_preset(PresetId.SCAN)
+    assert "本地离线 OCR" in scan_spec.description_zh
+    assert "Windows" not in scan_spec.description_zh
+
+    # 5. CLI case-insensitive .PDF scan
+    scan_dir = tmp_path / "scan_dir"
+    scan_dir.mkdir()
+    (scan_dir / "lower.pdf").write_bytes(b"%PDF-1.4\n")
+    (scan_dir / "upper.PDF").write_bytes(b"%PDF-1.4\n")
+    (scan_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+    from inkflow_pdf.cli import _expand_input_paths
+
+    found = _expand_input_paths([str(scan_dir)])
+    assert [p.name for p in found] == ["lower.pdf", "upper.PDF"]
+
+
+def test_v160_posix_worker_manager_and_worker_entry_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify POSIX process-group kill, parent PID guard, kqueue watchdog, and EOF timer."""
+    import io
+    import signal
+    import types
+    from inkflow_pdf import worker_entry
+    from inkflow_pdf.ipc import worker_manager as wm_mod
+
+    # 1. WorkerManager._kill_process_tree uses os.killpg on POSIX with proc.kill() fallback
+    monkeypatch.setattr(sys, "platform", "darwin")
+    killed_pg: list[tuple[int, int]] = []
+    fallback_killed: list[bool] = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: killed_pg.append((pid, sig)), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+
+    class _FakeProc:
+        pid = 43210
+
+        def kill(self) -> None:
+            fallback_killed.append(True)
+
+    wm_mod._kill_process_tree(_FakeProc())  # type: ignore[arg-type]
+    assert killed_pg == [(43210, 9)]
+    assert fallback_killed == []
+
+    def _raise_killpg(pid: int, sig: int) -> None:
+        raise ProcessLookupError("gone")
+
+    monkeypatch.setattr(os, "killpg", _raise_killpg, raising=False)
+    wm_mod._kill_process_tree(_FakeProc())  # type: ignore[arg-type]
+    assert fallback_killed == [True]
+
+    # 2. worker_entry._check_parent_pid_or_exit exits immediately on ppid==1 or mismatch
+    exit_codes: list[int] = []
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+
+    monkeypatch.setattr(os, "getppid", lambda: 1, raising=False)
+    with pytest.raises(SystemExit) as e1:
+        worker_entry._check_parent_pid_or_exit()
+    assert e1.value.code == 0
+
+    monkeypatch.setattr(os, "getppid", lambda: 5000, raising=False)
+    monkeypatch.setenv("EDITOOL_PARENT_PID", "9999")
+    with pytest.raises(SystemExit) as e2:
+        worker_entry._check_parent_pid_or_exit()
+    assert e2.value.code == 0
+
+    monkeypatch.setenv("EDITOOL_PARENT_PID", "5000")
+    worker_entry._check_parent_pid_or_exit()  # matches -> does not exit
+    assert exit_codes == []
+
+    # 3. Unexpected stdin EOF triggers cancel and arms 0.8s os._exit(1) timer
+    ch = worker_entry._IPCChannel(io.StringIO())
+    session = worker_entry._WorkerSession(ch, io.StringIO(""))
+    cancel_ev = threading.Event()
+    session._active_cancel_event = cancel_ev
+    armed: list[tuple[float, int]] = []
+    monkeypatch.setattr(
+        session,
+        "_arm_hard_exit_timer",
+        lambda delay_sec=0.8, exit_code=1: armed.append((delay_sec, exit_code)),  # type: ignore[return-value]
+    )
+    session._stdin_reader_loop()
+    assert cancel_ev.is_set()
+    assert armed == [(0.8, 1)]
+
+    # Graceful SHUTDOWN does NOT arm hard exit timer
+    shutdown_line = encode_message(
+        IPCMessage(type=MessageType.SHUTDOWN, request_id="s1")
+    )
+    session2 = worker_entry._WorkerSession(ch, io.StringIO(shutdown_line))
+    armed2: list[tuple[float, int]] = []
+    monkeypatch.setattr(
+        session2,
+        "_arm_hard_exit_timer",
+        lambda delay_sec=0.8, exit_code=1: armed2.append((delay_sec, exit_code)),  # type: ignore[return-value]
+    )
+    session2._stdin_reader_loop()
+    assert armed2 == []
+
+    # 4. Darwin kqueue parent exit watchdog triggers cancel + 0.8s hard exit timer
+    kqueue_calls: list[object] = []
+
+    class _FakeKqueue:
+        def control(self, changelist: object, max_events: int, timeout: object = None) -> list[object]:
+            kqueue_calls.append((changelist, max_events, timeout))
+            return [object()] if changelist is None else []
+
+        def close(self) -> None:
+            kqueue_calls.append("closed")
+
+    monkeypatch.setattr(worker_entry.select, "kqueue", _FakeKqueue, raising=False)
+    monkeypatch.setattr(
+        worker_entry.select,
+        "kevent",
+        lambda ident, filter=0, flags=0, fflags=0: ("kevent", ident, filter, flags, fflags),
+        raising=False,
+    )
+    monkeypatch.setattr(worker_entry.select, "KQ_FILTER_PROC", -5, raising=False)
+    monkeypatch.setattr(worker_entry.select, "KQ_EV_ADD", 1, raising=False)
+    monkeypatch.setattr(worker_entry.select, "KQ_EV_ONESHOT", 16, raising=False)
+    monkeypatch.setattr(worker_entry.select, "KQ_NOTE_EXIT", 0x80000000, raising=False)
+    monkeypatch.setattr(os, "getppid", lambda: 5000, raising=False)
+
+    session3 = worker_entry._WorkerSession(ch, io.StringIO(""))
+    cancel_ev3 = threading.Event()
+    session3._active_cancel_event = cancel_ev3
+    armed3: list[tuple[float, int]] = []
+    monkeypatch.setattr(
+        session3,
+        "_arm_hard_exit_timer",
+        lambda delay_sec=0.8, exit_code=1: armed3.append((delay_sec, exit_code)),  # type: ignore[return-value]
+    )
+    session3._parent_kqueue_watcher_loop(5000)
+    assert cancel_ev3.is_set()
+    assert armed3 == [(0.8, 1)]
+    assert "closed" in kqueue_calls
+
 
 
 

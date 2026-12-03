@@ -182,12 +182,43 @@ class _FallbackHubProbeResult:
 
 def probe_winrt_ocr_status() -> OcrStatusInfo:
     """Lightweight read-only probe of local offline OCR language packs."""
+    if sys.platform == "darwin":
+        try:
+            from inkflow_pdf.engine.ocr.vision_ocr import VisionOCRBackend
+
+            backend = VisionOCRBackend()
+            try:
+                avail = bool(backend.is_available())
+                langs = (
+                    list(backend.available_languages())
+                    if hasattr(backend, "available_languages")
+                    else (["zh-Hans", "zh-Hant", "en-US"] if avail else [])
+                )
+            finally:
+                if hasattr(backend, "close"):
+                    backend.close()
+            has_cn = any(t.lower().startswith("zh") for t in langs)
+            if avail:
+                return OcrStatusInfo(
+                    available=True,
+                    has_chinese=has_cn,
+                    languages=langs,
+                    reason="" if has_cn else _OCR_MISSING_CN_HINT,
+                )
+        except Exception:
+            pass
+        return OcrStatusInfo(
+            available=False,
+            has_chinese=False,
+            languages=[],
+            reason=_OCR_UNAVAILABLE_HINT,
+        )
     if sys.platform != "win32":
         return OcrStatusInfo(
             available=False,
             has_chinese=False,
             languages=[],
-            reason="仅支持 Windows 10/11",
+            reason=_OCR_UNAVAILABLE_HINT,
         )
     try:
         from winrt.windows.media.ocr import OcrEngine

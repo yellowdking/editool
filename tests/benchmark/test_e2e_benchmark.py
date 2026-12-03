@@ -52,37 +52,39 @@ _REQUIRED_CASE_IDS = {
     "T12",
 }
 
-_WINRT_OCR_PROBE_CACHE: tuple[bool, list[str]] | None = None
+_LOCAL_OCR_PROBE_CACHE: tuple[bool, list[str]] | None = None
 
 
-def _probe_winrt_ocr_languages() -> tuple[bool, list[str]]:
-    """Probe installed Windows WinRT OCR recognizer languages once per process."""
-    global _WINRT_OCR_PROBE_CACHE
-    if _WINRT_OCR_PROBE_CACHE is None:
+def _probe_local_ocr_languages() -> tuple[bool, list[str]]:
+    """Probe installed local offline OCR recognizer languages once per process."""
+    global _LOCAL_OCR_PROBE_CACHE
+    if _LOCAL_OCR_PROBE_CACHE is None:
         try:
-            from inkflow_pdf.engine.ocr import WinRTOCRBackend
+            from inkflow_pdf.engine.ocr import get_default_ocr_backend
 
-            backend = WinRTOCRBackend()
-            try:
-                _WINRT_OCR_PROBE_CACHE = (
-                    bool(backend.is_available()),
-                    list(backend.available_languages()),
-                )
-            finally:
-                backend.close()
+            backend = get_default_ocr_backend()
+            _LOCAL_OCR_PROBE_CACHE = (
+                bool(backend.is_available()),
+                list(backend.available_languages()),
+            )
         except Exception:
-            _WINRT_OCR_PROBE_CACHE = (False, [])
-    return _WINRT_OCR_PROBE_CACHE
+            _LOCAL_OCR_PROBE_CACHE = (False, [])
+    return _LOCAL_OCR_PROBE_CACHE
 
 
-def _has_zh_hans_winrt_ocr() -> bool:
-    avail, langs = _probe_winrt_ocr_languages()
+def _has_zh_hans_local_ocr() -> bool:
+    avail, langs = _probe_local_ocr_languages()
     return avail and any(str(tag).lower().startswith("zh-hans") for tag in langs)
 
 
-def _has_en_winrt_ocr() -> bool:
-    avail, langs = _probe_winrt_ocr_languages()
+def _has_en_local_ocr() -> bool:
+    avail, langs = _probe_local_ocr_languages()
     return avail and any(str(tag).lower().startswith("en") for tag in langs)
+
+
+_probe_winrt_ocr_languages = _probe_local_ocr_languages
+_has_zh_hans_winrt_ocr = _has_zh_hans_local_ocr
+_has_en_winrt_ocr = _has_en_local_ocr
 
 
 def _engine_pipeline_available() -> bool:
@@ -569,7 +571,7 @@ class TestE2EDualModeBenchmark:
         assert out_docx.is_file()
 
         ver = verify_docx(out_docx, meta, case_id=case_id, mode="flowing")
-        has_zh_ocr = _has_zh_hans_winrt_ocr()
+        has_zh_ocr = _has_zh_hans_local_ocr()
 
         if case_id == "T08":
             # T08 must ALWAYS pass Layer 1 OPC and never silently leak garbled text
@@ -661,7 +663,7 @@ class TestE2EDualModeBenchmark:
         assert rep.is_success, f"English scanned OCR failed: {rep.error_code} {rep.error_message}"
         assert check_layer1_opc(out_docx).passed
 
-        if _has_en_winrt_ocr():
+        if _has_en_local_ocr():
             assert rep.ocr_pages == 1
             actual_text = "\n".join(p.text for p in docx.Document(str(out_docx)).paragraphs)
             sim = cer_similarity("\n".join(lines), actual_text)
@@ -685,7 +687,7 @@ class TestE2EDualModeBenchmark:
         monkeypatch.setattr(
             pipeline_mod,
             "get_default_ocr_backend",
-            lambda: NullOCRBackend(reason="模拟英文 Windows Server 缺少中文 WinRT OCR 语言包"),
+            lambda: NullOCRBackend(reason="模拟缺少离线 OCR 语言包"),
         )
         fdir, manifest = benchmark_fixtures
 
