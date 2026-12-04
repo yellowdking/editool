@@ -72,23 +72,15 @@ jobs:
           import os, sys
           from pathlib import Path
           from inkflow_pdf.engine.ocr import WinRTOCRBackend
-          py_ver = sys.version.split()[0]
           fdir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
           fonts = ["msyh.ttc", "msyhbd.ttc", "simsun.ttc", "simhei.ttf", "simfang.ttf", "simkai.ttf", "simsunb.ttf", "SimsunExtG.ttf", "mingliub.ttc", "segoeui.ttf"]
-          found_fonts = [f for f in fonts if (fdir / f).is_file()]
-          missing_fonts = [f for f in fonts if not (fdir / f).is_file()]
+          found = [f for f in fonts if (fdir / f).is_file()]
           b = WinRTOCRBackend()
           try:
-              ocr_avail = b.is_available()
-              ocr_langs = b.available_languages()
+              avail, langs = b.is_available(), b.available_languages()
           finally:
               b.close()
-          print("Python:", sys.version)
-          print("Found fonts:", found_fonts)
-          print("Missing fonts:", missing_fonts)
-          print("WinRT OCR available:", ocr_avail, "languages:", ocr_langs)
-          summary = f"Python={py_ver} | FoundFonts={','.join(found_fonts) or 'none'} | MissingFonts={','.join(missing_fonts) or 'none'} | WinRTOCR={ocr_avail}({','.join(ocr_langs) or 'none'})"
-          print(f"::notice title=RunnerEnv-Windows::{summary}")
+          print(f"::notice title=RunnerEnv-Windows::Python={sys.version.split()[0]} | Fonts={len(found)}/{len(fonts)} | WinRTOCR={avail}({','.join(langs) or 'none'})")
           '@ | .\.venv\Scripts\python.exe -
 
       - name: Run unit tests
@@ -132,35 +124,22 @@ jobs:
           @'
           import xml.etree.ElementTree as ET
           from pathlib import Path
-
-          def _esc(val: str) -> str:
-              return (
-                  val.replace("%", "%25")
-                  .replace("\r", " ")
-                  .replace("\n", " | ")
-              )
-
-          art_dir = Path("artifacts")
-          for xml_file in sorted(art_dir.glob("*-junit.xml")):
-              suite = xml_file.stem.removesuffix("-junit")
+          def _esc(v: str) -> str:
+              return v.replace("%", "%25").replace("\r", " ").replace("\n", " | ")
+          for f in sorted(Path("artifacts").glob("*-junit.xml")):
+              s = f.stem.removesuffix("-junit")
               try:
-                  root = ET.parse(xml_file).getroot()
-              except Exception as exc:
-                  print(f"::warning title={suite}-junit::Failed to parse {xml_file.name}: {exc}")
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print(f"::warning title={s}-junit::{e}")
                   continue
               for tc in root.iter("testcase"):
-                  cls = tc.attrib.get("classname", "")
-                  name = tc.attrib.get("name", "unknown")
-                  test_id = f"{cls.split('.')[-1]}.{name}" if cls else name
+                  tid = f"{tc.attrib.get('classname','').split('.')[-1]}.{tc.attrib.get('name','unknown')}".lstrip(".")
                   for tag in ("failure", "error"):
-                      node = tc.find(tag)
-                      if node is None:
-                          continue
-                      msg = (node.attrib.get("message") or "").strip()
-                      body = (node.text or "").strip()
-                      combined = f"{msg} -- {body}" if (msg and body and msg not in body) else (body or msg or tag)
-                      snippet = _esc(" ".join(combined.split()))[:400]
-                      print(f"::error title={suite}:{_esc(test_id)}::{snippet}")
+                      n = tc.find(tag)
+                      if n is not None:
+                          txt = " ".join(f"{n.attrib.get('message','')} {n.text or ''}".split())
+                          print(f"::error title={s}:{_esc(tid)}::{_esc(txt)[:400]}")
           '@ | .\.venv\Scripts\python.exe -
 
       - name: Upload Windows single-file release assets
@@ -270,20 +249,13 @@ jobs:
           import platform, sys
           from inkflow_pdf.engine.cjk_fonts import find_system_font
           from inkflow_pdf.engine.ocr import get_default_ocr_backend
-
-          py_ver = sys.version.split()[0]
           sans = find_system_font("sans")
-          serif = find_system_font("serif")
-          mono = find_system_font("mono")
-          backend = get_default_ocr_backend()
-          avail = backend.is_available()
-          langs = backend.available_languages() if hasattr(backend, "available_languages") else []
-          if hasattr(backend, "close"):
-              backend.close()
-          print("Python:", sys.version, "Machine:", platform.machine())
-          print("Fonts:", {"sans": sans, "serif": serif, "mono": mono})
-          print("Vision OCR available:", avail, "languages:", langs)
-          print(f"::notice title=RunnerEnv-macOS-${{ matrix.arch }}::Python={py_ver} | Machine={platform.machine()} | Sans={sans} | VisionOCR={avail}({','.join(langs) or 'none'})")
+          b = get_default_ocr_backend()
+          avail = b.is_available()
+          langs = b.available_languages() if hasattr(b, "available_languages") else []
+          if hasattr(b, "close"):
+              b.close()
+          print(f"::notice title=RunnerEnv-macOS-${{ matrix.arch }}::Python={sys.version.split()[0]} | Machine={platform.machine()} | Sans={sans} | VisionOCR={avail}({','.join(langs) or 'none'})")
           PY
 
       - name: Run unit tests
@@ -359,38 +331,28 @@ jobs:
           .venv/bin/python - <<'PY'
           import xml.etree.ElementTree as ET
           from pathlib import Path
-
-          def _esc(val: str) -> str:
-              return val.replace("%", "%25").replace("\r", " ").replace("\n", " | ")
-
-          art_dir = Path("artifacts")
-          for xml_file in sorted(art_dir.glob("*-junit.xml")):
-              suite = xml_file.stem.removesuffix("-junit")
+          def _esc(v: str) -> str:
+              return v.replace("%", "%25").replace("\r", " ").replace("\n", " | ")
+          art = Path("artifacts")
+          for f in sorted(art.glob("*-junit.xml")):
+              s = f.stem.removesuffix("-junit")
               try:
-                  root = ET.parse(xml_file).getroot()
-              except Exception as exc:
-                  print(f"::warning title={suite}-junit::Failed to parse {xml_file.name}: {exc}")
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print(f"::warning title={s}-junit::{e}")
                   continue
               for tc in root.iter("testcase"):
-                  cls = tc.attrib.get("classname", "")
-                  name = tc.attrib.get("name", "unknown")
-                  test_id = f"{cls.split('.')[-1]}.{name}" if cls else name
+                  tid = f"{tc.attrib.get('classname','').split('.')[-1]}.{tc.attrib.get('name','unknown')}".lstrip(".")
                   for tag in ("failure", "error"):
-                      node = tc.find(tag)
-                      if node is None:
-                          continue
-                      msg = (node.attrib.get("message") or "").strip()
-                      body = (node.text or "").strip()
-                      combined = f"{msg} -- {body}" if (msg and body and msg not in body) else (body or msg or tag)
-                      snippet = _esc(" ".join(combined.split()))[:400]
-                      print(f"::error title={suite}:{_esc(test_id)}::{snippet}")
-
-          build_log = art_dir / "build-macos.log"
-          if build_log.is_file():
-              tail = build_log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
-              snippet = _esc("\n".join(tail))[:900]
-              if snippet:
-                  print(f"::error title=build-macos-${{ matrix.arch }}::{snippet}")
+                      n = tc.find(tag)
+                      if n is not None:
+                          txt = " ".join(f"{n.attrib.get('message','')} {n.text or ''}".split())
+                          print(f"::error title={s}:{_esc(tid)}::{_esc(txt)[:400]}")
+          bl = art / "build-macos.log"
+          if bl.is_file():
+              tail = "\n".join(bl.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
+              if tail:
+                  print(f"::error title=build-macos-${{ matrix.arch }}::{_esc(tail)[:900]}")
           PY
 
       - name: Upload macOS release asset
@@ -461,11 +423,10 @@ jobs:
             - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V2.0.0 更新内容
-            - 跨平台正式版：支持 Windows 10/11 (x64) 与 macOS 14.0+ (Apple Silicon / Intel)
-            - 支持正文、页眉、页脚自定义识别区域与专注正文过滤
-            - 支持在线、本地与自建 OCR 服务自动切换及扫描页方向纠正
-            - 优化浅色/深色主题窗口边框与内容同步平滑过渡
+            ### V2.0.1 更新内容
+            - 页码栏「全部 N 页」支持点击选页预览与一键恢复全部页
+            - 新增「退出预览」按钮与 Esc 快捷返回转换配置
+            - 修复含角标的扫描 PDF 自动识别区域偶发偏移问题
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |
@@ -481,55 +442,21 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import json
-          import os
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GH_TOKEN"]
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-          }
-
-          list_url = f"https://api.github.com/repos/{repo}/git/matching-refs/heads/stage/"
-          req = urllib.request.Request(list_url, headers=headers)
+          import json, os, urllib.error, urllib.parse, urllib.request
+          repo, token = os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"]
+          hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
           try:
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  refs = json.loads(resp.read().decode("utf-8"))
-          except urllib.error.HTTPError as exc:
-              if exc.code == 404:
-                  refs = []
-              else:
-                  print(f"Warning: failed to list stage/* branches (HTTP {exc.code}); skipping.")
-                  refs = []
-
-          if not isinstance(refs, list):
+              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/git/matching-refs/heads/stage/", headers=hdrs), timeout=20) as r:
+                  refs = json.loads(r.read().decode("utf-8"))
+          except Exception:
               refs = []
-
-          stage_refs = [
-              r.get("ref", "")
-              for r in refs
-              if isinstance(r, dict) and str(r.get("ref", "")).startswith("refs/heads/stage/")
-          ]
-          if not stage_refs:
-              print("No temporary stage/* branches found; skipping cleanup.")
-              raise SystemExit(0)
-
-          for full_ref in stage_refs:
-              suffix = full_ref.removeprefix("refs/")
-              encoded = urllib.parse.quote(suffix, safe="/")
-              del_url = f"https://api.github.com/repos/{repo}/git/refs/{encoded}"
-              del_req = urllib.request.Request(del_url, headers=headers, method="DELETE")
-              try:
-                  with urllib.request.urlopen(del_req, timeout=20):
-                      print(f"Deleted temporary branch: {full_ref}")
-              except urllib.error.HTTPError as exc:
-                  if exc.code in (404, 422):
-                      print(f"Branch already removed: {full_ref}")
-                  else:
-                      print(f"Warning: could not delete {full_ref} (HTTP {exc.code})")
+          for item in (refs if isinstance(refs, list) else []):
+              ref = str(item.get("ref", "")) if isinstance(item, dict) else ""
+              if ref.startswith("refs/heads/stage/"):
+                  url = f"https://api.github.com/repos/{repo}/git/refs/{urllib.parse.quote(ref.removeprefix('refs/'), safe='/')}"
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, method="DELETE"), timeout=20)
+                      print("Deleted:", ref)
+                  except Exception as e:
+                      print("Skip:", ref, e)
           PY
