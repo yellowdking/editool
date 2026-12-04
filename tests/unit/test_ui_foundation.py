@@ -806,3 +806,118 @@ def test_segmented_control_pill_animation_and_text_visibility(qapp: QApplication
     assert dark_text_pixels >= 15, f"Expected visible button label pixels above pill, got {dark_text_pixels}"
 
     host.close()
+
+
+def test_win32_dwm_frame_state_interpolation_and_defer_sync(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+    from PySide6.QtWidgets import QMainWindow
+    from inkflow_pdf.ui import win32_style as ws
+
+    # 1. lerp_hex_color at 0.0 / 0.5 / 1.0, out-of-bounds clamp, and 3-digit hex
+    assert ws.lerp_hex_color("#000000", "#FFFFFF", 0.0) == "#000000"
+    assert ws.lerp_hex_color("#000000", "#FFFFFF", 1.0) == "#FFFFFF"
+    assert ws.lerp_hex_color("#000000", "#FEFEFE", 0.5) == "#7F7F7F"
+    assert ws.lerp_hex_color("#112233", "#AABBCC", -0.5) == "#112233"
+    assert ws.lerp_hex_color("#112233", "#AABBCC", 1.5) == "#AABBCC"
+    assert ws.lerp_hex_color("#000", "#FFF", 1.0) == "#FFFFFF"
+
+    # 2. DwmFrameState.from_tokens
+    light_state = ws.DwmFrameState.from_tokens(LIGHT_TOKENS)
+    dark_state = ws.DwmFrameState.from_tokens(DARK_TOKENS)
+    assert light_state.caption == LIGHT_TOKENS.win32_caption
+    assert light_state.border == LIGHT_TOKENS.win32_border
+    assert light_state.text == LIGHT_TOKENS.text_primary
+    assert light_state.is_dark is False
+    assert dark_state.caption == DARK_TOKENS.win32_caption
+    assert dark_state.border == DARK_TOKENS.win32_border
+    assert dark_state.text == DARK_TOKENS.text_primary
+    assert dark_state.is_dark is True
+
+    # 3. Mock Win11 native platform + dwmapi/user32 to verify interpolation & dark flip
+    dwm_calls: list[tuple[int, int, int]] = []
+
+    class _FakeDwmApi:
+        def DwmSetWindowAttribute(
+            self, hwnd: int, attr: int, ptr: object, size: int
+        ) -> int:
+            val = int(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value)
+            dwm_calls.append((int(hwnd), int(attr), val))
+            return 0
+
+    class _FakeUser32:
+        def IsWindow(self, hwnd: int) -> bool:
+            return bool(hwnd)
+
+        def SetWindowPos(self, *args: object) -> bool:
+            return True
+
+    monkeypatch.setattr(ws, "is_windows_native_platform", lambda: True)
+    monkeypatch.setattr(ws, "_get_windows_build", lambda: 22631)
+    monkeypatch.setattr(ws, "_load_win32_dlls", lambda: (_FakeDwmApi(), _FakeUser32()))
+    monkeypatch.setattr(ws, "_LAST_APPLIED_DWM_THEME", {})
+    monkeypatch.setattr(ws, "_LAST_APPLIED_DWM_STATE", {})
+
+    class _DeferrableWindow(QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.defer_sync = False
+
+        def defers_native_titlebar_sync(self) -> bool:
+            return self.defer_sync
+
+    win = _DeferrableWindow()
+    win.show()
+    QCoreApplication.processEvents()
+    hwnd = int(win.winId())
+
+    try:
+        assert ws.apply_win32_window_theme(win, LIGHT_TOKENS, force=True) is True
+        dwm_calls.clear()
+
+        # Progress 0.25 (< 0.5): caption/border interpolate, dark mode NOT flipped
+        s_25 = ws.interpolate_win32_window_theme(win, light_state, dark_state, 0.25)
+        assert s_25.is_dark is False
+        assert s_25.caption == ws.lerp_hex_color(light_state.caption, dark_state.caption, 0.25)
+        assert s_25.border == ws.lerp_hex_color(light_state.border, dark_state.border, 0.25)
+        attrs_25 = {attr: val for _, attr, val in dwm_calls}
+        assert ws.DWMWA_USE_IMMERSIVE_DARK_MODE not in attrs_25
+        assert attrs_25[ws.DWMWA_CAPTION_COLOR] == hex_to_colorref(s_25.caption)
+        assert attrs_25[ws.DWMWA_BORDER_COLOR] == hex_to_colorref(s_25.border)
+        assert hwnd not in ws._LAST_APPLIED_DWM_THEME
+
+        # Progress 0.60 (>= 0.5): dark mode flips AND caption/border continue interpolating
+        dwm_calls.clear()
+        s_60 = ws.interpolate_win32_window_theme(win, light_state, dark_state, 0.60)
+        assert s_60.is_dark is True
+        attrs_60 = {attr: val for _, attr, val in dwm_calls}
+        assert attrs_60[ws.DWMWA_USE_IMMERSIVE_DARK_MODE] == 1
+        assert attrs_60[ws.DWMWA_CAPTION_COLOR] == hex_to_colorref(s_60.caption)
+        assert attrs_60[ws.DWMWA_BORDER_COLOR] == hex_to_colorref(s_60.border)
+
+        # Progress 1.0: reaches exact dark state
+        dwm_calls.clear()
+        s_100 = ws.interpolate_win32_window_theme(win, light_state, dark_state, 1.0)
+        assert s_100 == dark_state
+        attrs_100 = {attr: val for _, attr, val in dwm_calls}
+        assert attrs_100[ws.DWMWA_CAPTION_COLOR] == hex_to_colorref(dark_state.caption)
+        assert attrs_100[ws.DWMWA_BORDER_COLOR] == hex_to_colorref(dark_state.border)
+
+        # 4. sync_win32_theme skips windows with defers_native_titlebar_sync() == True
+        styler = install_win32_window_styler(qapp, DARK_TOKENS)
+        assert styler is not None
+        dwm_calls.clear()
+        win.defer_sync = True
+        synced_deferred = sync_win32_theme(LIGHT_TOKENS)
+        assert not any(h == hwnd for h, _, _ in dwm_calls)
+        if sys.platform == "darwin":
+            assert synced_deferred == 0
+
+        win.defer_sync = False
+        synced_now = sync_win32_theme(LIGHT_TOKENS)
+        if sys.platform != "darwin":
+            assert synced_now >= 1
+            assert any(h == hwnd for h, _, _ in dwm_calls)
+    finally:
+        win.close()

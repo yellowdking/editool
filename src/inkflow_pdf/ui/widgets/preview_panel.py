@@ -556,6 +556,7 @@ class _MetricTile(QFrame):
 
         self._val_lbl = QLabel(value, self)
         self._val_lbl.setProperty("mono", True)
+        self._val_lbl.setProperty("metricVal", True)
         lay.addWidget(self._val_lbl)
 
         self._name_lbl = QLabel(label, self)
@@ -570,16 +571,19 @@ class _MetricTile(QFrame):
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         obj_name = self.objectName() or "ReportMetricTile"
-        self.setStyleSheet(
-            f"QFrame#{obj_name} {{"
-            f" background-color: {tokens.bg_elevated};"
-            f" border: 1px solid {tokens.border};"
-            f" border-radius: 8px;"
-            f"}}"
-        )
-        self._val_lbl.setStyleSheet(
-            f"color: {tokens.text_primary}; font-size: 14px; font-weight: 700;"
-        )
+        if obj_name == "ReportSkippedNonBodyTile":
+            self.setStyleSheet(
+                f"QFrame#{obj_name} {{"
+                f" background-color: {tokens.bg_elevated};"
+                f" border: 1px solid {tokens.border};"
+                f" border-radius: 8px;"
+                f"}}"
+            )
+        else:
+            if self.styleSheet():
+                self.setStyleSheet("")
+            _repolish(self)
+        _repolish(self._val_lbl)
 
 
 # ---------------------------------------------------------------------------
@@ -1879,6 +1883,7 @@ class PreviewPanel(QWidget):
         br_lay.addWidget(self._book_rec_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._book_rec_lbl = QLabel("检测到书籍版式", self._book_recommend_card)
+        self._book_rec_lbl.setObjectName("BookRecommendLabel")
         self._book_rec_lbl.setWordWrap(True)
         br_lay.addWidget(self._book_rec_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
@@ -3089,73 +3094,20 @@ class PreviewPanel(QWidget):
         for tile in self._metric_tiles:
             tile.apply_theme(t)
 
-        self._page_num_edit.setStyleSheet(
-            f"QLineEdit#PreviewPageInput {{"
-            f" background-color: {t.bg_input};"
-            f" color: {t.text_primary};"
-            f" border: 1px solid {t.border};"
-            f" border-radius: 6px;"
-            f" padding: 0px 4px;"
-            f" min-height: 0px;"
-            f" max-height: 26px;"
-            f"}}"
-            f"QLineEdit#PreviewPageInput:focus {{"
-            f" border: 1px solid {t.accent};"
-            f"}}"
-        )
+        _repolish(self._page_num_edit)
         self._canvas.apply_theme(t)
         self._btn_zone_edit.set_dot_color(t.accent)
         self._btn_zone_edit.setIcon(get_icon("crop", 13, t.accent if self._btn_zone_edit.isChecked() else t.text_secondary, theme=t))
-        self._btn_zone_edit.setStyleSheet(
-            f"QPushButton#ZoneEditToggleBtn {{"
-            f" background-color: transparent;"
-            f" color: {t.text_secondary};"
-            f" border: 1px solid transparent;"
-            f" border-radius: 6px;"
-            f" padding: 2px 7px;"
-            f" min-height: 18px;"
-            f" font-size: 12px;"
-            f"}}"
-            f"QPushButton#ZoneEditToggleBtn:hover {{"
-            f" background-color: {t.bg_hover};"
-            f" color: {t.text_primary};"
-            f"}}"
-            f"QPushButton#ZoneEditToggleBtn:checked {{"
-            f" background-color: {t.accent_soft};"
-            f" color: {t.accent};"
-            f" border: 1px solid {t.accent_border};"
-            f" font-weight: 600;"
-            f"}}"
-        )
-        self._zone_bar.setStyleSheet(
-            f"QFrame#PreviewZoneBar QPushButton {{"
-            f" background-color: transparent;"
-            f" color: {t.text_secondary};"
-            f" border: 1px solid {t.border};"
-            f" border-radius: 6px;"
-            f" padding: 2px 8px;"
-            f" min-height: 18px;"
-            f" font-size: 12px;"
-            f"}}"
-            f"QFrame#PreviewZoneBar QPushButton:hover {{"
-            f" background-color: {t.bg_hover};"
-            f" color: {t.text_primary};"
-            f"}}"
-            f"QFrame#PreviewZoneBar QPushButton:checked {{"
-            f" background-color: {t.accent_soft};"
-            f" color: {t.accent};"
-            f" border-color: {t.accent_border};"
-            f" font-weight: 600;"
-            f"}}"
-            f"QFrame#PreviewZoneBar QPushButton#ZoneResetBtn {{"
-            f" border-color: transparent;"
-            f"}}"
-            f"QFrame#PreviewZoneBar QPushButton#ZoneApplyAllBtn {{"
-            f" border-color: {t.border_strong};"
-            f" color: {t.text_primary};"
-            f" font-weight: 600;"
-            f"}}"
-        )
+        _repolish(self._btn_zone_edit)
+        _repolish(self._zone_bar)
+        for zbtn in (
+            self._btn_zone_header,
+            self._btn_zone_footer,
+            self._btn_zone_silhouette,
+            self._btn_zone_reset,
+            self._btn_zone_apply_all,
+        ):
+            _repolish(zbtn)
         if self._silhouette_pixmap is not None:
             self._silhouette_pixmap = None
             if self._zone_edit_mode and self._use_silhouette:
@@ -3169,9 +3121,7 @@ class PreviewPanel(QWidget):
         self._book_rec_icon.setPixmap(
             render_icon_pixmap("info", 15, t.badge_info_fg, stroke_width=1.75)
         )
-        self._book_rec_lbl.setStyleSheet(
-            f"color: {t.badge_info_fg}; font-size: 12px; font-weight: 500;"
-        )
+        _repolish(self._book_rec_lbl)
         _repolish(self._book_recommend_card)
 
         if self._item is not None and (self._item.report is not None or self._item.preflight is not None):

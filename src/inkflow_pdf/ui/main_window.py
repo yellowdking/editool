@@ -29,6 +29,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
+    QColor,
     QGuiApplication,
     QIcon,
     QKeySequence,
@@ -84,10 +85,20 @@ from inkflow_pdf.ui.icons import get_brand_icon, get_brand_pixmap, get_icon
 from inkflow_pdf.ui.pages.history_page import HistoryPage
 from inkflow_pdf.ui.pages.settings_page import SettingsPage
 from inkflow_pdf.ui.preview_service import PreviewService
-from inkflow_pdf.ui.theme import ThemeManager, resolve_theme_tokens
+from inkflow_pdf.ui.theme import (
+    ThemeManager,
+    build_stylesheet,
+    get_theme_manager,
+    resolve_theme_tokens,
+)
 from inkflow_pdf.ui.widgets.common import BannerWidget, Divider, IconButton, ToastNotification
 from inkflow_pdf.ui.widgets.drop_zone import collect_pdf_paths
-from inkflow_pdf.ui.win32_style import apply_native_titlebar_theme, apply_win32_window_theme
+from inkflow_pdf.ui.win32_style import (
+    DwmFrameState,
+    apply_native_titlebar_theme,
+    apply_win32_window_theme,
+    interpolate_native_titlebar_theme,
+)
 
 APP_NAME = "EdiTool"
 APP_SUBTITLE = "PDF 转 Word"
@@ -232,6 +243,13 @@ class PasswordUnlockDialog(QDialog):
 
         self._pw_edit.setFocus()
 
+        if not self.styleSheet():
+            mgr = get_theme_manager()
+            if mgr is not None and mgr.tokens == self._tokens:
+                self.setStyleSheet(mgr.stylesheet)
+            else:
+                self.setStyleSheet(build_stylesheet(self._tokens))
+
     def _on_toggle_echo(self, visible: bool) -> None:
         self._pw_edit.setEchoMode(
             QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
@@ -292,8 +310,18 @@ def _resolve_shell_window_icon(tokens: ThemeTokens) -> QIcon:
 # ---------------------------------------------------------------------------
 
 
+def _repolish(widget: QWidget) -> None:
+    st = widget.style()
+    if st is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+
+
 class _ThemeTransitionOverlay(QWidget):
     """Non-interactive snapshot overlay that fades out smoothly on theme changes."""
+
+    progress_changed = Signal(float)
+    transition_finished = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -304,11 +332,13 @@ class _ThemeTransitionOverlay(QWidget):
 
         self._snapshot: QPixmap = QPixmap()
         self._opacity: float = 0.0
+        self._pre_tint_color: QColor = QColor()
+        self._pre_tint_alpha: float = 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setStartValue(1.0)
         self._anim.setEndValue(0.0)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutSine)
         self._anim.valueChanged.connect(self._on_anim_value_changed)
         self._anim.finished.connect(self._on_anim_finished)
         self.hide()
@@ -321,34 +351,70 @@ class _ThemeTransitionOverlay(QWidget):
             self._opacity = max(0.0, min(1.0, float(value)))
         except (TypeError, ValueError):
             self._opacity = 0.0
+        self.progress_changed.emit(1.0 - self._opacity)
         self.update()
 
     def _on_anim_finished(self) -> None:
         self._opacity = 0.0
+        self._pre_tint_alpha = 0.0
+        self._pre_tint_color = QColor()
         self._snapshot = QPixmap()
         self.hide()
+        self.progress_changed.emit(1.0)
+        self.transition_finished.emit()
 
-    def start_fade(self, pixmap: QPixmap, duration_ms: int = 220) -> None:
+    def prepare_pre_swap(
+        self, pixmap: QPixmap, tint_hex: str, initial_progress: float = 0.05
+    ) -> None:
         if pixmap.isNull():
-            self.stop_immediately()
             return
         self._anim.stop()
         self._snapshot = pixmap
         self._opacity = 1.0
+        self._pre_tint_color = QColor(tint_hex)
+        self._pre_tint_alpha = max(0.0, min(0.25, float(initial_progress)))
         parent = self.parentWidget()
         if parent is not None:
             self.setGeometry(parent.rect())
         self.raise_()
         self.show()
-        self._anim.setStartValue(1.0)
+        self.progress_changed.emit(float(initial_progress))
+        self.repaint()
+
+    def start_fade(
+        self,
+        pixmap: QPixmap,
+        duration_ms: int = 240,
+        *,
+        start_opacity: float = 0.92,
+    ) -> None:
+        if pixmap.isNull():
+            self.stop_immediately()
+            return
+        self._anim.stop()
+        self._pre_tint_alpha = 0.0
+        self._pre_tint_color = QColor()
+        self._snapshot = pixmap
+        start_val = max(0.05, min(1.0, float(start_opacity)))
+        self._opacity = start_val
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        self.raise_()
+        self.show()
+        self._anim.setStartValue(start_val)
         self._anim.setEndValue(0.0)
         self._anim.setDuration(max(1, int(duration_ms)))
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutSine)
         self._anim.start()
-        self.update()
+        self.progress_changed.emit(1.0 - start_val)
+        self.repaint()
 
     def stop_immediately(self) -> None:
         self._anim.stop()
         self._opacity = 0.0
+        self._pre_tint_alpha = 0.0
+        self._pre_tint_color = QColor()
         self._snapshot = QPixmap()
         self.hide()
 
@@ -356,9 +422,20 @@ class _ThemeTransitionOverlay(QWidget):
         if self._snapshot.isNull() or self._opacity <= 0.001:
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.setOpacity(self._opacity)
-        painter.drawPixmap(self.rect(), self._snapshot)
+        dpr = self._snapshot.devicePixelRatio() or 1.0
+        snap_w = round(self._snapshot.width() / dpr)
+        snap_h = round(self._snapshot.height() / dpr)
+        if snap_w == self.width() and snap_h == self.height():
+            painter.drawPixmap(0, 0, self._snapshot)
+        else:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(self.rect(), self._snapshot)
+        if self._pre_tint_alpha > 0.001 and self._pre_tint_color.isValid():
+            tint = QColor(self._pre_tint_color)
+            tint.setAlphaF(self._pre_tint_alpha)
+            painter.setOpacity(1.0)
+            painter.fillRect(self.rect(), tint)
         painter.end()
 
 
@@ -440,13 +517,26 @@ class MainWindow(QMainWindow):
         self._theme_animations_enabled: bool = (
             QGuiApplication.platformName().lower() != "offscreen"
         )
-        self._theme_transition_duration_ms: int = 220
+        self._theme_transition_duration_ms: int = 240
+        self._is_preparing_theme_transition: bool = False
         self._pending_theme_snapshot: Optional[QPixmap] = None
         self._updates_suspended_for_theme: bool = False
+        self._deferred_qss_pages: set[str] = set()
+        self._deferred_theme_pages: set[str] = set()
+        self._last_managed_qss: str = ""
+        self._current_dwm_state: DwmFrameState = DwmFrameState.from_tokens(self._tokens)
+        self._dwm_anim_from: DwmFrameState = self._current_dwm_state
+        self._dwm_anim_to: DwmFrameState = self._current_dwm_state
+        self._deferred_page_timer = QTimer(self)
+        self._deferred_page_timer.setSingleShot(True)
+        self._deferred_page_timer.setInterval(35)
+        self._deferred_page_timer.timeout.connect(self._flush_next_deferred_page)
 
         self._setup_window(cfg)
         self._build_shell(workbench_page=workbench_page, probe_ocr_on_init=probe_ocr_on_init)
         self._transition_overlay = _ThemeTransitionOverlay(self.centralWidget())
+        self._transition_overlay.progress_changed.connect(self._on_theme_transition_progress)
+        self._transition_overlay.transition_finished.connect(self._on_theme_transition_finished)
         self._connect_signals()
         self._setup_shortcuts()
         self._setup_ipc_inbox_watcher()
@@ -508,6 +598,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         central = QWidget(self)
         central.setObjectName("MainShellCentral")
+        central.setAutoFillBackground(True)
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -905,9 +996,19 @@ class MainWindow(QMainWindow):
             return self._page_keys[idx]
         return "workbench"
 
+    def _page_widget(self, key: str) -> Optional[QWidget]:
+        if key == "workbench":
+            return self.workbench_page
+        if key == "history":
+            return self.history_page
+        if key == "settings":
+            return self.settings_page
+        return None
+
     def set_current_page(self, key: str) -> None:
         if key not in self._page_keys:
             return
+        self._flush_deferred_page(key)
         idx = self._page_keys.index(key)
         self._stack.setCurrentIndex(idx)
         btn = self._nav_buttons.get(key)
@@ -928,13 +1029,16 @@ class MainWindow(QMainWindow):
         self.settings_page.sync_theme_mode(self.theme_manager.mode)
 
     def set_theme_animation_enabled(
-        self, enabled: bool, *, duration_ms: int = 220
+        self, enabled: bool, *, duration_ms: int = 240
     ) -> None:
         self._theme_animations_enabled = bool(enabled)
         self._theme_transition_duration_ms = max(1, int(duration_ms))
-        if not self._theme_animations_enabled and hasattr(self, "_transition_overlay"):
-            self._transition_overlay.stop_immediately()
+        if not self._theme_animations_enabled:
+            self._is_preparing_theme_transition = False
+            if hasattr(self, "_transition_overlay"):
+                self._transition_overlay.stop_immediately()
             self._pending_theme_snapshot = None
+            self._flush_all_deferred_pages()
 
     def is_theme_transition_active(self) -> bool:
         return (
@@ -942,6 +1046,34 @@ class MainWindow(QMainWindow):
             and self._transition_overlay.isVisible()
             and self._transition_overlay.opacity() > 0.001
         )
+
+    def defers_native_titlebar_sync(self) -> bool:
+        return bool(
+            self._is_preparing_theme_transition or self.is_theme_transition_active()
+        )
+
+    def apply_managed_stylesheet(self, stylesheet: str) -> None:
+        self._last_managed_qss = stylesheet
+        if self.styleSheet():
+            self.setStyleSheet("")
+        self._nav_rail.setStyleSheet(stylesheet)
+        if self._is_preparing_theme_transition:
+            active_key = self.current_page_key()
+            for key in self._page_keys:
+                page = self._page_widget(key)
+                if page is None:
+                    continue
+                if key == active_key:
+                    page.setStyleSheet(stylesheet)
+                    self._deferred_qss_pages.discard(key)
+                else:
+                    self._deferred_qss_pages.add(key)
+        else:
+            self._deferred_qss_pages.clear()
+            for key in self._page_keys:
+                page = self._page_widget(key)
+                if page is not None:
+                    page.setStyleSheet(stylesheet)
 
     def _on_theme_about_to_change(self, new_tokens: ThemeTokens) -> None:
         if (
@@ -954,16 +1086,104 @@ class MainWindow(QMainWindow):
         central = self.centralWidget()
         if central is None:
             return
-        snap = central.grab()
+        self._deferred_page_timer.stop()
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        size = central.size()
+        snap = QPixmap(
+            max(1, round(size.width() * dpr)),
+            max(1, round(size.height() * dpr)),
+        )
+        snap.setDevicePixelRatio(dpr)
+        snap.fill(Qt.GlobalColor.transparent)
+        central.render(snap)
         self._transition_overlay.stop_immediately()
+        self._dwm_anim_from = self._current_dwm_state
+        self._dwm_anim_to = DwmFrameState.from_tokens(new_tokens)
+        self._is_preparing_theme_transition = True
         self._pending_theme_snapshot = snap
+        self._transition_overlay.prepare_pre_swap(
+            snap, new_tokens.bg_canvas, initial_progress=0.05
+        )
         central.setUpdatesEnabled(False)
         self._updates_suspended_for_theme = True
 
     def _on_settings_theme_changed(self, mode: ThemeMode) -> None:
         self.theme_manager.set_theme(mode)
 
+    def _apply_theme_to_page(self, key: str, tokens: ThemeTokens) -> None:
+        page = self._page_widget(key)
+        if page is None:
+            return
+        apply_fn = getattr(page, "apply_theme", None)
+        if callable(apply_fn):
+            if key == "workbench":
+                try:
+                    apply_fn(tokens)
+                except Exception:
+                    pass
+            else:
+                apply_fn(tokens)
+        if key == "settings":
+            scroll_host = getattr(self.settings_page, "_scroll_host", None)
+            if scroll_host is not None:
+                scroll_host.setAutoFillBackground(True)
+
+    def _flush_deferred_page(self, key: str) -> None:
+        if self._cleaned_up:
+            return
+        if key in self._deferred_qss_pages:
+            self._deferred_qss_pages.discard(key)
+            page = self._page_widget(key)
+            if page is not None and self._last_managed_qss:
+                if page.styleSheet() != self._last_managed_qss:
+                    page.setStyleSheet(self._last_managed_qss)
+        if key in self._deferred_theme_pages:
+            self._deferred_theme_pages.discard(key)
+            self._apply_theme_to_page(key, self._tokens)
+
+    def _flush_next_deferred_page(self) -> None:
+        if self._cleaned_up:
+            return
+        pending = [
+            k
+            for k in self._page_keys
+            if k in self._deferred_qss_pages or k in self._deferred_theme_pages
+        ]
+        if not pending:
+            return
+        self._flush_deferred_page(pending[0])
+        if any(
+            k in self._deferred_qss_pages or k in self._deferred_theme_pages
+            for k in self._page_keys
+        ):
+            self._deferred_page_timer.start(35)
+
+    def _flush_all_deferred_pages(self) -> None:
+        if hasattr(self, "_deferred_page_timer"):
+            self._deferred_page_timer.stop()
+        for key in self._page_keys:
+            self._flush_deferred_page(key)
+
+    def _on_theme_transition_progress(self, progress: float) -> None:
+        if self._cleaned_up:
+            return
+        self._current_dwm_state = interpolate_native_titlebar_theme(
+            self, self._dwm_anim_from, self._dwm_anim_to, progress
+        )
+
+    def _on_theme_transition_finished(self) -> None:
+        if self._cleaned_up:
+            return
+        if sys.platform == "win32":
+            apply_win32_window_theme(self, self._tokens, force=True)
+        else:
+            apply_native_titlebar_theme(self, self._tokens)
+        self._current_dwm_state = DwmFrameState.from_tokens(self._tokens)
+        if self._deferred_qss_pages or self._deferred_theme_pages:
+            self._deferred_page_timer.start(35)
+
     def _apply_theme(self, tokens: ThemeTokens) -> None:
+        was_preparing = self._is_preparing_theme_transition
         try:
             self._tokens = tokens
             self.setWindowIcon(_resolve_shell_window_icon(tokens))
@@ -980,19 +1200,32 @@ class MainWindow(QMainWindow):
             self._theme_toggle_btn.setIcon(get_icon(toggle_icon, 18, theme=tokens))
             self._theme_toggle_btn.setToolTip(toggle_tip)
 
-            if hasattr(self.workbench_page, "apply_theme"):
-                try:
-                    self.workbench_page.apply_theme(tokens)
-                except Exception:
-                    pass
-            self.history_page.apply_theme(tokens)
-            self.settings_page.apply_theme(tokens)
-            scroll_host = getattr(self.settings_page, "_scroll_host", None)
-            if scroll_host is not None:
-                scroll_host.setAutoFillBackground(True)
+            active_key = self.current_page_key()
+            if was_preparing:
+                self._deferred_theme_pages.discard(active_key)
+                self._apply_theme_to_page(active_key, tokens)
+                for key in self._page_keys:
+                    if key != active_key:
+                        self._deferred_theme_pages.add(key)
+                if active_key == "settings" and hasattr(self.settings_page, "_theme_segment"):
+                    finish_fn = getattr(
+                        self.settings_page._theme_segment,
+                        "finish_pill_animation_immediately",
+                        None,
+                    )
+                    if callable(finish_fn):
+                        finish_fn()
+            else:
+                self._deferred_theme_pages.clear()
+                for key in self._page_keys:
+                    self._apply_theme_to_page(key, tokens)
+
             self.toast.apply_theme(tokens)
-            apply_native_titlebar_theme(self, tokens)
+            if not was_preparing:
+                apply_native_titlebar_theme(self, tokens)
+                self._current_dwm_state = DwmFrameState.from_tokens(tokens)
         finally:
+            self._is_preparing_theme_transition = False
             if self._updates_suspended_for_theme:
                 self._updates_suspended_for_theme = False
                 central = self.centralWidget()
@@ -1007,7 +1240,9 @@ class MainWindow(QMainWindow):
                 and hasattr(self, "_transition_overlay")
             ):
                 self._transition_overlay.start_fade(
-                    snap, duration_ms=self._theme_transition_duration_ms
+                    snap,
+                    duration_ms=self._theme_transition_duration_ms,
+                    start_opacity=0.92,
                 )
 
     def _refresh_nav_styles(self) -> None:
@@ -1025,25 +1260,9 @@ class MainWindow(QMainWindow):
                     theme=t,
                 )
             )
-            if is_active:
-                btn.setStyleSheet(
-                    f"QToolButton {{"
-                    f" background-color: {t.accent_soft};"
-                    f" border: 1px solid {t.accent_border};"
-                    f" border-radius: 9px;"
-                    f"}}"
-                )
-            else:
-                btn.setStyleSheet(
-                    f"QToolButton {{"
-                    f" background-color: transparent;"
-                    f" border: 1px solid transparent;"
-                    f" border-radius: 9px;"
-                    f"}}"
-                    f"QToolButton:hover {{"
-                    f" background-color: {t.bg_hover};"
-                    f"}}"
-                )
+            if btn.styleSheet():
+                btn.setStyleSheet("")
+            _repolish(btn)
 
     # ------------------------------------------------------------------
     # Settings Sync
@@ -1654,7 +1873,9 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
-        apply_native_titlebar_theme(self, self._tokens)
+        if not self.defers_native_titlebar_sync():
+            apply_native_titlebar_theme(self, self._tokens)
+            self._current_dwm_state = DwmFrameState.from_tokens(self._tokens)
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1672,6 +1893,14 @@ class MainWindow(QMainWindow):
         self._cleaned_up = True
         self._batch_cancel_flag.set()
 
+        if hasattr(self, "_deferred_page_timer"):
+            try:
+                self._deferred_page_timer.stop()
+            except Exception:
+                pass
+        self._deferred_qss_pages.clear()
+        self._deferred_theme_pages.clear()
+        self._is_preparing_theme_transition = False
         if hasattr(self, "_transition_overlay"):
             try:
                 self._transition_overlay.stop_immediately()

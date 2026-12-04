@@ -223,6 +223,7 @@ class DropZoneWidget(QWidget):
 
         # Primary headline
         self._title_label = QLabel("拖入 PDF 或文件夹", self._card)
+        self._title_label.setObjectName("DropTitleLabel")
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title_label.setWordWrap(True)
         card_lay.addWidget(self._title_label)
@@ -285,26 +286,11 @@ class DropZoneWidget(QWidget):
 
     def _refresh_visuals(self) -> None:
         t = self._tokens
-        if self._drag_active:
-            well_bg = t.accent_soft
-            well_border = t.accent
-            icon_col = t.accent
-        else:
-            well_bg = t.bg_elevated
-            well_border = t.border
-            icon_col = t.text_primary
-
-        self._icon_well.setStyleSheet(
-            f"QFrame#DropIconWell {{"
-            f" background-color: {well_bg};"
-            f" border: 1px solid {well_border};"
-            f" border-radius: 16px;"
-            f"}}"
-        )
+        icon_col = t.accent if self._drag_active else t.text_primary
+        self._icon_well.setProperty("dragActive", self._drag_active)
+        _repolish(self._icon_well)
         self._icon_label.setPixmap(render_icon_pixmap("upload", 26, icon_col, stroke_width=1.7))
-        self._title_label.setStyleSheet(
-            f"color: {t.text_primary}; font-size: 18px; font-weight: 700;"
-        )
+        _repolish(self._title_label)
 
         self._btn_select_files.setIcon(get_icon("plus", 15, t.cta_fg, theme=t))
         self._btn_select_folder.setIcon(get_icon("folder-open", 15, t.text_primary, theme=t))

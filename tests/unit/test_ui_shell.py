@@ -1863,6 +1863,9 @@ def test_minimalist_copy_compliance_and_real_windows_zero_child_hwnd(
 def test_main_window_theme_transition_overlay_and_rapid_toggle(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from inkflow_pdf.ui import win32_style as ws
+    from inkflow_pdf.ui.theme import DARK_TOKENS, LIGHT_TOKENS
+
     monkeypatch.setenv("EDITOOL_DATA_DIR", str(tmp_path / "theme_anim_appdata"))
     cfg_mgr = ConfigManager(tmp_path / "config.json")
     hist_store = HistoryStore(tmp_path / "history.db")
@@ -1885,6 +1888,7 @@ def test_main_window_theme_transition_overlay_and_rapid_toggle(
     try:
         # 1. Default offscreen mode disables transition overlay so captures stay crisp
         assert win.is_theme_transition_active() is False
+        assert win.defers_native_titlebar_sync() is False
         win.toggle_theme()
         QCoreApplication.processEvents()
         assert theme_mgr.is_dark is True
@@ -1895,13 +1899,36 @@ def test_main_window_theme_transition_overlay_and_rapid_toggle(
         QCoreApplication.processEvents()
         assert theme_mgr.is_dark is False
         assert win.is_theme_transition_active() is False
+        assert win._current_dwm_state == ws.DwmFrameState.from_tokens(LIGHT_TOKENS)
 
-        # 2. Explicitly enabling animation triggers non-blocking overlay on toggle_theme()
+        # 2. Explicitly enabling animation triggers pre-swap tint, deferred titlebar sync,
+        #    synchronized DWM interpolation, and lazy hidden-page refresh.
+        defer_checks_during_sync: list[bool] = []
+        orig_sync_win32 = ws.sync_win32_theme
+
+        def _spy_sync_win32(theme: Any) -> int:
+            defer_checks_during_sync.append(win.defers_native_titlebar_sync())
+            return orig_sync_win32(theme)
+
+        monkeypatch.setattr(ws, "sync_win32_theme", _spy_sync_win32)
+
+        progress_events: list[tuple[float, float, ws.DwmFrameState]] = []
+        win._transition_overlay.progress_changed.connect(
+            lambda p: progress_events.append(
+                (float(p), win._transition_overlay.opacity(), win._current_dwm_state)
+            )
+        )
+
+        win.set_current_page("workbench")
         win.set_theme_animation_enabled(True, duration_ms=180)
         win.toggle_theme()
-        QCoreApplication.processEvents()
+
+        # Immediately after toggle_theme(): defer guard blocked early titlebar snap,
+        # overlay started fade from 0.92, and hidden pages are deferred.
+        assert defer_checks_during_sync == [True]
         assert theme_mgr.is_dark is True
         assert win.is_theme_transition_active() is True
+        assert win.defers_native_titlebar_sync() is True
         assert (
             win._transition_overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             is True
@@ -1911,27 +1938,67 @@ def test_main_window_theme_transition_overlay_and_rapid_toggle(
             is True
         )
         assert not win._transition_overlay._snapshot.isNull()
+        assert progress_events[0][0] == pytest.approx(0.05)
+        assert progress_events[0][1] == pytest.approx(1.0)
+        assert progress_events[1][0] == pytest.approx(0.08)
+        assert progress_events[1][1] == pytest.approx(0.92)
 
-        # Advance briefly mid-animation, then rapidly reverse theme without crashing
-        mid_deadline = time.monotonic() + 0.05
+        assert "workbench" not in win._deferred_qss_pages
+        assert "workbench" not in win._deferred_theme_pages
+        assert "history" in win._deferred_qss_pages and "history" in win._deferred_theme_pages
+        assert "settings" in win._deferred_qss_pages and "settings" in win._deferred_theme_pages
+        assert "#111216" in win.workbench_page.styleSheet()
+        assert "#FAFAFA" in win.history_page.styleSheet()
+
+        # Switching to a deferred page immediately flushes QSS + theme before showing
+        win.set_current_page("history")
+        assert "history" not in win._deferred_qss_pages
+        assert "history" not in win._deferred_theme_pages
+        assert "#111216" in win.history_page.styleSheet()
+        assert win.history_page._tokens.is_dark is True
+        win.set_current_page("workbench")
+
+        # Advance briefly mid-animation -> progress_changed tracks 1 - opacity monotonically
+        mid_deadline = time.monotonic() + 0.06
         while time.monotonic() < mid_deadline:
             QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 15)
             time.sleep(0.01)
 
+        fade_events = progress_events[1:]
+        assert len(fade_events) >= 2
+        for p, op, _state in fade_events:
+            assert p == pytest.approx(1.0 - op, abs=1e-5)
+        assert all(
+            fade_events[i][0] <= fade_events[i + 1][0] + 1e-6
+            for i in range(len(fade_events) - 1)
+        )
+        mid_dwm_state = win._current_dwm_state
+
+        # Rapidly reverse theme mid-animation -> continues smoothly from current _current_dwm_state
         win.toggle_theme()
         QCoreApplication.processEvents()
         assert theme_mgr.is_dark is False
         assert win.is_theme_transition_active() is True
+        assert win._dwm_anim_from == mid_dwm_state
+        assert win._dwm_anim_to == ws.DwmFrameState.from_tokens(LIGHT_TOKENS)
 
-        # Advance ~280ms and verify overlay auto-hides and frees snapshot
+        # Advance ~280ms and verify overlay auto-hides, frees snapshot, and flushes deferred pages
         fade_deadline = time.monotonic() + 0.28
         while time.monotonic() < fade_deadline:
             QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
             time.sleep(0.015)
-        assert _process_until(lambda: not win.is_theme_transition_active(), timeout_sec=0.6)
+        assert _process_until(lambda: not win.is_theme_transition_active(), timeout_sec=0.8)
+        assert _process_until(
+            lambda: not win._deferred_qss_pages and not win._deferred_theme_pages,
+            timeout_sec=0.8,
+        )
         assert win._transition_overlay.isVisible() is False
         assert win._transition_overlay.opacity() <= 0.001
         assert win._transition_overlay._snapshot.isNull()
+        assert win.defers_native_titlebar_sync() is False
+        assert win._current_dwm_state == ws.DwmFrameState.from_tokens(LIGHT_TOKENS)
+        assert win.settings_page._tokens.is_dark is False
+        assert "#FAFAFA" in win.settings_page.styleSheet()
 
         # 3. Switching via SettingsPage segmented control also activates transition overlay
         win.set_current_page("settings")
@@ -1944,9 +2011,12 @@ def test_main_window_theme_transition_overlay_and_rapid_toggle(
             lambda: (
                 not win.is_theme_transition_active()
                 and not win._transition_overlay.isVisible()
+                and not win._deferred_qss_pages
+                and not win._deferred_theme_pages
             ),
             timeout_sec=0.8,
         )
         assert win._transition_overlay._snapshot.isNull()
+        assert win._current_dwm_state == ws.DwmFrameState.from_tokens(DARK_TOKENS)
     finally:
         win.close()

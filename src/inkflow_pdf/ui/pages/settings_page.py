@@ -55,6 +55,7 @@ from inkflow_pdf.ui.widgets.common import (
     PageHeaderBar,
     SegmentedControl,
     StatusBadge,
+    _repolish,
 )
 
 APP_NAME = "EdiTool"
@@ -1186,13 +1187,7 @@ class SettingsPage(QWidget):
             f'style="color: {t.accent}; text-decoration: none;">'
             f"{OCR_HUB_REPO_URL}</a>"
         )
-        self._ocr_guide_cmd_frame.setStyleSheet(
-            f"QFrame#OcrHubCmdFrame {{"
-            f" background-color: {t.bg_surface};"
-            f" border: 1px solid {t.border};"
-            f" border-radius: 6px;"
-            f" }}"
-        )
+        _repolish(self._ocr_guide_cmd_frame)
         icon_name = "check" if self._ocr_copy_cmd_btn.text() == "已复制" else "copy"
         self._ocr_copy_cmd_btn.setIcon(get_icon(icon_name, 13, theme=t))
 
@@ -1372,8 +1367,8 @@ class SettingsPage(QWidget):
         if self._loading:
             return
         mode = ThemeMode.from_value(key)
-        self._save_from_controls()
         self.theme_mode_changed.emit(mode)
+        self._save_from_controls()
 
     def _on_output_mode_changed(self, key: str) -> None:
         self._sync_output_dir_enabled(key == "custom")

@@ -1057,6 +1057,255 @@ QStatusBar {{
     font-size: 12px;
 }}
 
+/* ===== Navigation Rail & Hot-Path Controls ===== */
+QToolButton[navRail="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 9px;
+}}
+
+QToolButton[navRail="true"]:hover {{
+    background-color: {t.bg_hover};
+}}
+
+QToolButton[navRail="true"]:checked {{
+    background-color: {t.accent_soft};
+    border: 1px solid {t.accent_border};
+}}
+
+QFrame#OcrHubCmdFrame {{
+    background-color: {t.bg_elevated};
+    border: 1px solid {t.border};
+    border-radius: 7px;
+}}
+
+QFrame[modeCard="true"] {{
+    background-color: {t.bg_surface};
+    border: 1px solid {t.border};
+    border-radius: 9px;
+}}
+
+QFrame[modeCard="true"]:hover {{
+    border-color: {t.border_strong};
+}}
+
+QFrame[modeCard="true"][selected="true"] {{
+    background-color: {t.accent_soft};
+    border: 1.5px solid {t.accent};
+}}
+
+QFrame[modeCard="true"][selected="true"]:hover {{
+    border-color: {t.accent};
+}}
+
+QFrame#ModeCardIconWell {{
+    background-color: {t.bg_elevated};
+    border: 1px solid {t.border};
+    border-radius: 7px;
+}}
+
+QFrame#ModeCardIconWell[selected="true"] {{
+    background-color: {t.bg_surface};
+    border: 1px solid {t.accent_border};
+    border-radius: 7px;
+}}
+
+QPushButton[presetPill="true"] {{
+    background-color: {t.bg_surface};
+    color: {t.text_primary};
+    border: 1px solid {t.border};
+    border-radius: 8px;
+    font-weight: 500;
+    padding: 5px 10px;
+}}
+
+QPushButton[presetPill="true"]:hover {{
+    background-color: {t.bg_hover};
+    border-color: {t.border_strong};
+}}
+
+QPushButton[presetPill="true"]:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent};
+    border: 1.5px solid {t.accent};
+    font-weight: 600;
+}}
+
+QCheckBox#BodyOnlyCheckBox {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {t.text_primary};
+    spacing: 6px;
+}}
+
+QCheckBox#BodyOnlyKeepTocCheckBox {{
+    font-size: 12px;
+    color: {t.text_secondary};
+    spacing: 6px;
+}}
+
+QCheckBox#BodyOnlyKeepTocCheckBox:disabled {{
+    color: {t.btn_disabled_fg};
+}}
+
+QFrame#BodyOnlySubRow {{
+    background: transparent;
+    border: none;
+    border-left: 2px solid {t.accent_border};
+    margin-left: 7px;
+}}
+
+QLineEdit#PreviewPageInput {{
+    background-color: {t.bg_input};
+    color: {t.text_primary};
+    border: 1px solid {t.border};
+    border-radius: 6px;
+    padding: 0px 4px;
+    min-height: 0px;
+    max-height: 26px;
+}}
+
+QLineEdit#PreviewPageInput:focus {{
+    border: 1px solid {t.accent};
+}}
+
+QPushButton#ZoneEditToggleBtn {{
+    background-color: transparent;
+    color: {t.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 7px;
+    min-height: 18px;
+    font-size: 12px;
+}}
+
+QPushButton#ZoneEditToggleBtn:hover {{
+    background-color: {t.bg_hover};
+    color: {t.text_primary};
+}}
+
+QPushButton#ZoneEditToggleBtn:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent};
+    border: 1px solid {t.accent_border};
+    font-weight: 600;
+}}
+
+QFrame#PreviewZoneBar QPushButton {{
+    background-color: transparent;
+    color: {t.text_secondary};
+    border: 1px solid {t.border};
+    border-radius: 6px;
+    padding: 2px 8px;
+    min-height: 18px;
+    font-size: 12px;
+}}
+
+QFrame#PreviewZoneBar QPushButton:hover {{
+    background-color: {t.bg_hover};
+    color: {t.text_primary};
+}}
+
+QFrame#PreviewZoneBar QPushButton:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent};
+    border-color: {t.accent_border};
+    font-weight: 600;
+}}
+
+QFrame#PreviewZoneBar QPushButton#ZoneResetBtn {{
+    border-color: transparent;
+}}
+
+QFrame#PreviewZoneBar QPushButton#ZoneApplyAllBtn {{
+    border-color: {t.border_strong};
+    color: {t.text_primary};
+    font-weight: 600;
+}}
+
+QLabel#BookRecommendLabel {{
+    color: {t.badge_info_fg};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QFrame#ReportMetricTile {{
+    background-color: {t.bg_elevated};
+    border: 1px solid {t.border_subtle};
+    border-radius: 8px;
+}}
+
+QLabel[metricVal="true"] {{
+    color: {t.text_primary};
+    font-size: 15px;
+    font-weight: 700;
+}}
+
+QFrame#RangeInputBox {{
+    background-color: {t.bg_input};
+    border: 1px solid {t.border};
+    border-radius: 7px;
+}}
+
+QFrame#RangeInputBox[focused="true"] {{
+    border: 1px solid {t.accent};
+}}
+
+QFrame#RangeInputBox[invalid="true"] {{
+    border: 1.5px solid {t.badge_err_fg};
+}}
+
+QFrame#RangeInputBox[disabled="true"] {{
+    background-color: {t.bg_elevated};
+    border: 1px solid {t.border_subtle};
+}}
+
+QLineEdit#PerFilePageRangeEdit {{
+    background: transparent;
+    border: none;
+    padding: 0px;
+    margin: 0px;
+    min-height: 0px;
+    color: {t.text_primary};
+}}
+
+QLineEdit#PerFilePageRangeEdit:disabled {{
+    color: {t.btn_disabled_fg};
+}}
+
+QToolButton#ClearRangeBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 0px;
+    min-width: 20px;
+    min-height: 20px;
+    max-width: 20px;
+    max-height: 20px;
+}}
+
+QToolButton#ClearRangeBtn:hover {{
+    background-color: {t.bg_hover};
+}}
+
+QFrame#DropIconWell {{
+    background-color: {t.bg_elevated};
+    border: 1px solid {t.border};
+    border-radius: 16px;
+}}
+
+QFrame#DropIconWell[dragActive="true"] {{
+    background-color: {t.accent_soft};
+    border: 1px solid {t.accent};
+    border-radius: 16px;
+}}
+
+QLabel#DropTitleLabel {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {t.text_primary};
+}}
+
 QToolTip {{
     background-color: {t.bg_surface};
     color: {t.text_primary};
@@ -1113,6 +1362,14 @@ def _apply_app_palette(app: QApplication, tokens: ThemeTokens) -> None:
 
 
 _ACTIVE_THEME_MANAGER: Optional["ThemeManager"] = None
+
+
+def _apply_stylesheet_to_managed_window(window: QWidget, stylesheet: str) -> None:
+    apply_fn = getattr(window, "apply_managed_stylesheet", None)
+    if callable(apply_fn):
+        apply_fn(stylesheet)
+    else:
+        window.setStyleSheet(stylesheet)
 
 
 class ThemeManager(QObject):
@@ -1198,7 +1455,7 @@ class ThemeManager(QObject):
             if target.styleSheet():
                 target.setStyleSheet("")
             _apply_app_palette(target, self._tokens)
-        window.setStyleSheet(self._stylesheet)
+        _apply_stylesheet_to_managed_window(window, self._stylesheet)
 
     def unregister_window(self, window: QWidget) -> None:
         """Unregister a previously registered top-level window."""
@@ -1234,7 +1491,7 @@ class ThemeManager(QObject):
             if target.styleSheet():
                 target.setStyleSheet("")
             for w in windows:
-                w.setStyleSheet(self._stylesheet)
+                _apply_stylesheet_to_managed_window(w, self._stylesheet)
         else:
             target.setStyleSheet(self._stylesheet)
 
@@ -1276,7 +1533,7 @@ class ThemeManager(QObject):
             if target is not None and target.styleSheet():
                 target.setStyleSheet("")
             for w in windows:
-                w.setStyleSheet(self._stylesheet)
+                _apply_stylesheet_to_managed_window(w, self._stylesheet)
         elif target is not None:
             target.setStyleSheet(self._stylesheet)
 

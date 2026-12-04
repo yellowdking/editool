@@ -111,6 +111,8 @@ class _ModeOptionCard(QFrame):
         self._tokens = theme
         self._selected = False
         self.setObjectName(f"ModeCard_{mode.value}")
+        self.setProperty("modeCard", True)
+        self.setProperty("selected", False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -120,6 +122,7 @@ class _ModeOptionCard(QFrame):
 
         self._icon_well = QFrame(self)
         self._icon_well.setObjectName("ModeCardIconWell")
+        self._icon_well.setProperty("selected", False)
         self._icon_well.setFixedSize(32, 32)
         wl = QVBoxLayout(self._icon_well)
         wl.setContentsMargins(0, 0, 0, 0)
@@ -187,38 +190,11 @@ class _ModeOptionCard(QFrame):
 
     def _refresh_visuals(self) -> None:
         t = self._tokens
-        if self._selected:
-            bg = t.accent_soft
-            bd = t.accent
-            bd_w = "1.5px"
-            well_bg = t.bg_surface
-            well_bd = t.accent_border
-            ic_col = t.accent
-        else:
-            bg = t.bg_surface
-            bd = t.border
-            bd_w = "1px"
-            well_bg = t.bg_elevated
-            well_bd = t.border
-            ic_col = t.icon_default
-
-        self.setStyleSheet(
-            f"QFrame#{self.objectName()} {{"
-            f" background-color: {bg};"
-            f" border: {bd_w} solid {bd};"
-            f" border-radius: 10px;"
-            f"}}"
-            f"QFrame#{self.objectName()}:hover {{"
-            f" border-color: {t.accent if self._selected else t.border_strong};"
-            f"}}"
-        )
-        self._icon_well.setStyleSheet(
-            f"QFrame#ModeCardIconWell {{"
-            f" background-color: {well_bg};"
-            f" border: 1px solid {well_bd};"
-            f" border-radius: 8px;"
-            f"}}"
-        )
+        ic_col = t.accent if self._selected else t.icon_default
+        self.setProperty("selected", self._selected)
+        self._icon_well.setProperty("selected", self._selected)
+        _repolish(self)
+        _repolish(self._icon_well)
         self._icon_lbl.setPixmap(render_icon_pixmap(self._icon_name, 17, ic_col, stroke_width=1.65))
         self._title_lbl.setStyleSheet(
             f"color: {t.text_primary}; font-size: 13px; font-weight: 600;"
@@ -395,6 +371,7 @@ class ConfigPanel(QWidget):
         for idx, (pid, label, icon_name) in enumerate(_PRESET_UI_META):
             btn = QPushButton(label, self._content)
             btn.setObjectName(f"PresetPill_{pid.value}")
+            btn.setProperty("presetPill", True)
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setMinimumHeight(34)
@@ -1009,34 +986,8 @@ class ConfigPanel(QWidget):
         for pid, _label, icon_name in _PRESET_UI_META:
             btn = self._preset_buttons[pid]
             checked = btn.isChecked()
-            if checked:
-                btn.setStyleSheet(
-                    f"QPushButton#{btn.objectName()} {{"
-                    f" background-color: {t.accent_soft};"
-                    f" color: {t.accent};"
-                    f" border: 1.5px solid {t.accent};"
-                    f" border-radius: 8px;"
-                    f" font-weight: 600;"
-                    f" padding: 5px 10px;"
-                    f"}}"
-                )
-                btn.setIcon(get_icon(icon_name, 14, t.accent, theme=t))
-            else:
-                btn.setStyleSheet(
-                    f"QPushButton#{btn.objectName()} {{"
-                    f" background-color: {t.bg_surface};"
-                    f" color: {t.text_primary};"
-                    f" border: 1px solid {t.border};"
-                    f" border-radius: 8px;"
-                    f" font-weight: 500;"
-                    f" padding: 5px 10px;"
-                    f"}}"
-                    f"QPushButton#{btn.objectName()}:hover {{"
-                    f" background-color: {t.bg_hover};"
-                    f" border-color: {t.border_strong};"
-                    f"}}"
-                )
-                btn.setIcon(get_icon(icon_name, 14, t.icon_default, theme=t))
+            btn.setIcon(get_icon(icon_name, 14, t.accent if checked else t.icon_default, theme=t))
+            _repolish(btn)
 
     def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
         self._tokens = _current_tokens(theme)
@@ -1050,21 +1001,9 @@ class ConfigPanel(QWidget):
         self._btn_browse_dir.setIcon(
             get_icon("folder-open", 13, t.icon_default, theme=t)
         )
-        self._chk_body_only.setStyleSheet(
-            f"QCheckBox#BodyOnlyCheckBox {{ font-size: 12px; font-weight: 600; color: {t.text_primary}; spacing: 6px; }}"
-        )
-        self._chk_body_only_keep_toc.setStyleSheet(
-            f"QCheckBox#BodyOnlyKeepTocCheckBox {{ font-size: 12px; color: {t.text_secondary}; spacing: 6px; }}"
-            f"QCheckBox#BodyOnlyKeepTocCheckBox:disabled {{ color: {t.btn_disabled_fg}; }}"
-        )
-        self._body_only_sub_row.setStyleSheet(
-            f"QFrame#BodyOnlySubRow {{"
-            f" background: transparent;"
-            f" border: none;"
-            f" border-left: 2px solid {t.accent_border};"
-            f" margin-left: 7px;"
-            f"}}"
-        )
+        _repolish(self._chk_body_only)
+        _repolish(self._chk_body_only_keep_toc)
+        _repolish(self._body_only_sub_row)
         self._refresh_cta()
         _repolish(self._book_filter_card)
         _repolish(self._output_card)

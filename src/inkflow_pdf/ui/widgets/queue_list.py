@@ -1746,50 +1746,13 @@ class SelectedItemQuickBar(QFrame):
         self._btn_clear_range.setVisible(has_text and self._range_edit.isEnabled())
 
     def _apply_range_border(self, valid: bool) -> None:
-        t = self._tokens
         enabled = self._range_edit.isEnabled()
-        bg = t.bg_input if enabled else t.bg_elevated
-        if not valid:
-            border_css = f"1.5px solid {t.badge_err_fg}"
-        elif self._range_focused and enabled:
-            border_css = f"1px solid {t.accent}"
-        elif not enabled:
-            border_css = f"1px solid {t.border_subtle}"
-        else:
-            border_css = f"1px solid {t.border}"
-
-        self._range_box.setStyleSheet(
-            f"QFrame#RangeInputBox {{"
-            f" background-color: {bg};"
-            f" border: {border_css};"
-            f" border-radius: 7px;"
-            f"}}"
-        )
-        self._range_edit.setStyleSheet(
-            f"QLineEdit#PerFilePageRangeEdit {{"
-            f" background: transparent;"
-            f" border: none;"
-            f" padding: 0px;"
-            f" margin: 0px;"
-            f" min-height: 0px;"
-            f" color: {t.text_primary if enabled else t.btn_disabled_fg};"
-            f"}}"
-        )
-        self._btn_clear_range.setStyleSheet(
-            f"QToolButton#ClearRangeBtn {{"
-            f" background: transparent;"
-            f" border: none;"
-            f" border-radius: 4px;"
-            f" padding: 0px;"
-            f" min-width: 20px;"
-            f" min-height: 20px;"
-            f" max-width: 20px;"
-            f" max-height: 20px;"
-            f"}}"
-            f"QToolButton#ClearRangeBtn:hover {{"
-            f" background-color: {t.bg_hover};"
-            f"}}"
-        )
+        self._range_box.setProperty("invalid", not valid)
+        self._range_box.setProperty("focused", bool(self._range_focused and enabled))
+        self._range_box.setProperty("disabled", not enabled)
+        _repolish(self._range_box)
+        _repolish(self._range_edit)
+        _repolish(self._btn_clear_range)
 
     def _on_range_text_changed(self, text: str) -> None:
         self._sync_clear_action()

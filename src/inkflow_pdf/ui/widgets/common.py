@@ -397,6 +397,15 @@ class SegmentedControl(QFrame):
             self._pill_rect = self._checked_button_rect()
             self.update()
 
+    def finish_pill_animation_immediately(self) -> None:
+        """Stop any active pill animation and snap immediately to the checked button."""
+        if self._pill_anim.state() == QAbstractAnimation.State.Running:
+            self._pill_anim.stop()
+        if self._layout is not None:
+            self._layout.activate()
+        self._pill_rect = self._checked_button_rect()
+        self.update()
+
     def pill_rect(self) -> QRectF:
         return QRectF(self._pill_rect)
 
