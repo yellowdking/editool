@@ -1,0 +1,11 @@
+{
+  "pyproject.toml": "298ea892a1cc9549d19e9db8815a291d0a8d1cd1f44e976477c039740500fe74",
+  "src/inkflow_pdf/__init__.py": "c07465c696f7c9f707d06b4d0c9eecb0e45c4b3a61bc14108fa91d1ee3acadfc",
+  "src/inkflow_pdf/ipc/protocol.py": "75febe03aef4d681a7f3299db8448f54489684bfd3f9664aabd77a226241da59",
+  "src/inkflow_pdf/ui/capture_harness.py": "63b8ad9be1ca12ac02ff6f97c39ade8de72539baf2e4fd8743ab3db10ac77b3b",
+  "packaging/inkflow.spec": "da50aa9d99e6296329813458f8bc3af7625372de0e814528a3a843adea295697",
+  "packaging/build.ps1": "e3ea7930a23612542f61dc603c699bc6462db126b77e9fa39fce2e55049bd970",
+  "README.md": "dd41e080929abf242c8003e9a20eb05b45fadbd61e75860afe2c888cec374430",
+  "tests/unit/test_core_ipc.py": "a50574e228f83c8f91ea5915ed12ae9ca4217d76a385325e41f5332f2125fd4b",
+  "tests/e2e/test_packaging_verify.py": "e56f3c3489c5b961e4b7c8bd11d7a312b87c72b35c5b5d3faf3aee50961ed9b2"
+}
