@@ -574,6 +574,7 @@ class WorkbenchPage(QWidget):
         self._quick_bar.page_range_changed.connect(self._on_quickbar_page_range_changed)
         self._quick_bar.unlock_submitted.connect(self._on_quickbar_unlock_submitted)
         self._quick_bar.preview_requested.connect(self._open_preview_for_item)
+        self._quick_bar.exit_preview_requested.connect(lambda: self.set_right_tab("config"))
         qh_lay.addWidget(self._quick_bar)
 
         self._left_stack.addWidget(self._queue_host)  # index 1
@@ -647,6 +648,7 @@ class WorkbenchPage(QWidget):
         self._preview_panel.toast_requested.connect(self._emit_toast)
         self._preview_panel.zones_changed.connect(self._on_item_zones_changed)
         self._preview_panel.apply_zones_to_all_requested.connect(self._on_apply_zones_to_all_requested)
+        self._preview_panel.exit_preview_requested.connect(lambda: self.set_right_tab("config"))
         self._right_stack.addWidget(self._preview_panel)  # index 1
 
         right_lay.addWidget(self._right_stack, 1)
@@ -1370,6 +1372,19 @@ class WorkbenchPage(QWidget):
         if self._is_batch_running:
             self._on_stop_clicked()
 
+    def handle_escape(self) -> bool:
+        """Handle Esc hierarchically: stop conversion -> exit zone edit -> exit preview."""
+        if self._is_batch_running:
+            self._on_stop_clicked()
+            return True
+        if self.current_right_tab() == "preview":
+            if self._preview_panel.is_zone_edit_mode():
+                self._preview_panel.set_zone_edit_mode(False)
+                return True
+            self.set_right_tab("config")
+            return True
+        return False
+
     def set_after_convert_action(self, action: str) -> None:
         """Synchronize after-convert automation action from SettingsPage / MainWindow."""
         self._config_panel.set_after_convert_action(action, emit=False)
@@ -1443,6 +1458,8 @@ class WorkbenchPage(QWidget):
     def _on_right_tab_changed(self, key: str) -> None:
         is_preview = key == "preview"
         self._right_stack.setCurrentIndex(1 if is_preview else 0)
+        self._quick_bar.set_preview_active(is_preview)
+        self._queue_view.set_preview_active(is_preview)
         total_w = self._splitter.width()
         if total_w > 780:
             cur_sizes = self._splitter.sizes()
@@ -1623,7 +1640,14 @@ class WorkbenchPage(QWidget):
             return
 
         if action == "preview":
-            self._open_preview_for_item(item_id)
+            if (
+                self.current_right_tab() == "preview"
+                and self._preview_panel.current_subtab == "pages"
+                and self._queue_view.selected_item_id() == item_id
+            ):
+                self.set_right_tab("config")
+            else:
+                self._open_preview_for_item(item_id)
             return
 
         if action == "edit_zones":

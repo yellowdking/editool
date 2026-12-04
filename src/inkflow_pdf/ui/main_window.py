@@ -864,7 +864,7 @@ class MainWindow(QMainWindow):
             ("add_folder", "Ctrl+Shift+O", self.trigger_add_folder),
             ("start_return", "Ctrl+Return", self.trigger_start_conversion),
             ("start_enter", "Ctrl+Enter", self.trigger_start_conversion),
-            ("stop_escape", "Esc", self.trigger_stop_conversion),
+            ("stop_escape", "Esc", self._on_escape_shortcut),
             ("history_search", "Ctrl+F", self.trigger_focus_search),
         ]
         for name, seq, callback in defs:
@@ -981,6 +981,15 @@ class MainWindow(QMainWindow):
             fn()
         if not self._batch_cancel_flag.is_set():
             self._on_cancel_requested("")
+
+    def _on_escape_shortcut(self) -> None:
+        if self._is_converting:
+            self.trigger_stop_conversion()
+            return
+        if self.current_page_key() == "workbench":
+            fn = getattr(self.workbench_page, "handle_escape", None)
+            if callable(fn):
+                fn()
 
     def trigger_focus_search(self) -> None:
         if self.current_page_key() == "history":

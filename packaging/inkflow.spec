@@ -30,7 +30,7 @@ from PyInstaller.utils.hooks import (
 
 IS_WIN = _sys.platform == "win32"
 IS_MACOS = _sys.platform == "darwin"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 SRC_DIR = REPO_ROOT / "src"

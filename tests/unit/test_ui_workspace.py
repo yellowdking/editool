@@ -1982,3 +1982,171 @@ def test_v15_zone_edit_dual_theme_zero_clipping_1200x760_and_960x640(
     finally:
         win.close()
         win.cleanup()
+
+
+def test_v201_quickbar_all_pages_click_and_exit_preview_flows(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    import pymupdf
+    from PIL import Image, ImageDraw
+    from inkflow_pdf.core.config import ConfigManager
+    from inkflow_pdf.core.history import HistoryStore
+    from inkflow_pdf.engine.preprocessor import suggest_recognition_zones
+
+    # 1) Verify scanned PDF with a tiny corner stamp does NOT collapse suggested body zone
+    scan_pdf = tmp_path / "scan_with_stamp.pdf"
+    doc = pymupdf.open()
+    for pno in range(6):
+        pg = doc.new_page(width=595, height=842)
+        img = Image.new("L", (595, 842), 250)
+        dr = ImageDraw.Draw(img)
+        for row_y in range(110, 720, 26):
+            dr.rectangle([70, row_y, 520, row_y + 10], fill=30)
+        import io
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        pg.insert_image(pg.rect, stream=buf.getvalue())
+        pg.insert_text((552, 825), f"Z-{pno + 1}", fontsize=7)
+    doc.save(str(scan_pdf))
+    doc.close()
+
+    suggested = suggest_recognition_zones(scan_pdf)
+    assert (suggested.body.x1 - suggested.body.x0) > 0.55
+    assert (suggested.body.y1 - suggested.body.y0) > 0.55
+    assert suggested.body.x0 < 0.25 and suggested.body.y0 < 0.25
+
+    # 2) Verify QuickBar "全部 N 页" clickable pill & all 4 "退出预览" exit paths
+    pdf2 = _create_pdf(tmp_path / "second_doc.pdf", num_pages=4)
+    cfg_mgr = ConfigManager(tmp_path / "cfg_v201.json")
+    hist_store = HistoryStore(tmp_path / "hist_v201.db")
+    theme_mgr = ThemeManager(mode=ThemeMode.DARK, app=qapp)
+    theme_mgr.apply_to_app(qapp)
+    svc = PreviewService()
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        history_store=hist_store,
+        theme_manager=theme_mgr,
+        preview_service=svc,
+        probe_ocr_on_init=False,
+        persist_geometry=False,
+    )
+    try:
+        win.show()
+        win.resize(1200, 760)
+        wb = win.workbench_page
+        qb = wb.quick_bar
+        pp = wb.preview_panel
+
+        ids = wb.add_files([str(scan_pdf), str(pdf2)])
+        wb.update_item_preflight(
+            ids[0], FilePreflight(file_path=str(scan_pdf), page_count=6, doc_kind=DocKind.SCANNED)
+        )
+        wb.update_item_preflight(
+            ids[1], FilePreflight(file_path=str(pdf2), page_count=4, doc_kind=DocKind.NATIVE)
+        )
+        _pump(25)
+
+        # Badge uses active "info" tone (not muted gray "neutral") and pointing-hand cursor
+        assert qb._range_badge.text() == "全部 6 页"
+        assert qb._range_badge.tone == "info"
+        assert qb._range_badge.is_clickable() is True
+        assert qb._range_badge.cursor().shape() == Qt.CursorShape.PointingHandCursor
+        assert qb._btn_preview.text() == "选页预览"
+        assert wb.current_right_tab() == "config"
+
+        # Clicking "全部 6 页" from config opens page preview & flips button to "退出预览"
+        QTest.mouseClick(qb._range_badge, Qt.MouseButton.LeftButton)
+        _pump(20)
+        assert wb.current_right_tab() == "preview"
+        assert qb.is_preview_active() is True
+        assert qb._btn_preview.text() == "退出预览"
+        assert pp.exit_preview_button.isVisible() is True
+
+        # Exit path 1: PreviewPanel top-right "退出预览" button
+        QTest.mouseClick(pp.exit_preview_button, Qt.MouseButton.LeftButton)
+        _pump(20)
+        assert wb.current_right_tab() == "config"
+        assert qb._btn_preview.text() == "选页预览"
+
+        # Enter via QuickBar "选页预览", then Exit path 2: click QuickBar "退出预览" again
+        QTest.mouseClick(qb._btn_preview, Qt.MouseButton.LeftButton)
+        _pump(20)
+        assert wb.current_right_tab() == "preview"
+        assert qb._btn_preview.text() == "退出预览"
+        QTest.mouseClick(qb._btn_preview, Qt.MouseButton.LeftButton)
+        _pump(20)
+        assert wb.current_right_tab() == "config"
+
+        # Partial range -> clicking badge resets back to "全部 6 页" without leaving current tab
+        qb.page_range_edit.setText("2-4")
+        _pump(15)
+        assert qb._range_badge.text() == "已选 3/6 页"
+        QTest.mouseClick(qb._range_badge, Qt.MouseButton.LeftButton)
+        _pump(15)
+        item0 = wb.get_item(ids[0])
+        assert item0 is not None
+        assert item0.page_range == ""
+        assert item0.selected_pages == [1, 2, 3, 4, 5, 6]
+        assert qb._range_badge.text() == "全部 6 页"
+
+        # Explicit 0-page selection -> clicking badge also restores all 6 pages
+        wb.set_right_tab("preview")
+        pp._on_clear_selection()
+        _pump(15)
+        assert qb._range_badge.text() == "0/6 页"
+        assert qb._range_badge.tone == "warn"
+        QTest.mouseClick(qb._range_badge, Qt.MouseButton.LeftButton)
+        _pump(15)
+        assert item0.explicit_empty_pages is False
+        assert item0.selected_pages == [1, 2, 3, 4, 5, 6]
+        assert pp.thumb_model.checked_pages_sorted() == [1, 2, 3, 4, 5, 6]
+        assert qb._range_badge.text() == "全部 6 页"
+
+        # Exit path 3: Queue card "preview" action on already-selected item toggles back to config,
+        # while triggering on second item switches preview target
+        wb._on_queue_action(ids[1], "preview")
+        _pump(15)
+        assert wb.current_right_tab() == "preview"
+        assert wb.queue_view.selected_item_id() == ids[1]
+        wb._on_queue_action(ids[1], "preview")
+        _pump(15)
+        assert wb.current_right_tab() == "config"
+
+        # Exit path 4: Esc exits zone-edit first, then exits preview back to config
+        wb._open_zones_for_item(ids[0])
+        _pump(20)
+        assert wb.current_right_tab() == "preview"
+        assert pp.is_zone_edit_mode() is True
+        win._on_escape_shortcut()
+        _pump(15)
+        assert pp.is_zone_edit_mode() is False
+        assert wb.current_right_tab() == "preview"
+        win._on_escape_shortcut()
+        _pump(15)
+        assert wb.current_right_tab() == "config"
+
+        # Layout zero-clipping & zero-overlap check in both themes & sizes
+        wb.set_right_tab("preview")
+        for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+            theme_mgr.set_theme(mode, force_emit=True)
+            for width, height in ((1200, 760), (960, 640)):
+                win.resize(width, height)
+                _pump(30)
+                tag = f"v201_preview_{mode.value}_{width}x{height}"
+                assert audit_layout_clipping(win, scene_label=tag) == []
+                _assert_no_clipped_controls(wb, tag)
+                _assert_quickbar_zero_overlap(wb, tag)
+
+        # Clearing queue while inside preview still leaves "退出预览" enabled to exit
+        wb.clear_queue()
+        _pump(15)
+        assert wb.current_right_tab() == "preview"
+        assert qb._btn_preview.isEnabled() is True
+        assert qb._btn_preview.text() == "退出预览"
+        QTest.mouseClick(qb._btn_preview, Qt.MouseButton.LeftButton)
+        _pump(15)
+        assert wb.current_right_tab() == "config"
+    finally:
+        win.close()
+        win.cleanup()

@@ -542,6 +542,7 @@ class QueueItemDelegate(QStyledItemDelegate):
         self._thumb_requester = thumb_requester
         self._hovered_row: int = -1
         self._hovered_action: str = ""
+        self._preview_active: bool = False
         self._ui_font = get_ui_font(ui_pt(9.5))
         self._title_font = get_ui_font(ui_pt(9.5), QFont.Weight.DemiBold)
         self._badge_font = get_ui_font(ui_pt(8.2), QFont.Weight.DemiBold)
@@ -556,6 +557,12 @@ class QueueItemDelegate(QStyledItemDelegate):
         changed = (row != self._hovered_row) or (action != self._hovered_action)
         self._hovered_row = row
         self._hovered_action = action
+        return changed
+
+    def set_preview_active(self, active: bool) -> bool:
+        flag = bool(active)
+        changed = flag != self._preview_active
+        self._preview_active = flag
         return changed
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
@@ -864,10 +871,11 @@ class QueueItemDelegate(QStyledItemDelegate):
                     elided_hint,
                 )
             if preview_rect is not None:
+                pill_lbl = "退出预览" if (is_selected and self._preview_active) else "选页预览"
                 self._paint_action_pill(
                     painter,
                     preview_rect,
-                    "选页预览",
+                    pill_lbl,
                     tone="neutral",
                     hovered=(hovered_action == "preview_pill"),
                 )
@@ -1175,6 +1183,10 @@ class QueueListView(QListView):
     def set_batch_running(self, running: bool) -> None:
         self._batch_running = bool(running)
 
+    def set_preview_active(self, active: bool) -> None:
+        if self._delegate.set_preview_active(active):
+            self.viewport().update()
+
     @staticmethod
     def _build_menu_stylesheet(t: ThemeTokens) -> str:
         return (
@@ -1430,6 +1442,7 @@ class SelectedItemQuickBar(QFrame):
     page_range_changed = Signal(str, str, list)  # (item_id, page_range, selected_pages_1based)
     unlock_submitted = Signal(str, str)          # (item_id, password)
     preview_requested = Signal(str)              # (item_id,)
+    exit_preview_requested = Signal()
 
     def __init__(
         self,
@@ -1446,6 +1459,7 @@ class SelectedItemQuickBar(QFrame):
         self._syncing = False
         self._range_valid = True
         self._range_focused = False
+        self._preview_active = False
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -1511,7 +1525,9 @@ class SelectedItemQuickBar(QFrame):
         self._row_layout.addWidget(self._range_box, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self._range_badge = StatusBadge("全部", tone="neutral", parent=self)
+        self._range_badge.setObjectName("QuickBarRangeBadge")
         self._range_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._range_badge.clicked.connect(self._on_range_badge_clicked)
         self._row_layout.addWidget(self._range_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Inline password unlock widgets (visible ONLY when selected item is LOCKED)
@@ -1575,12 +1591,14 @@ class SelectedItemQuickBar(QFrame):
                 self._range_edit.setEnabled(False)
                 self._range_box.setVisible(True)
                 self._range_badge.setVisible(True)
+                self._range_badge.set_clickable(False)
+                self._range_badge.setToolTip("")
                 self._range_badge.set_badge("—", "neutral")
                 self._pw_edit.setVisible(False)
                 self._btn_unlock.setVisible(False)
-                self._btn_preview.setEnabled(False)
                 self._range_valid = True
                 self._apply_range_border(True)
+                self._refresh_preview_button()
                 self._update_responsive_layout()
                 return
 
@@ -1599,7 +1617,7 @@ class SelectedItemQuickBar(QFrame):
             self._range_box.setVisible(not locked)
             self._range_badge.setVisible(not locked)
             self._range_edit.setEnabled(not locked and not invalid and item.page_count > 0)
-            self._btn_preview.setEnabled(not invalid)
+            self._refresh_preview_button()
 
             self._range_edit.setText(item.page_range)
             self._sync_clear_action()
@@ -1609,6 +1627,7 @@ class SelectedItemQuickBar(QFrame):
                 item.selected_pages,
                 explicit_empty=item.is_empty_page_selection,
             )
+            self._apply_range_border(self._range_valid)
             self._update_responsive_layout()
         finally:
             self._syncing = False
@@ -1699,21 +1718,32 @@ class SelectedItemQuickBar(QFrame):
         explicit_empty: bool = False,
     ) -> None:
         cleaned = (expr or "").strip()
-        if total_pages <= 0:
+        can_interact = bool(
+            total_pages > 0
+            and self._current_item is not None
+            and not self._current_item.is_locked
+            and self._current_item.status_key != "INVALID"
+        )
+        if total_pages <= 0 or not can_interact:
             self._range_valid = True
             self._apply_range_border(True)
+            self._range_badge.set_clickable(False)
+            self._range_badge.setToolTip("")
             self._range_badge.set_badge("待预检", "neutral")
             self._range_edit.setToolTip("")
             return
 
+        self._range_badge.set_clickable(True)
         if not cleaned:
             self._range_valid = True
             self._apply_range_border(True)
             if explicit_empty:
                 self._range_badge.set_badge(f"0/{total_pages} 页", "warn")
+                self._range_badge.setToolTip("恢复全部页")
                 self._range_edit.setToolTip("未选择页面，请至少勾选 1 页")
             else:
-                self._range_badge.set_badge(f"全部 {total_pages} 页", "neutral")
+                self._range_badge.set_badge(f"全部 {total_pages} 页", "info")
+                self._range_badge.setToolTip("退出预览" if self._preview_active else "选页预览")
                 self._range_edit.setToolTip(f"当前转换全部 {total_pages} 页")
             return
 
@@ -1722,11 +1752,13 @@ class SelectedItemQuickBar(QFrame):
             self._range_valid = True
             self._apply_range_border(True)
             self._range_badge.set_badge(f"已选 {len(pages)}/{total_pages} 页", "info")
+            self._range_badge.setToolTip("恢复全部页")
             self._range_edit.setToolTip(f"有效页码：{format_page_range(pages, total_pages=total_pages)}")
         except PageRangeError as exc:
             self._range_valid = False
             self._apply_range_border(False)
             self._range_badge.set_badge("格式有误", "err")
+            self._range_badge.setToolTip("恢复全部页")
             self._range_edit.setToolTip(str(exc))
         self._update_responsive_layout()
 
@@ -1795,6 +1827,79 @@ class SelectedItemQuickBar(QFrame):
             except PageRangeError:
                 pass
 
+    def is_preview_active(self) -> bool:
+        return self._preview_active
+
+    def set_preview_active(self, active: bool) -> None:
+        flag = bool(active)
+        if flag == self._preview_active:
+            return
+        self._preview_active = flag
+        self._refresh_preview_button()
+        if (
+            self._current_item is not None
+            and self._current_item.page_count > 0
+            and not self._range_edit.text().strip()
+            and not self._current_item.is_empty_page_selection
+        ):
+            self._range_badge.setToolTip("退出预览" if flag else "选页预览")
+        self._update_responsive_layout()
+
+    def _refresh_preview_button(self) -> None:
+        if self._preview_active:
+            self._btn_preview.setText("退出预览")
+            self._btn_preview.setToolTip("退出预览 (Esc)")
+            self._btn_preview.setEnabled(True)
+            self._btn_preview.setIcon(
+                get_icon("chevron-left", 13, self._tokens.text_primary, theme=self._tokens)
+            )
+        else:
+            can_preview = (
+                self._current_item is not None
+                and self._current_item.status_key != "INVALID"
+            )
+            self._btn_preview.setText("选页预览")
+            self._btn_preview.setToolTip("")
+            self._btn_preview.setEnabled(can_preview)
+            self._btn_preview.setIcon(
+                get_icon("eye", 13, self._tokens.text_primary, theme=self._tokens)
+            )
+        _repolish(self._btn_preview)
+
+    def _on_range_badge_clicked(self) -> None:
+        item = self._current_item
+        if (
+            item is None
+            or item.is_locked
+            or item.status_key == "INVALID"
+            or item.page_count <= 0
+        ):
+            return
+        total = item.page_count
+        has_partial_or_invalid = (
+            bool(self._range_edit.text().strip())
+            or item.is_empty_page_selection
+            or not self._range_valid
+            or (0 < len(item.selected_pages) < total)
+        )
+        if has_partial_or_invalid:
+            all_pages = list(range(1, total + 1))
+            self._syncing = True
+            try:
+                self._range_edit.clear()
+                self._sync_clear_action()
+                self._update_range_badge("", total, all_pages, explicit_empty=False)
+                self._update_responsive_layout()
+            finally:
+                self._syncing = False
+            self.page_range_changed.emit(item.item_id, "", all_pages)
+            return
+
+        if self._preview_active:
+            self.exit_preview_requested.emit()
+        else:
+            self.preview_requested.emit(item.item_id)
+
     def _on_unlock_clicked(self) -> None:
         if self._current_item is None:
             return
@@ -1802,6 +1907,9 @@ class SelectedItemQuickBar(QFrame):
         self.unlock_submitted.emit(self._current_item.item_id, pw)
 
     def _on_preview_clicked(self) -> None:
+        if self._preview_active:
+            self.exit_preview_requested.emit()
+            return
         if self._current_item is not None:
             self.preview_requested.emit(self._current_item.item_id)
 
@@ -1821,7 +1929,7 @@ class SelectedItemQuickBar(QFrame):
         self._tokens = _current_tokens(theme)
         self._refresh_icon()
         self._range_badge.apply_theme(self._tokens)
-        self._btn_preview.setIcon(get_icon("eye", 13, self._tokens.text_primary, theme=self._tokens))
+        self._refresh_preview_button()
         self._btn_clear_range.apply_theme(self._tokens)
         self._apply_range_border(self._range_valid)
         _repolish(self)

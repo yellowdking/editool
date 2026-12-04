@@ -388,6 +388,27 @@ QLabel[statusBadge="true"][tone="muted"] {{
     border: 1px solid {t.border};
 }}
 
+QLabel[statusBadge="true"][clickable="true"][tone="info"]:hover {{
+    background-color: {t.accent_soft};
+    color: {t.accent};
+    border: 1px solid {t.accent};
+}}
+
+QLabel[statusBadge="true"][clickable="true"][tone="warn"]:hover {{
+    border: 1px solid {t.badge_warn_fg};
+}}
+
+QLabel[statusBadge="true"][clickable="true"][tone="err"]:hover {{
+    border: 1px solid {t.badge_err_fg};
+}}
+
+QLabel[statusBadge="true"][clickable="true"][tone="neutral"]:hover,
+QLabel[statusBadge="true"][clickable="true"][tone="muted"]:hover {{
+    background-color: {t.bg_hover};
+    color: {t.text_primary};
+    border: 1px solid {t.border_strong};
+}}
+
 /* ===== Sidebar & Shell Navigation ===== */
 QFrame#Sidebar {{
     background-color: {t.bg_sidebar};

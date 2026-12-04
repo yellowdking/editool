@@ -1975,7 +1975,9 @@ def _rasterize_page_ink_grid(page: pymupdf.Page) -> np.ndarray | None:
     if text_line_count >= 1 or drawing_hits >= 2:
         has_native_content = True
 
-    # Include non-background figures on native pages
+    # Include non-background figures on native pages; if a full-page scan image exists
+    # alongside only a tiny corner stamp/OCR artifact, fall through and combine with scan ink.
+    has_full_page_image = False
     if has_native_content:
         try:
             for info in page.get_image_info(xrefs=False) or ():
@@ -1986,11 +1988,14 @@ def _rasterize_page_ink_grid(page: pymupdf.Page) -> np.ndarray | None:
                 if ir.is_empty:
                     continue
                 if (float(ir.width) * float(ir.height)) / page_area > 0.72:
+                    has_full_page_image = True
                     continue
                 _paint_bbox(float(ir.x0), float(ir.y0), float(ir.x1), float(ir.y1))
         except Exception:
             pass
-        return mask if int(mask.sum()) >= 8 else None
+        min_native_cells = int(_SUGGEST_GRID_W * _SUGGEST_GRID_H * 0.06)
+        if not (has_full_page_image and int(mask.sum()) < min_native_cells):
+            return mask if int(mask.sum()) >= 8 else None
 
     # Scanned page path: low-res grayscale + p88 normalization + 4-side binding edge strip
     try:
@@ -2027,6 +2032,8 @@ def _rasterize_page_ink_grid(page: pymupdf.Page) -> np.ndarray | None:
         if float(scan_mask[_SUGGEST_GRID_H - 1 - y, :].mean()) > 0.55:
             scan_mask[_SUGGEST_GRID_H - 1 - y, :] = False
 
+    if has_native_content and int(mask.sum()) > 0:
+        scan_mask = scan_mask | mask
     if int(scan_mask.sum()) < 16:
         return None
     return scan_mask

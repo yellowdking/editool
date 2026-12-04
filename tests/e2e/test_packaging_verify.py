@@ -54,8 +54,8 @@ RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "2.0.0"
-EXPECTED_VERSION_QUAD = (2, 0, 0, 0)
+EXPECTED_VERSION = "2.0.1"
+EXPECTED_VERSION_QUAD = (2, 0, 1, 0)
 MAX_RELEASE_ASSET_BYTES = 100 * 1024 * 1024  # 100 MiB hard gate
 MAX_MACOS_DMG_BYTES = 75 * 1024 * 1024  # 75 MiB macOS DMG gate
 MAX_SLIM_EXE_BYTES = 73 * 1024 * 1024  # 73 MiB V1.3 slimming gate (baseline 74.95 MiB -> ~67 MiB)
@@ -471,7 +471,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "2.0.0.0" in utf16_text
+    assert "2.0.1.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE

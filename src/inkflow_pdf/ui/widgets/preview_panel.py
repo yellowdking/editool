@@ -1427,6 +1427,7 @@ class PreviewPanel(QWidget):
     toast_requested = Signal(str, str)
     zones_changed = Signal(str, object)
     apply_zones_to_all_requested = Signal(object)
+    exit_preview_requested = Signal()
 
     def __init__(
         self,
@@ -1483,7 +1484,11 @@ class PreviewPanel(QWidget):
         root.setContentsMargins(12, 10, 12, 12)
         root.setSpacing(10)
 
-        # Sub-view switcher (页面预览 | 质量体检)
+        # Sub-view switcher (页面预览 | 质量体检) + 退出预览 action
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+
         self._subtab_seg = SegmentedControl(
             [("pages", "页面预览", "eye"), ("report", "质量体检", "check-circle")],
             current="pages",
@@ -1491,7 +1496,20 @@ class PreviewPanel(QWidget):
             parent=self,
         )
         self._subtab_seg.current_changed.connect(self._on_subtab_changed)
-        root.addWidget(self._subtab_seg)
+        top_row.addWidget(self._subtab_seg, 1)
+
+        self._btn_exit_preview = QPushButton("退出预览", self)
+        self._btn_exit_preview.setObjectName("ExitPreviewBtn")
+        self._btn_exit_preview.setProperty("variant", "outline")
+        self._btn_exit_preview.setProperty("compact", True)
+        self._btn_exit_preview.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._btn_exit_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_exit_preview.setIconSize(QSize(13, 13))
+        self._btn_exit_preview.setToolTip("退出预览 (Esc)")
+        self._btn_exit_preview.clicked.connect(self.exit_preview_requested.emit)
+        top_row.addWidget(self._btn_exit_preview, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        root.addLayout(top_row)
 
         # Stacked sub-views
         self._sub_stack = QStackedWidget(self)
@@ -2042,6 +2060,10 @@ class PreviewPanel(QWidget):
     @property
     def zone_bar(self) -> QFrame:
         return self._zone_bar
+
+    @property
+    def exit_preview_button(self) -> QPushButton:
+        return self._btn_exit_preview
 
     def is_zone_edit_mode(self) -> bool:
         return self._zone_edit_mode
@@ -3074,6 +3096,8 @@ class PreviewPanel(QWidget):
         self._tokens = _current_tokens(theme)
         t = self._tokens
         self._subtab_seg.apply_theme(t)
+        self._btn_exit_preview.setIcon(get_icon("chevron-left", 13, t.text_primary, theme=t))
+        _repolish(self._btn_exit_preview)
         self._empty_preview.apply_theme(t)
         self._locked_preview.apply_theme(t)
         self._invalid_preview.apply_theme(t)

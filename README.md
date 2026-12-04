@@ -1,6 +1,6 @@
 # EdiTool
 
-面向 Windows 与 macOS 的 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v2.0.0`）。
+面向 Windows 与 macOS 的 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v2.0.1`）。
 
 ---
 

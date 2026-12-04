@@ -31,6 +31,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QGuiApplication,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -151,22 +152,48 @@ class Divider(QFrame):
 class StatusBadge(QLabel):
     """Semantic capsule pill badge supporting ok / warn / err / info / neutral tones."""
 
+    clicked = Signal()
+
     def __init__(
         self,
         text: str = "",
         tone: str = "neutral",
         parent: Optional[QWidget] = None,
+        *,
+        clickable: bool = False,
     ) -> None:
         super().__init__(text, parent)
         self._tone = _normalize_tone(tone)
+        self._clickable = bool(clickable)
         self.setProperty("statusBadge", True)
         self.setProperty("tone", self._tone)
+        self.setProperty("clickable", self._clickable)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if self._clickable
+            else Qt.CursorShape.ArrowCursor
+        )
 
     @property
     def tone(self) -> str:
         return self._tone
+
+    def is_clickable(self) -> bool:
+        return self._clickable
+
+    def set_clickable(self, clickable: bool) -> None:
+        flag = bool(clickable)
+        if flag != self._clickable:
+            self._clickable = flag
+            self.setProperty("clickable", flag)
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor
+                if flag
+                else Qt.CursorShape.ArrowCursor
+            )
+            _repolish(self)
 
     def set_tone(self, tone: str) -> None:
         norm = _normalize_tone(tone)
@@ -179,6 +206,18 @@ class StatusBadge(QLabel):
         self.setText(text)
         if tone is not None:
             self.set_tone(tone)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            self._clickable
+            and self.isEnabled()
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def apply_theme(self, theme: ThemeTokens | ThemeMode | str) -> None:
         _ = _current_tokens(theme)
