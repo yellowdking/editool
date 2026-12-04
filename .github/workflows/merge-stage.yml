@@ -1,0 +1,75 @@
+name: Merge v1.6.2 Stage Chunks
+
+on:
+  push:
+    branches: ["stage/v162-go"]
+
+permissions:
+  contents: write
+
+jobs:
+  merge-chunks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Assemble, SHA-256 verify, and commit to main
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          subprocess.run(["git", "fetch", "origin", "main", "stage/v162"], check=True)
+          subprocess.run(["git", "checkout", "-B", "main", "origin/main"], check=True)
+
+          manifest_raw = subprocess.check_output(
+              ["git", "show", "origin/stage/v162:_v162_chunks/manifest.json"]
+          )
+          manifest = json.loads(manifest_raw.decode("utf-8"))
+          errors = []
+
+          for rel, meta in manifest.items():
+              b64_parts = []
+              for cname in meta["chunks"]:
+                  chunk_txt = subprocess.check_output(
+                      ["git", "show", f"origin/stage/v162:_v162_chunks/{cname}"]
+                  ).decode("ascii").strip()
+                  b64_parts.append(chunk_txt)
+              raw = base64.b64decode("".join(b64_parts), validate=True)
+              actual = hashlib.sha256(raw).hexdigest()
+              if actual != meta["sha256"] or len(raw) != meta["bytes"]:
+                  errors.append(
+                      f"{rel}: expected sha={meta['sha256']} len={meta['bytes']}, "
+                      f"got sha={actual} len={len(raw)}"
+                  )
+                  continue
+              dest = pathlib.Path(rel)
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_bytes(raw)
+
+          if errors:
+              print("VERIFICATION FAILED:\n" + "\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified SHA-256 and wrote {len(manifest)} files cleanly.")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "feat(ui): sync DWM frame with smooth theme transition (v1.6.2)"
+            git push origin main
+          fi
+
+      - name: Clean up temporary stage branches
+        if: always()
+        run: |
+          git push origin --delete stage/v162 || true
+          git push origin --delete stage/v162-go || true
