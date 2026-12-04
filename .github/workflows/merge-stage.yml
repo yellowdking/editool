@@ -26,23 +26,44 @@ jobs:
           import subprocess
           import sys
 
-          subprocess.run(["git", "fetch", "origin", "main", "stage/v162"], check=True)
+          subprocess.run(
+              ["git", "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "+refs/heads/stage/v162-*:refs/remotes/origin/stage/v162-*"],
+              check=True,
+          )
           subprocess.run(["git", "checkout", "-B", "main", "origin/main"], check=True)
 
-          manifest_raw = subprocess.check_output(
-              ["git", "show", "origin/stage/v162:_v162_chunks/manifest.json"]
-          )
+          refs = subprocess.check_output(
+              ["git", "for-each-ref", "--format=%(refname)", "refs/remotes/origin/stage/v162-*"]
+          ).decode("utf-8").splitlines()
+          refs = [r for r in refs if not r.endswith("/stage/v162-go")]
+
+          chunks = {}
+          manifest_raw = None
+          for ref in sorted(refs):
+              ls = subprocess.check_output(
+                  ["git", "ls-tree", "-r", "--name-only", ref, "_v162_chunks"]
+              ).decode("utf-8").splitlines()
+              for p in ls:
+                  name = pathlib.Path(p).name
+                  blob = subprocess.check_output(["git", "show", f"{ref}:{p}"])
+                  if name == "manifest.json":
+                      manifest_raw = blob
+                  elif name.endswith(".b64"):
+                      chunks[name] = blob.decode("ascii").strip()
+
+          if manifest_raw is None:
+              print("Missing _v162_chunks/manifest.json across stage branches!", file=sys.stderr)
+              sys.exit(1)
+
           manifest = json.loads(manifest_raw.decode("utf-8"))
           errors = []
 
           for rel, meta in manifest.items():
-              b64_parts = []
-              for cname in meta["chunks"]:
-                  chunk_txt = subprocess.check_output(
-                      ["git", "show", f"origin/stage/v162:_v162_chunks/{cname}"]
-                  ).decode("ascii").strip()
-                  b64_parts.append(chunk_txt)
-              raw = base64.b64decode("".join(b64_parts), validate=True)
+              missing = [c for c in meta["chunks"] if c not in chunks]
+              if missing:
+                  errors.append(f"{rel}: missing chunks {missing}")
+                  continue
+              raw = base64.b64decode("".join(chunks[c] for c in meta["chunks"]), validate=True)
               actual = hashlib.sha256(raw).hexdigest()
               if actual != meta["sha256"] or len(raw) != meta["bytes"]:
                   errors.append(
@@ -58,7 +79,7 @@ jobs:
               print("VERIFICATION FAILED:\n" + "\n".join(errors), file=sys.stderr)
               sys.exit(1)
 
-          print(f"Verified SHA-256 and wrote {len(manifest)} files cleanly.")
+          print(f"Verified SHA-256 and wrote {len(manifest)} files from {len(chunks)} chunks across {len(refs)} stage branches.")
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -68,8 +89,17 @@ jobs:
             git push origin main
           fi
 
-      - name: Clean up temporary stage branches
+      - name: Clean up all temporary stage branches
         if: always()
         run: |
-          git push origin --delete stage/v162 || true
-          git push origin --delete stage/v162-go || true
+          python3 - <<'PY'
+          import subprocess
+          refs = subprocess.check_output(
+              ["git", "ls-remote", "--heads", "origin", "stage/*"]
+          ).decode("utf-8").splitlines()
+          for line in refs:
+              parts = line.split()
+              if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                  b = parts[1][len("refs/heads/"):]
+                  subprocess.run(["git", "push", "origin", "--delete", b], check=False)
+          PY
