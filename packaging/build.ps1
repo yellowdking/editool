@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Build the Windows --onefile release distribution of EdiTool v1.3.
+    Build the Windows --onefile release distribution of EdiTool v2.0.
 .DESCRIPTION
     1. Generates packaging\assets\app.ico (7-size crisp brand icon) and build\version_info.txt
     2. Invokes PyInstaller --clean --noconfirm packaging\inkflow.spec -> dist\EdiTool.exe
-    3. Audits Windows PE VSVersionInfo (1.3.0 / EdiTool) and PyInstaller CArchive/PYZ TOC
+    3. Audits Windows PE VSVersionInfo (2.0.0 / EdiTool) and PyInstaller CArchive/PYZ TOC
        (verifies pdfium.dll + WinRT + Qt plugins present; cryptography/_rust, _cffi_backend,
        cv2, pdf2docx, fontTools, opencv_videoio_ffmpeg* strictly absent)
     4. Runs dist\EdiTool.exe --check-engine and verifies zero %TEMP%\_MEI* leak

@@ -1,19 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onefile specification for EdiTool v1.3.
+"""PyInstaller cross-platform specification for EdiTool v2.0 (Windows --onefile & macOS .app).
 
 Guarantees:
-- Single-file executable ``dist/EdiTool.exe`` (``exclude_binaries=False``, ``console=False``,
+- Windows: Single-file executable ``dist/EdiTool.exe`` (``exclude_binaries=False``, ``console=False``,
   ``disable_windowed_traceback=True``, ``upx=False``) with embedded 7-size ``.ico``
-  and Windows PE ``VSVersionInfo``.
-- Explicitly collects ``pypdfium2_raw/pdfium.dll``, ``winrt`` binary extensions
-  and ``.pywinrt`` metadata tables, ``python-docx`` template, and Chinese/Unicode ``pdfminer`` CMaps.
+  and Windows PE ``VSVersionInfo`` (~66 MiB, strictly <= 100 MiB).
+- macOS: Signed ``dist/EdiTool.app`` bundle (``arm64`` / ``x64``, ``LSMinimumSystemVersion=14.0``,
+  ``.icns``, ``CFBundleDocumentTypes`` for ``.pdf``, DMG <= 75 MiB).
+- Explicitly collects ``pypdfium2_raw`` (``pdfium.dll`` / ``libpdfium.dylib``), platform OCR
+  bindings (Windows ``winrt`` / macOS ``Vision``), ``python-docx`` template, and Chinese/Unicode CMaps.
 - Cross-version safe across Python 3.12-3.15 (collects ``abi3t-compat/python3t.dll``
   only when present on Python 3.15+).
 - Strips dead/unused heavy modules (``cryptography``/``cffi``, pure JP/KR CMaps,
   ``cv2``, ``pdf2docx``, ``fontTools``, ``lxml.objectify/html/sax/isoschematron``,
   ``numpy.random/fft/f2py/testing``, ``PIL._imagingft/_imagingtk/_imagingcms`` & cold
-  image plugins, duplicate VC++ runtimes, unused Qt6 modules & ``qjpeg.dll``) to keep
-  the single-file EXE ~67 MiB (strictly <= 100 MiB).
+  image plugins, duplicate VC++ runtimes, unused Qt6 modules & ``qjpeg``).
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from PyInstaller.utils.hooks import (
 
 IS_WIN = _sys.platform == "win32"
 IS_MACOS = _sys.platform == "darwin"
-APP_VERSION = "1.6.2"
+APP_VERSION = "2.0.0"
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 SRC_DIR = REPO_ROOT / "src"

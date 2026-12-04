@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping
 
+from inkflow_pdf import __version__
 from inkflow_pdf.core.models import (
     ConvertOptions,
     ConvertProgress,
@@ -215,7 +216,7 @@ def make_shutdown_request(request_id: str | None = None) -> IPCMessage:
 # ---------------------------------------------------------------------------
 
 
-def make_ready_event(pid: int, rss_mb: float = 0.0, version: str = "1.0.0") -> IPCMessage:
+def make_ready_event(pid: int, rss_mb: float = 0.0, version: str = __version__) -> IPCMessage:
     return IPCMessage(
         type=MessageType.READY,
         payload={

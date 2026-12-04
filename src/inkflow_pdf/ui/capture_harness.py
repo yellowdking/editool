@@ -160,7 +160,7 @@ def create_capture_sample_pdfs(work_dir: Path) -> dict[str, Path]:
             "本报告基于本地离线文档解析引擎，全面评估年度公文、财务报表与科研论文的",
             "结构化还原质量。系统通过非破坏性去水印、严格多栏阅读序及中文排版规范，",
             "在保障隐私安全的前提下实现高保真可编辑 Word 文档输出。",
-            "EdiTool v1.0 Architecture · High-Fidelity Offline Document Pipeline",
+            "EdiTool v2.0 Architecture · High-Fidelity Offline Document Pipeline",
         ]
         y = 118.0
         for line in body_lines:

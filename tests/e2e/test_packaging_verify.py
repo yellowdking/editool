@@ -1,18 +1,18 @@
-"""E2E verification for the Windows single-file PyInstaller v1.3 release suite of EdiTool.
+"""E2E verification for the cross-platform PyInstaller v2.0 release suite of EdiTool.
 
 Gates enforced:
 - ``dist/EdiTool-windows-x64.exe``, ``dist/EdiTool-windows-x64.zip``, and
   ``dist/SHA256SUMS.txt`` exist, match lowercase SHA-256 (UTF-8 without BOM),
   are strictly ``<= 100 MiB``, and ``EdiTool-windows-x64.exe`` is slimmed ``< 73 MiB``.
-- ``EdiTool-windows-x64.exe`` embeds valid Windows PE ``VSVersionInfo`` (``1.5.0`` /
-  ``1.5.0.0`` / ``EdiTool``) and ``RT_GROUP_ICON`` multi-size icon resources.
+- ``EdiTool-windows-x64.exe`` embeds valid Windows PE ``VSVersionInfo`` (``2.0.0`` /
+  ``2.0.0.0`` / ``EdiTool``) and ``RT_GROUP_ICON`` multi-size icon resources.
 - PyInstaller ``CArchive`` + embedded ``PYZ`` TOC contains ``pdfium.dll``, ``winrt``
   OCR binaries, Chinese CMaps, and required Qt plugins while strictly excluding
   ``cryptography`` / ``_rust.pyd`` / ``_cffi_backend``, pure JP/KR CMaps, ``qjpeg.dll``,
   ``cv2``, ``pdf2docx``, ``fontTools``, ``opencv_videoio_ffmpeg*.dll``, and banned Qt/ONNX bloat.
 - Copied into a clean isolated temp folder outside the repo with scrubbed environment
   (zero ``.venv`` pollution) and isolated ``TEMP``/``TMP``:
-  1) ``EdiTool.exe --version`` -> ``EdiTool 1.5.0``, exit 0, zero ``_MEI*`` leak.
+  1) ``EdiTool.exe --version`` -> ``EdiTool 2.0.0``, exit 0, zero ``_MEI*`` leak.
   2) ``EdiTool.exe --smoke-test`` -> exit 0, zero crash/zombies, zero install-dir
      pollution, zero ``%TEMP%\\_MEI*`` leak.
   3) ``EdiTool.exe convert <T01_cn_report.pdf> -o <tmp_out> --mode <flowing|exact>`` ->
@@ -54,8 +54,8 @@ RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "1.6.2"
-EXPECTED_VERSION_QUAD = (1, 6, 2, 0)
+EXPECTED_VERSION = "2.0.0"
+EXPECTED_VERSION_QUAD = (2, 0, 0, 0)
 MAX_RELEASE_ASSET_BYTES = 100 * 1024 * 1024  # 100 MiB hard gate
 MAX_MACOS_DMG_BYTES = 75 * 1024 * 1024  # 75 MiB macOS DMG gate
 MAX_SLIM_EXE_BYTES = 73 * 1024 * 1024  # 73 MiB V1.3 slimming gate (baseline 74.95 MiB -> ~67 MiB)
@@ -411,7 +411,7 @@ def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource check")
 def test_single_file_pe_version_info_and_embedded_icon() -> None:
-    """Verify PE VSVersionInfo contains 1.6.2 / 1.6.2.0 / EdiTool and RT_GROUP_ICON is embedded."""
+    """Verify PE VSVersionInfo contains 2.0.0 / 2.0.0.0 / EdiTool and RT_GROUP_ICON is embedded."""
     assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
 
     class _VS_FIXEDFILEINFO(ctypes.Structure):
@@ -471,7 +471,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "1.6.2.0" in utf16_text
+    assert "2.0.0.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
