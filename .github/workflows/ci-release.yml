@@ -216,10 +216,10 @@ jobs:
             - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V3.0.0 更新内容
-            - 内置纯本地离线高精度与快速双档位识别模型，移除全部云端服务依赖，无需联网即可使用
-            - 解除安装包体积限制，完整内置离线模型
-            - 精简设置项与命令行参数，自动迁移旧版配置
+            ### V3.1.0 更新内容
+            - 模块化拆分核心转换引擎与界面组件，各功能独立解耦，便于快速定位修复与功能扩展
+            - 新增转换模式、离线识别与文档后处理插件注册机制
+            - 保持无体积上限打包，自动纳入新增子模块与内置离线模型
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |
@@ -228,9 +228,8 @@ jobs:
             dist/EdiTool-macos-arm64.dmg
             dist/EdiTool-macos-x64.dmg
             dist/SHA256SUMS.txt
-      - name: Remove superseded pre-v3.0.0 releases and tags
+      - name: Clean up temporary staging branches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          KEEP_TAG: ${{ needs.build-windows.outputs.release_tag }}
-        run: python3 packaging/prune_old_releases.py
+        run: python3 packaging/clean_stage_branches.py
