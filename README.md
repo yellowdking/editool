@@ -1,6 +1,6 @@
 # EdiTool
 
-面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v3.2.0`）。
+面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v3.2.1`）。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **跨平台即开即用**
   - **Windows 10 / 11 (64-bit)**：单文件免安装版 `.exe` 及便携包 `.zip`；可在「设置 -> 数据与关于」开启便携模式或同级新建 `portable.flag`，配置与历史记录自动保存在同级 `EdiTool_Data\`。
-  - **macOS 14.0+ (Apple Silicon `arm64` / Intel `x64`)**：独立 `.dmg` 安装镜像，拖入「应用程序」即可运行。
+  - **macOS 14.0+ (Apple Silicon M 系列 `arm64`)**：独立 `.dmg` 安装镜像，拖入「应用程序」即可运行。
 - **双模式版面转换**
   - **流式文档（`flowing`）**：重排段落、标题层级、多栏阅读顺序、列表、超链接与目录书签，便于二次编辑。
   - **精准版面（`exact`）**：按原始页面坐标还原定版视觉布局。
@@ -28,11 +28,10 @@
 
 前往 [GitHub Releases](https://github.com/yellowdking/editool/releases/latest) 下载对应系统安装包：
 
-1. **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M1–M4) 安装镜像。
-2. **`EdiTool-macos-x64.dmg`**：macOS 14.0+ (Intel) 安装镜像。
-3. **`EdiTool-windows-x64.exe`**：Windows 10/11 (64-bit) 单文件免安装版，双击即用。
-4. **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
-5. **`SHA256SUMS.txt`**：SHA-256 校验值清单：
+1. **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M 系列) 安装镜像。
+2. **`EdiTool-windows-x64.exe`**：Windows 10/11 (64-bit) 单文件免安装版，双击即用。
+3. **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
+4. **`SHA256SUMS.txt`**：SHA-256 校验值清单：
    ```powershell
    # Windows PowerShell
    Get-FileHash .\EdiTool-windows-x64.exe -Algorithm SHA256

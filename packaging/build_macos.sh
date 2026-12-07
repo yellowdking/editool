@@ -39,20 +39,13 @@ done
 
 HOST_MACHINE="$(uname -m)"
 if [[ -z "$DMG_ARCH" ]]; then
-  if [[ "$HOST_MACHINE" == "arm64" ]]; then
-    DMG_ARCH="arm64"
-  else
-    DMG_ARCH="x64"
-  fi
+  DMG_ARCH="arm64"
 fi
 
 if [[ "$DMG_ARCH" == "arm64" ]]; then
   LIPO_ARCH="arm64"
-elif [[ "$DMG_ARCH" == "x64" || "$DMG_ARCH" == "x86_64" ]]; then
-  DMG_ARCH="x64"
-  LIPO_ARCH="x86_64"
 else
-  echo "[build_macos] Unsupported --arch: $DMG_ARCH (expected arm64 or x64)" >&2
+  echo "[build_macos] Unsupported --arch: $DMG_ARCH (only Apple Silicon arm64 is supported)" >&2
   exit 2
 fi
 

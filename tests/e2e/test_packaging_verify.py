@@ -54,8 +54,8 @@ RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "3.2.0"
-EXPECTED_VERSION_QUAD = (3, 2, 0, 0)
+EXPECTED_VERSION = "3.2.1"
+EXPECTED_VERSION_QUAD = (3, 2, 1, 0)
 MAX_RELEASE_ASSET_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
 MAX_MACOS_DMG_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
 MIN_RELEASE_ASSET_BYTES = 80 * 1024 * 1024  # bundled neural OCR models lower bound
@@ -469,7 +469,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "3.2.0.0" in utf16_text
+    assert "3.2.1.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
@@ -856,9 +856,8 @@ def test_macos_app_and_dmg_within_75mib_signed_and_sha256_verified() -> None:
         timeout=10.0,
     )
     assert lipo_res.returncode == 0, f"lipo -archs failed: {lipo_res.stderr}"
-    expected_lipo = "arm64" if platform.machine() == "arm64" else "x86_64"
-    assert lipo_res.stdout.strip() == expected_lipo, (
-        f"Expected single-arch Mach-O ({expected_lipo}), got: {lipo_res.stdout!r}"
+    assert lipo_res.stdout.strip() == "arm64", (
+        f"Expected single-arch Apple Silicon Mach-O (arm64), got: {lipo_res.stdout!r}"
     )
 
     all_names = {p.name.lower() for p in MACOS_APP_BUNDLE.rglob("*") if p.is_file() or p.is_symlink()}
