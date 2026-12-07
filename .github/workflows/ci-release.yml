@@ -26,10 +26,12 @@ jobs:
       QT_QPA_PLATFORM: "offscreen"
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -37,6 +39,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+
       - name: Install dependencies
         shell: pwsh
         run: |
@@ -44,15 +47,18 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\pip.exe install --prefer-binary -r requirements.txt -r requirements-dev.txt
           .\.venv\Scripts\pip.exe install --no-deps -e .
+
       - uses: actions/cache@v4
         with:
           path: src/inkflow_pdf/engine/ocr/models/*.onnx
           key: editool-ocr-onnx-${{ hashFiles('packaging/fetch_ocr_models.py') }}
+
       - name: Fetch offline OCR ONNX models
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "artifacts" -Force | Out-Null
           .\.venv\Scripts\python.exe packaging\fetch_ocr_models.py
+
       - name: Run unit, benchmark & GUI smoke tests
         shell: pwsh
         run: |
@@ -66,6 +72,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m inkflow_pdf --capture-dir artifacts\captures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build & verify Windows single-file package
         shell: pwsh
         run: |
@@ -73,10 +80,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\pytest.exe tests/e2e -v --junitxml=artifacts/e2e-junit.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Annotate failures
         if: failure()
         shell: pwsh
         run: .\.venv\Scripts\python.exe packaging\report_junit_failures.py
+
       - uses: actions/upload-artifact@v4
         with:
           name: editool-windows-x64
@@ -84,11 +93,13 @@ jobs:
             dist/EdiTool-windows-x64.exe
             dist/EdiTool-windows-x64.zip
           if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: editool-visual-captures-windows
           path: artifacts/captures/*.png
           if-no-files-found: error
+
       - name: Check version tag for automatic release
         id: release_check
         shell: pwsh
@@ -114,10 +125,12 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
       MACOSX_DEPLOYMENT_TARGET: "14.0"
+
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -126,20 +139,24 @@ jobs:
             pyproject.toml
             requirements.txt
             requirements-dev.txt
+
       - name: Install dependencies
         run: |
           python3 -c "import platform; assert platform.machine() == '${{ matrix.expected_machine }}'"
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/pip install --prefer-binary -e ".[dev]"
+
       - uses: actions/cache@v4
         with:
           path: src/inkflow_pdf/engine/ocr/models/*.onnx
           key: editool-ocr-onnx-${{ hashFiles('packaging/fetch_ocr_models.py') }}
+
       - name: Fetch offline OCR ONNX models
         run: |
           mkdir -p artifacts
           .venv/bin/python packaging/fetch_ocr_models.py
+
       - name: Run unit, benchmark & GUI smoke tests
         run: |
           .venv/bin/pytest tests/unit -v --junitxml=artifacts/unit-junit.xml
@@ -147,6 +164,7 @@ jobs:
           .venv/bin/pytest tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
           .venv/bin/python -m inkflow_pdf --smoke-test
           .venv/bin/python -m inkflow_pdf --capture-dir artifacts/captures
+
       - name: Build, sign & verify macOS DMG
         env:
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
@@ -161,14 +179,17 @@ jobs:
           bash packaging/build_macos.sh --arch "${{ matrix.arch }}" --python ".venv/bin/python" --pyinstaller ".venv/bin/pyinstaller" 2>&1 | tee artifacts/build-macos.log
           test -f "dist/${{ matrix.asset }}"
           .venv/bin/pytest tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+
       - name: Annotate failures
         if: failure()
         run: .venv/bin/python packaging/report_junit_failures.py "${{ matrix.arch }}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: editool-macos-${{ matrix.arch }}
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: editool-visual-captures-macos-${{ matrix.arch }}
@@ -182,25 +203,31 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: editool-windows-x64
           path: dist
+
       - uses: actions/download-artifact@v4
         with:
           name: editool-macos-arm64
           path: dist
+
       - uses: actions/download-artifact@v4
         with:
           name: editool-macos-x64
           path: dist
+
       - name: Generate unified SHA256SUMS.txt
         run: |
           cd dist
           sha256sum EdiTool-windows-x64.exe EdiTool-windows-x64.zip EdiTool-macos-arm64.dmg EdiTool-macos-x64.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -216,10 +243,9 @@ jobs:
             - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V3.1.0 更新内容
-            - 模块化拆分核心转换引擎与界面组件，各功能独立解耦，便于快速定位修复与功能扩展
-            - 新增转换模式、离线识别与文档后处理插件注册机制
-            - 保持无体积上限打包，自动纳入新增子模块与内置离线模型
+            ### V3.2.0 更新内容
+            - 智能识别并剥离 OCR 页面中的页眉、页脚与页码，避免混入正文并保护页底注释
+            - 优化 Word 原生页眉页脚显示样式、奇偶交替页眉、左右对齐制表位、细分隔线与起始动态页码
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |
@@ -228,6 +254,7 @@ jobs:
             dist/EdiTool-macos-arm64.dmg
             dist/EdiTool-macos-x64.dmg
             dist/SHA256SUMS.txt
+
       - name: Clean up temporary staging branches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
