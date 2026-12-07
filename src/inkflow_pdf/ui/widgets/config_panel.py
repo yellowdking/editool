@@ -76,14 +76,12 @@ _PASSTHROUGH_OPTION_ATTRS: tuple[str, ...] = (
     "body_only",
     "body_only_keep_toc",
     "ocr_provider",
-    "ocr_hub_url",
-    "ocr_hub_key",
-    "ocr_hub_model",
+    "ocr_model",
 )
 
 
 def _copy_passthrough_attrs(src: object, dst: object) -> None:
-    """Preserve OCR Hub & book-mode fields across ``copy()`` / ``apply_preset()``."""
+    """Preserve offline OCR & book-mode fields across ``copy()`` / ``apply_preset()``."""
     for attr in _PASSTHROUGH_OPTION_ATTRS:
         if hasattr(src, attr):
             setattr(dst, attr, getattr(src, attr))

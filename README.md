@@ -1,13 +1,13 @@
 # EdiTool
 
-面向 Windows 与 macOS 的 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v2.0.1`）。
+面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v3.0.0`）。
 
 ---
 
 ## 主要功能
 
 - **跨平台即开即用**
-  - **Windows 10 / 11 (64-bit)**：单文件免安装版 `.exe`（~66 MiB）及便携包 `.zip`；可在「设置 -> 数据与关于」开启便携模式或同级新建 `portable.flag`，配置与历史记录自动保存在同级 `EdiTool_Data\`。
+  - **Windows 10 / 11 (64-bit)**：单文件免安装版 `.exe` 及便携包 `.zip`；可在「设置 -> 数据与关于」开启便携模式或同级新建 `portable.flag`，配置与历史记录自动保存在同级 `EdiTool_Data\`。
   - **macOS 14.0+ (Apple Silicon `arm64` / Intel `x64`)**：独立 `.dmg` 安装镜像，拖入「应用程序」即可运行。
 - **双模式版面转换**
   - **流式文档（`flowing`）**：重排段落、标题层级、多栏阅读顺序、列表、超链接与目录书签，便于二次编辑。
@@ -16,8 +16,8 @@
   - 支持有框线表、三线表、无框线表及跨页续表合并。
   - 支持「专注正文」自动跳过封面、版权页、空白页等非正文页，并可选保留点状制表位对齐的目录页。
   - 预览区支持可视化拖拽调整正文、页眉、页脚识别范围，可应用至单页或全部页面。
-- **多源 OCR 识别**
-  - 默认内置官方在线 OCR 服务开箱即用，离线时自动回退系统本地识别（Windows 本地 OCR / macOS Vision），支持接入自建 [`ocr-hub`](https://github.com/yellowdking/ocr-hub) 服务及扫描页方向自动纠正。
+- **纯本地离线高精度 OCR**
+  - 内置高精度与快速双档位本地离线识别模型，零云端依赖、无需联网即可开箱使用，支持扫描页四向（0°/90°/180°/270°）自动纠正，也可按需切换系统原生识别。
 - **浅色 / 深色 / 跟随系统主题**
   - 支持侧边栏或快捷键一键切换，窗口边框与界面内容同步平滑过渡。
 
@@ -86,8 +86,8 @@ EdiTool 数据目录/
 # 常规转换
 .\EdiTool-windows-x64.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
 
-# 指定自建 ocr-hub 转换扫描书籍并开启专注正文
-.\EdiTool-windows-x64.exe convert "扫描书.pdf" --preset scan --ocr-hub-url 127.0.0.1:18620 --body-only --keep-toc-in-body
+# 本地离线高精度识别扫描书籍并开启专注正文
+.\EdiTool-windows-x64.exe convert "扫描书.pdf" --preset scan --ocr-model accurate --body-only --keep-toc-in-body
 ```
 
 macOS 下可直接调用 `/Applications/EdiTool.app/Contents/MacOS/EdiTool`（参数一致）。
@@ -99,10 +99,8 @@ macOS 下可直接调用 `/Applications/EdiTool.app/Contents/MacOS/EdiTool`（�
 | `--preset general\|academic\|table\|scan` | 场景预设 |
 | `--pages "1-5, 8"` | 页码范围 |
 | `--ocr auto\|force\|off` | OCR 触发策略 |
-| `--ocr-engine auto\|official\|ocr_hub\|custom\|local` | OCR 识别引擎 |
-| `--ocr-hub-url <url>` | 自定义 OCR 服务地址（如 `127.0.0.1:18620`） |
-| `--ocr-hub-key <key>` | 自定义 OCR 访问密钥 |
-| `--ocr-hub-model accurate\|fast` | 自定义 OCR 识别档位 |
+| `--ocr-engine neural\|local` | 本地离线识别引擎 |
+| `--ocr-model accurate\|fast` | 离线识别模型档位（默认 `accurate`） |
 | `--body-only` | 专注正文 |
 | `--keep-toc-in-body` | 专注正文时保留目录页 |
 | `--hf native\|ignore\|keep_body` | 页眉页脚处理 |
@@ -125,6 +123,7 @@ macOS 下可直接调用 `/Applications/EdiTool.app/Contents/MacOS/EdiTool`（�
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt -r requirements-dev.txt
 .\.venv\Scripts\pip.exe install --no-deps -e .
+.\.venv\Scripts\python.exe packaging\fetch_ocr_models.py
 
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest tests/unit -v
@@ -138,6 +137,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install --prefer-binary -e ".[dev]"
+.venv/bin/python packaging/fetch_ocr_models.py
 
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest tests/unit -v
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest tests/benchmark -v

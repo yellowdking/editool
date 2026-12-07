@@ -42,7 +42,7 @@ from inkflow_pdf.core.models import (
     ConvertOptions,
     ConvertProgress,
     ConvertReport,
-    DEFAULT_OCR_HUB_URL,
+    DEFAULT_OCR_MODEL,
     DocKind,
     ErrorCode,
     FilePreflight,
@@ -55,11 +55,11 @@ from inkflow_pdf.core.models import (
     PresetId,
     QueueItemStatus,
     RecognitionZones,
-    VALID_OCR_HUB_MODELS,
+    VALID_OCR_MODELS,
     ZoneExtractPolicy,
     ZoneRect,
     error_message_zh,
-    normalize_ocr_hub_model,
+    normalize_ocr_model,
 )
 from inkflow_pdf.core.page_range import (
     PageRangeError,
@@ -1194,19 +1194,19 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "2.0.1"
+    assert inkflow_pdf.__version__ == "3.0.0"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "2.0.1"
+    assert pyproj["project"]["version"] == "3.0.0"
     assert "Windows & macOS" in pyproj["project"]["description"]
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
-    dev_deps = [d.lower() for d in pyproj["project"]["optional-dependencies"]["dev"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
     assert not any("pdf2docx" in d for d in deps)
-    assert not any("opencv" in d for d in deps)
-    assert any("opencv-python-headless>=4.10.0,<5.1" in d for d in dev_deps)
+    assert any(d.startswith("opencv-python-headless>=4.10.0") for d in deps)
+    assert any(d.startswith("shapely>=2.0.5") for d in deps)
+    assert any("onnxruntime" in d for d in deps)
 
     winrt_deps = [d for d in deps if d.startswith("winrt-")]
     assert len(winrt_deps) == 5
@@ -1222,11 +1222,11 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     )
 
     req_txt = (repo_root / "requirements.txt").read_text(encoding="utf-8").lower()
-    req_dev_txt = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8").lower()
     assert "numpy>=2.0.0" in req_txt
     assert "pdf2docx" not in req_txt
-    assert "opencv-python-headless" not in req_txt
-    assert "opencv-python-headless>=4.10.0,<5.1" in req_dev_txt
+    assert "opencv-python-headless>=4.10.0" in req_txt
+    assert "shapely>=2.0.5" in req_txt
+    assert "onnxruntime" in req_txt
     assert "pyobjc-framework-vision>=10.3; sys_platform == 'darwin'" in req_txt
 
     ico_out = icon_gen.generate_app_ico(tmp_path / "test_app.ico")
@@ -1234,10 +1234,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "2.0.1"
-    assert version_info.parse_version_quad(ver_str) == (2, 0, 1, 0)
+    assert ver_str == "3.0.0"
+    assert version_info.parse_version_quad(ver_str) == (3, 0, 0, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "2.0.1.0" in ver_content
+    assert "3.0.0.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1715,7 +1715,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "2.0.1"
+    assert data1["version"] == "3.0.0"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -1744,80 +1744,51 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
 # ===========================================================================
 
 
-def test_v130_ocr_provider_and_convert_options_contracts(tmp_path: Path) -> None:
-    """Verify 4-state OCRProvider enum, custom/winrt aliases, fast default, and key privacy."""
-    assert OCRProvider.AUTO.value == "auto"
-    assert OCRProvider.OFFICIAL.value == "official"
-    assert OCRProvider.OCR_HUB.value == "ocr_hub"
+def test_v300_offline_ocr_provider_and_convert_options_contracts(tmp_path: Path) -> None:
+    """Verify pure-offline OCRProvider enum, legacy cloud alias migration, and accurate default."""
+    assert OCRProvider.NEURAL.value == "neural"
     assert OCRProvider.LOCAL.value == "local"
-    assert OCRProvider("custom") == OCRProvider.OCR_HUB
-    assert OCRProvider("CUSTOM") == OCRProvider.OCR_HUB
-    assert OCRProvider("winrt") == OCRProvider.LOCAL
-    assert OCRProvider("WINRT") == OCRProvider.LOCAL
-    assert VALID_OCR_HUB_MODELS == ("accurate", "fast")
-    assert normalize_ocr_hub_model("fast") == "fast"
-    assert normalize_ocr_hub_model("FAST") == "fast"
-    assert normalize_ocr_hub_model("accurate") == "accurate"
-    assert normalize_ocr_hub_model("ACCURATE") == "accurate"
-    assert normalize_ocr_hub_model("invalid-tier") == "fast"
-    assert normalize_ocr_hub_model(None) == "fast"
+    for legacy_cloud in ("auto", "official", "ocr_hub", "custom", "OFFICIAL", "CUSTOM"):
+        assert OCRProvider(legacy_cloud) == OCRProvider.NEURAL
+    for legacy_local in ("winrt", "WINRT", "vision", "system"):
+        assert OCRProvider(legacy_local) == OCRProvider.LOCAL
 
-    # Defaults (custom OCR Hub URL is strictly empty by default in v1.3.2)
+    assert VALID_OCR_MODELS == ("accurate", "fast")
+    assert DEFAULT_OCR_MODEL == "accurate"
+    assert normalize_ocr_model("fast") == "fast"
+    assert normalize_ocr_model("FAST") == "fast"
+    assert normalize_ocr_model("accurate") == "accurate"
+    assert normalize_ocr_model("ACCURATE") == "accurate"
+    assert normalize_ocr_model("invalid-tier") == "accurate"
+    assert normalize_ocr_model(None) == "accurate"
+
     d = ConvertOptions()
-    assert d.ocr_provider == OCRProvider.AUTO
-    assert d.ocr_hub_url == DEFAULT_OCR_HUB_URL == ""
-    assert d.ocr_hub_key == ""
-    assert d.ocr_hub_model == "fast"
-
-    # Legacy "winrt", "custom", and invalid model normalization on construction & from_dict
-    legacy = ConvertOptions(ocr_provider="winrt", ocr_hub_model="turbo")  # type: ignore[arg-type]
-    assert legacy.ocr_provider == OCRProvider.LOCAL
-    assert legacy.ocr_hub_model == "fast"
-
-    custom_alias = ConvertOptions(ocr_provider="custom", ocr_hub_model="accurate")  # type: ignore[arg-type]
-    assert custom_alias.ocr_provider == OCRProvider.OCR_HUB
-    assert custom_alias.ocr_hub_model == "accurate"
-
-    official_opts = ConvertOptions(ocr_provider=OCRProvider.OFFICIAL)
-    assert ConvertOptions.from_dict(official_opts.to_dict()) == official_opts
-    assert official_opts.to_dict()["ocr_provider"] == "official"
+    assert d.ocr_provider == OCRProvider.NEURAL
+    assert d.ocr_model == "accurate"
+    assert not hasattr(d, "ocr_hub_url")
+    assert not hasattr(d, "ocr_hub_key")
 
     from_legacy_dict = ConvertOptions.from_dict(
-        {"ocr_provider": "winrt", "ocr_hub_model": "unknown"}
+        {
+            "ocr_provider": "official",
+            "ocr_hub_url": "43.155.231.14:18620",
+            "ocr_hub_key": "sk-legacy",
+        }
     )
-    assert from_legacy_dict.ocr_provider == OCRProvider.LOCAL
-    assert from_legacy_dict.ocr_hub_url == ""
-    assert from_legacy_dict.ocr_hub_key == ""
-    assert from_legacy_dict.ocr_hub_model == "fast"
+    assert from_legacy_dict.ocr_provider == OCRProvider.NEURAL
+    assert from_legacy_dict.ocr_model == "accurate"
+    serialized = from_legacy_dict.to_dict()
+    assert serialized["ocr_provider"] == "neural"
+    assert serialized["ocr_model"] == "accurate"
+    assert "ocr_hub_url" not in serialized
+    assert "ocr_hub_key" not in serialized
 
-    # Full IPC roundtrip includes ocr_hub_key, while public/history never leaks it
-    secret_key = "sk-ocrhub-super-secret-token"
-    hub_opts = ConvertOptions(
-        ocr_provider=OCRProvider.OCR_HUB,
-        ocr_hub_url="192.168.1.50:18620",
-        ocr_hub_key=secret_key,
-        ocr_hub_model="accurate",
-    )
-    ipc_dict = hub_opts.to_dict()
-    assert ipc_dict["ocr_provider"] == "ocr_hub"
-    assert ipc_dict["ocr_hub_url"] == "192.168.1.50:18620"
-    assert ipc_dict["ocr_hub_key"] == secret_key
-    assert ipc_dict["ocr_hub_model"] == "accurate"
-    assert ConvertOptions.from_dict(ipc_dict) == hub_opts
-
-    pub_dict = hub_opts.to_public_dict()
-    assert "ocr_hub_key" not in pub_dict
-    assert secret_key not in json.dumps(pub_dict)
-
-    # Preset application preserves OCR Hub configuration
-    preset_merged = apply_preset(PresetId.SCAN, base=hub_opts)
+    fast_opts = ConvertOptions(ocr_provider=OCRProvider.NEURAL, ocr_model="fast")
+    preset_merged = apply_preset(PresetId.SCAN, base=fast_opts)
     assert preset_merged.ocr_mode == OCRMode.FORCE
-    assert preset_merged.ocr_provider == OCRProvider.OCR_HUB
-    assert preset_merged.ocr_hub_url == "192.168.1.50:18620"
-    assert preset_merged.ocr_hub_key == secret_key
-    assert preset_merged.ocr_hub_model == "accurate"
+    assert preset_merged.ocr_provider == OCRProvider.NEURAL
+    assert preset_merged.ocr_model == "fast"
 
-    # HistoryStore & ConvertReport never store ocr_hub_key
     rep = ConvertReport(
         task_id="t-sec",
         source_path="doc.pdf",
@@ -1825,147 +1796,64 @@ def test_v130_ocr_provider_and_convert_options_contracts(tmp_path: Path) -> None
         status=QueueItemStatus.DONE,
         error_code=ErrorCode.OK,
     )
-    assert "ocr_hub_key" not in rep.to_dict()
     store = HistoryStore(tmp_path / "sec_history.db")
     store.add_report(rep)
     rec = store.list_records(limit=1)[0]
     assert "ocr_hub_key" not in rec.to_dict()
 
 
-def test_v130_app_config_ocr_hub_persistence_and_legacy_migration(tmp_path: Path) -> None:
-    """Verify AppConfig persists 4-state OCRProvider & OCR Hub fields without overwriting custom URL."""
-    cfg_file = tmp_path / "v13_config.json"
+def test_v300_app_config_offline_ocr_persistence_and_legacy_migration(tmp_path: Path) -> None:
+    """Verify AppConfig persists pure-offline OCR settings and strips legacy cloud keys."""
+    cfg_file = tmp_path / "v30_config.json"
     mgr = ConfigManager(cfg_file)
 
     cfg = mgr.load()
-    assert cfg.ocr_provider == OCRProvider.AUTO
-    assert cfg.ocr_hub_url == ""
-    assert cfg.ocr_hub_key == ""
-    assert cfg.ocr_hub_model == "fast"
+    assert cfg.ocr_provider == OCRProvider.NEURAL
+    assert cfg.ocr_model == "accurate"
 
     opts = cfg.to_convert_options()
-    opts.ocr_provider = OCRProvider.OCR_HUB
-    opts.ocr_hub_url = "https://ocr.example.com:8443"
-    opts.ocr_hub_key = "hub-secret-123"
-    opts.ocr_hub_model = "accurate"
+    opts.ocr_provider = OCRProvider.NEURAL
+    opts.ocr_model = "fast"
     cfg.update_from_options(opts)
     mgr.save(cfg)
 
     reloaded = ConfigManager(cfg_file).load()
-    assert reloaded.ocr_provider == OCRProvider.OCR_HUB
-    assert reloaded.ocr_hub_url == "https://ocr.example.com:8443"
-    assert reloaded.ocr_hub_key == "hub-secret-123"
-    assert reloaded.ocr_hub_model == "accurate"
-    reloaded_opts = reloaded.to_convert_options()
-    assert reloaded_opts.ocr_provider == OCRProvider.OCR_HUB
-    assert reloaded_opts.ocr_hub_url == "https://ocr.example.com:8443"
-    assert reloaded_opts.ocr_hub_key == "hub-secret-123"
-    assert reloaded_opts.ocr_hub_model == "accurate"
+    assert reloaded.ocr_provider == OCRProvider.NEURAL
+    assert reloaded.ocr_model == "fast"
 
-    # Switching to OFFICIAL / AUTO preserves user's saved custom ocr_hub_url & ocr_hub_key
-    reloaded_opts.ocr_provider = OCRProvider.OFFICIAL
-    reloaded.update_from_options(reloaded_opts)
-    mgr.save(reloaded)
-    official_reloaded = ConfigManager(cfg_file).load()
-    assert official_reloaded.ocr_provider == OCRProvider.OFFICIAL
-    assert official_reloaded.ocr_hub_url == "https://ocr.example.com:8443"
-    assert official_reloaded.ocr_hub_key == "hub-secret-123"
-
-    # Legacy config.json missing V1.3 fields or using "winrt" / "custom"
-    raw = json.loads(cfg_file.read_text(encoding="utf-8"))
-    raw["ocr_provider"] = "custom"
-    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
-    assert ConfigManager(cfg_file).load().ocr_provider == OCRProvider.OCR_HUB
-
-    raw["ocr_provider"] = "winrt"
-    raw["ocr_hub_model"] = "bogus"
-    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
-    winrt_cfg = ConfigManager(cfg_file).load()
-    assert winrt_cfg.ocr_provider == OCRProvider.LOCAL
-    assert winrt_cfg.ocr_hub_model == "fast"
-
-    for k in ("ocr_provider", "ocr_hub_url", "ocr_hub_key", "ocr_hub_model"):
-        raw.pop(k, None)
-    cfg_file.write_text(json.dumps(raw), encoding="utf-8")
-    missing_cfg = ConfigManager(cfg_file).load()
-    assert missing_cfg.ocr_provider == OCRProvider.AUTO
-    assert missing_cfg.ocr_hub_url == ""
-    assert missing_cfg.ocr_hub_key == ""
-    assert missing_cfg.ocr_hub_model == "fast"
-
-
-def test_v132_custom_ocr_url_empty_default_official_sanitization_and_legacy_migration(
-    tmp_path: Path,
-) -> None:
-    """Verify v1.3.2 empty default custom URL, 43.155.231.14 sanitization, and legacy 127.0.0.1:18620 migration."""
-    assert ConvertOptions().ocr_hub_url == ""
-    assert AppConfig().ocr_hub_url == ""
-
-    # 1. Official server host (43.155.231.14) must NEVER enter ConvertOptions or AppConfig or disk
-    official_variants = (
-        "43.155.231.14",
-        "43.155.231.14:18620",
-        "http://43.155.231.14:18620",
-        "https://43.155.231.14:18620/v1/ocr",
-        "ocrhub://43.155.231.14:18620/",
-        "  http://43.155.231.14:18620  ",
+    # Legacy v1/v2 config.json with cloud fields migrates to offline NEURAL + accurate and strips cloud keys
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "ocr_provider": "official",
+                "ocr_hub_url": "http://43.155.231.14:18620",
+                "ocr_hub_key": "sk-old-cloud",
+                "ocr_hub_model": "fast",
+            }
+        ),
+        encoding="utf-8",
     )
-    for raw_off in official_variants:
-        opts = ConvertOptions(ocr_provider=OCRProvider.OCR_HUB, ocr_hub_url=raw_off)
-        assert opts.ocr_hub_url == ""
-        assert opts.to_dict()["ocr_hub_url"] == ""
-        assert ConvertOptions.from_dict({"ocr_provider": "ocr_hub", "ocr_hub_url": raw_off}).ocr_hub_url == ""
-
-        cfg = AppConfig(ocr_provider=OCRProvider.OCR_HUB, ocr_hub_url=raw_off)
-        assert cfg.ocr_hub_url == ""
-        assert cfg.to_dict()["ocr_hub_url"] == ""
-        assert AppConfig.from_dict({"ocr_provider": "ocr_hub", "ocr_hub_url": raw_off}).ocr_hub_url == ""
-
-        cfg_mut = AppConfig()
-        cfg_mut.ocr_hub_url = raw_off
-        assert cfg_mut.ocr_hub_url == ""
-
-    cfg_path = tmp_path / "sanitized_config.json"
-    mgr = ConfigManager(cfg_path)
-    mgr.update(ocr_provider="ocr_hub", ocr_hub_url="http://43.155.231.14:18620")
-    disk_text = cfg_path.read_text(encoding="utf-8")
+    migrated = ConfigManager(cfg_file).load()
+    assert migrated.ocr_provider == OCRProvider.NEURAL
+    assert migrated.ocr_model == "accurate"
+    ConfigManager(cfg_file).save(migrated)
+    disk_text = cfg_file.read_text(encoding="utf-8")
     assert "43.155.231.14" not in disk_text
-    assert ConfigManager(cfg_path).load().ocr_hub_url == ""
+    assert "ocr_hub_url" not in disk_text
+    assert "ocr_hub_key" not in disk_text
 
-    # 2. Legacy v1.3.0/v1.3.1 default ("127.0.0.1:18620" / "http://127.0.0.1:18620") migrated to ""
-    #    whenever ocr_provider != OCRProvider.OCR_HUB
-    for prov in ("auto", "official", "local", "winrt", None):
-        for legacy_url in ("127.0.0.1:18620", "http://127.0.0.1:18620", "http://127.0.0.1:18620/"):
-            payload: dict[str, object] = {"ocr_hub_url": legacy_url}
-            if prov is not None:
-                payload["ocr_provider"] = prov
-            migrated = AppConfig.from_dict(payload)
-            assert migrated.ocr_hub_url == "", f"Failed to clear {legacy_url!r} for provider={prov!r}"
-
-    # 3. If user was ALREADY actively using custom mode ("ocr_hub" / "custom"), preserve their local 127.0.0.1:18620
-    kept_hub = AppConfig.from_dict({"ocr_provider": "ocr_hub", "ocr_hub_url": "127.0.0.1:18620"})
-    assert kept_hub.ocr_provider == OCRProvider.OCR_HUB
-    assert kept_hub.ocr_hub_url == "127.0.0.1:18620"
-
-    kept_custom_alias = AppConfig.from_dict(
-        {"ocr_provider": "custom", "ocr_hub_url": "http://127.0.0.1:18620/"}
-    )
-    assert kept_custom_alias.ocr_provider == OCRProvider.OCR_HUB
-    assert kept_custom_alias.ocr_hub_url == "http://127.0.0.1:18620/"
-
-    # 4. Non-default custom LAN/HTTPS URL is preserved even when ocr_provider != OCR_HUB
-    kept_lan = AppConfig.from_dict({"ocr_provider": "auto", "ocr_hub_url": "192.168.1.50:18620"})
-    assert kept_lan.ocr_provider == OCRProvider.AUTO
-    assert kept_lan.ocr_hub_url == "192.168.1.50:18620"
+    # Legacy "winrt" migrates to OCRProvider.LOCAL
+    cfg_file.write_text(json.dumps({"ocr_provider": "winrt"}), encoding="utf-8")
+    assert ConfigManager(cfg_file).load().ocr_provider == OCRProvider.LOCAL
 
 
-def test_v130_cli_ocr_engine_and_hub_flags(tmp_path: Path) -> None:
-    """Verify CLI --ocr-engine (auto/official/ocr_hub/custom/local) and --ocr-hub-* flags."""
+def test_v300_cli_offline_ocr_engine_and_model_flags(tmp_path: Path) -> None:
+    """Verify CLI --ocr-engine {neural,local} and --ocr-model {accurate,fast}, rejecting cloud flags."""
     from inkflow_pdf.cli import _build_parser
 
     captured: list[ConvertOptions] = []
 
-    class _DummyHubWM:
+    class _DummyOfflineWM:
         def convert(
             self,
             task_id: str,
@@ -1994,7 +1882,7 @@ def test_v130_cli_ocr_engine_and_hub_flags(tmp_path: Path) -> None:
         def cancel_all(self) -> None:
             pass
 
-    pdf = tmp_path / "hub_cli.pdf"
+    pdf = tmp_path / "offline_cli.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
 
     code = run_cli(
@@ -2002,86 +1890,35 @@ def test_v130_cli_ocr_engine_and_hub_flags(tmp_path: Path) -> None:
             "convert",
             str(pdf),
             "--ocr-engine",
-            "ocr_hub",
-            "--ocr-hub-url",
-            "10.0.0.8:18620",
-            "--ocr-hub-key",
-            "cli-key-99",
-            "--ocr-hub-model",
+            "neural",
+            "--ocr-model",
             "fast",
             "--quiet",
         ],
-        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+        worker_manager=_DummyOfflineWM(),  # type: ignore[arg-type]
     )
     assert code == EXIT_OK
     assert len(captured) == 1
-    assert captured[0].ocr_provider == OCRProvider.OCR_HUB
-    assert captured[0].ocr_hub_url == "10.0.0.8:18620"
-    assert captured[0].ocr_hub_key == "cli-key-99"
-    assert captured[0].ocr_hub_model == "fast"
-
-    # Explicit --ocr-hub-url without --ocr-engine automatically promotes ocr_provider to OCR_HUB
-    code_url_only = run_cli(
-        ["convert", str(pdf), "--ocr-hub-url", "127.0.0.1:19000", "--quiet"],
-        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
-    )
-    assert code_url_only == EXIT_OK
-    assert captured[1].ocr_provider == OCRProvider.OCR_HUB
-    assert captured[1].ocr_hub_url == "127.0.0.1:19000"
-
-    # Explicit --ocr-engine auto alongside --ocr-hub-url preserves AUTO
-    code_explicit_auto = run_cli(
-        [
-            "convert",
-            str(pdf),
-            "--ocr-engine",
-            "auto",
-            "--ocr-hub-url",
-            "127.0.0.1:19000",
-            "--quiet",
-        ],
-        worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
-    )
-    assert code_explicit_auto == EXIT_OK
-    assert captured[2].ocr_provider == OCRProvider.AUTO
-
-    # --ocr-engine official and --ocr-engine custom
-    assert (
-        run_cli(
-            ["convert", str(pdf), "--ocr-engine", "official", "--quiet"],
-            worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
-        )
-        == EXIT_OK
-    )
-    assert captured[3].ocr_provider == OCRProvider.OFFICIAL
+    assert captured[0].ocr_provider == OCRProvider.NEURAL
+    assert captured[0].ocr_model == "fast"
 
     assert (
         run_cli(
-            [
-                "convert",
-                str(pdf),
-                "--ocr-engine",
-                "custom",
-                "--ocr-hub-url",
-                "10.0.0.9:18620",
-                "--quiet",
-            ],
-            worker_manager=_DummyHubWM(),  # type: ignore[arg-type]
+            ["convert", str(pdf), "--ocr-engine", "local", "--quiet"],
+            worker_manager=_DummyOfflineWM(),  # type: ignore[arg-type]
         )
         == EXIT_OK
     )
-    assert captured[4].ocr_provider == OCRProvider.OCR_HUB
-    assert captured[4].ocr_hub_url == "10.0.0.9:18620"
+    assert captured[1].ocr_provider == OCRProvider.LOCAL
 
-    # Invalid enum choices exit with code 2
-    assert run_cli(["convert", str(pdf), "--ocr-engine", "bad_engine"]) == EXIT_BAD_ARGS
-    assert run_cli(["convert", str(pdf), "--ocr-hub-model", "bad_model"]) == EXIT_BAD_ARGS
+    assert run_cli(["convert", str(pdf), "--ocr-engine", "official"]) == EXIT_BAD_ARGS
+    assert run_cli(["convert", str(pdf), "--ocr-hub-url", "127.0.0.1:18620"]) == EXIT_BAD_ARGS
+    assert run_cli(["convert", str(pdf), "--ocr-model", "bad_model"]) == EXIT_BAD_ARGS
 
-    # Minimalist CLI help check (never exposes official IP or verbose disclaimers)
     parser = _build_parser()
     help_top = parser.format_help()
-    assert "绝不落盘" not in help_top
     assert "43.155.231.14" not in help_top
+    assert "ocr-hub" not in help_top.lower()
 
 
 def test_v130_rthook_stub_crypto_pdfplumber_table_extract() -> None:

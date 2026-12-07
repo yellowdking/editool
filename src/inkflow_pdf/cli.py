@@ -3,8 +3,7 @@
 Usage:
     editool convert <paths...> [-o <dir>] [--mode flowing|exact]
         [--preset general|academic|table|scan] [--pages 1-5]
-        [--ocr auto|force|off] [--ocr-engine auto|official|ocr_hub|custom|local]
-        [--ocr-hub-url <url>] [--ocr-hub-key <key>] [--ocr-hub-model fast|accurate]
+        [--ocr auto|force|off] [--ocr-engine neural|local] [--ocr-model accurate|fast]
         [--body-only] [--keep-toc-in-body] [--password <pw>] [--json-report <file>]
 
 Exit codes:
@@ -37,9 +36,9 @@ from inkflow_pdf.core.models import (
     OCRProvider,
     PresetId,
     QueueItemStatus,
-    VALID_OCR_HUB_MODELS,
+    VALID_OCR_MODELS,
     error_message_zh,
-    normalize_ocr_hub_model,
+    normalize_ocr_model,
 )
 from inkflow_pdf.core.page_range import PageRangeError, parse_page_range
 from inkflow_pdf.core.presets import apply_preset
@@ -108,28 +107,16 @@ def _build_parser() -> argparse.ArgumentParser:
     conv.add_argument(
         "--ocr-engine",
         dest="ocr_engine",
-        choices=["auto", "official", "ocr_hub", "custom", "local"],
+        choices=["neural", "local"],
         default=None,
-        help="OCR 识别引擎: auto / official / ocr_hub / custom / local",
+        help="本地离线 OCR 引擎: neural / local",
     )
     conv.add_argument(
-        "--ocr-hub-url",
-        dest="ocr_hub_url",
+        "--ocr-model",
+        dest="ocr_model",
+        choices=list(VALID_OCR_MODELS),
         default=None,
-        help="OCR Hub 服务地址（如 127.0.0.1:18620）",
-    )
-    conv.add_argument(
-        "--ocr-hub-key",
-        dest="ocr_hub_key",
-        default=None,
-        help="OCR Hub 访问密钥",
-    )
-    conv.add_argument(
-        "--ocr-hub-model",
-        dest="ocr_hub_model",
-        choices=list(VALID_OCR_HUB_MODELS),
-        default=None,
-        help="OCR Hub 识别精度: accurate / fast",
+        help="离线识别精度: accurate / fast",
     )
     conv.add_argument(
         "--hf",
@@ -265,14 +252,8 @@ def run_cli(
         options.ocr_mode = OCRMode(args.ocr)
     if args.ocr_engine is not None:
         options.ocr_provider = OCRProvider(args.ocr_engine)
-    if args.ocr_hub_url is not None:
-        options.ocr_hub_url = str(args.ocr_hub_url).strip()
-        if args.ocr_engine is None:
-            options.ocr_provider = OCRProvider.OCR_HUB
-    if args.ocr_hub_key is not None:
-        options.ocr_hub_key = str(args.ocr_hub_key)
-    if args.ocr_hub_model is not None:
-        options.ocr_hub_model = normalize_ocr_hub_model(args.ocr_hub_model)
+    if args.ocr_model is not None:
+        options.ocr_model = normalize_ocr_model(args.ocr_model)
     if args.hf is not None:
         options.hf_mode = HeaderFooterMode(args.hf)
     options.conflict_policy = ConflictPolicy(args.conflict)

@@ -165,16 +165,6 @@ class OCRPageResult:
         return not any(line.text.strip() for line in self.lines)
 
 
-@dataclass
-class OCRHubProbeResult:
-    """Connectivity and authentication probe result for an OCR Hub endpoint."""
-
-    ok: bool
-    latency_ms: int = 0
-    message: str = ""
-    version: str = ""
-
-
 class OCRBackend(ABC):
     """Abstract interface for OCR backends."""
 

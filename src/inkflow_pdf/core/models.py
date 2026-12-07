@@ -60,43 +60,30 @@ class OCRMode(str, Enum):
 
 
 class OCRProvider(str, Enum):
-    """OCR engine routing provider."""
+    """Pure-offline OCR engine provider."""
 
-    AUTO = "auto"
-    OFFICIAL = "official"
-    OCR_HUB = "ocr_hub"
+    NEURAL = "neural"
     LOCAL = "local"
 
     @classmethod
     def _missing_(cls, value: object) -> OCRProvider | None:
         if isinstance(value, str):
             norm = value.strip().lower()
-            if norm == "custom":
-                return cls.OCR_HUB
-            if norm == "winrt":
+            if norm in ("auto", "official", "ocr_hub", "custom", "builtin"):
+                return cls.NEURAL
+            if norm in ("winrt", "vision", "system"):
                 return cls.LOCAL
         return None
 
 
-VALID_OCR_HUB_MODELS: tuple[str, ...] = ("accurate", "fast")
-DEFAULT_OCR_HUB_URL = ""
-_OFFICIAL_OCR_HUB_HOST = "43.155.231.14"
+VALID_OCR_MODELS: tuple[str, ...] = ("accurate", "fast")
+DEFAULT_OCR_MODEL: str = "accurate"
 
 
-def sanitize_ocr_hub_url(value: Any) -> str:
-    """Normalize custom OCR Hub URL and strip any official server host exposure."""
-    if value is None:
-        return ""
-    cleaned = str(value).strip()
-    if not cleaned or _OFFICIAL_OCR_HUB_HOST in cleaned:
-        return ""
-    return cleaned
-
-
-def normalize_ocr_hub_model(value: Any) -> str:
-    """Normalize OCR Hub recognition model tier to 'accurate' or 'fast' (default 'fast')."""
+def normalize_ocr_model(value: Any) -> str:
+    """Normalize local neural OCR model tier to ``'accurate'`` (default) or ``'fast'``."""
     s = str(value or "").strip().lower()
-    return s if s in VALID_OCR_HUB_MODELS else "fast"
+    return "fast" if s == "fast" else DEFAULT_OCR_MODEL
 
 
 class HeaderFooterMode(str, Enum):
@@ -434,10 +421,8 @@ class ConvertOptions:
     preset: PresetId = PresetId.GENERAL
     ocr_mode: OCRMode = OCRMode.AUTO
     ocr_lang: str = "zh-Hans"
-    ocr_provider: OCRProvider = OCRProvider.AUTO
-    ocr_hub_url: str = DEFAULT_OCR_HUB_URL
-    ocr_hub_key: str = ""
-    ocr_hub_model: str = "fast"
+    ocr_provider: OCRProvider = OCRProvider.NEURAL
+    ocr_model: str = DEFAULT_OCR_MODEL
     hf_mode: HeaderFooterMode = HeaderFooterMode.NATIVE
     keep_images: bool = True
     remove_watermarks: bool = True
@@ -461,11 +446,9 @@ class ConvertOptions:
 
     def __post_init__(self) -> None:
         self.ocr_provider = _enum_from(
-            OCRProvider, self.ocr_provider, OCRProvider.AUTO
+            OCRProvider, self.ocr_provider, OCRProvider.NEURAL
         )
-        self.ocr_hub_url = sanitize_ocr_hub_url(self.ocr_hub_url)
-        self.ocr_hub_key = "" if self.ocr_hub_key is None else str(self.ocr_hub_key)
-        self.ocr_hub_model = normalize_ocr_hub_model(self.ocr_hub_model)
+        self.ocr_model = normalize_ocr_model(self.ocr_model)
         if isinstance(self.zones, Mapping):
             self.zones = RecognitionZones.from_dict(self.zones)
         elif self.zones is not None and not isinstance(self.zones, RecognitionZones):
@@ -484,11 +467,9 @@ class ConvertOptions:
             "ocr_mode": self.ocr_mode.value,
             "ocr_lang": self.ocr_lang,
             "ocr_provider": _enum_from(
-                OCRProvider, self.ocr_provider, OCRProvider.AUTO
+                OCRProvider, self.ocr_provider, OCRProvider.NEURAL
             ).value,
-            "ocr_hub_url": sanitize_ocr_hub_url(self.ocr_hub_url),
-            "ocr_hub_key": "" if self.ocr_hub_key is None else str(self.ocr_hub_key),
-            "ocr_hub_model": normalize_ocr_hub_model(self.ocr_hub_model),
+            "ocr_model": normalize_ocr_model(self.ocr_model),
             "hf_mode": self.hf_mode.value,
             "keep_images": bool(self.keep_images),
             "remove_watermarks": bool(self.remove_watermarks),
@@ -514,10 +495,8 @@ class ConvertOptions:
         }
 
     def to_public_dict(self) -> dict[str, Any]:
-        """Serialize options without sensitive credentials (omits ``ocr_hub_key``)."""
-        payload = self.to_dict()
-        payload.pop("ocr_hub_key", None)
-        return payload
+        """Serialize options for history / report persistence."""
+        return self.to_dict()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> ConvertOptions:
@@ -527,10 +506,6 @@ class ConvertOptions:
         selected_pages = (
             [int(p) for p in raw_pages] if isinstance(raw_pages, (list, tuple)) else None
         )
-        raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
-        hub_url = sanitize_ocr_hub_url(raw_hub_url)
-        raw_hub_key = data.get("ocr_hub_key", "")
-        hub_key = "" if raw_hub_key is None else str(raw_hub_key)
         raw_zones = data.get("zones")
         if isinstance(raw_zones, RecognitionZones):
             zones: RecognitionZones | None = raw_zones
@@ -538,17 +513,16 @@ class ConvertOptions:
             zones = RecognitionZones.from_dict(raw_zones)
         else:
             zones = None
+        raw_model = data.get("ocr_model", DEFAULT_OCR_MODEL)
         return cls(
             mode=_enum_from(ConvertMode, data.get("mode"), ConvertMode.FLOWING),
             preset=_enum_from(PresetId, data.get("preset"), PresetId.GENERAL),
             ocr_mode=_enum_from(OCRMode, data.get("ocr_mode"), OCRMode.AUTO),
             ocr_lang=str(data.get("ocr_lang", "zh-Hans")),
             ocr_provider=_enum_from(
-                OCRProvider, data.get("ocr_provider"), OCRProvider.AUTO
+                OCRProvider, data.get("ocr_provider"), OCRProvider.NEURAL
             ),
-            ocr_hub_url=hub_url,
-            ocr_hub_key=hub_key,
-            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "fast")),
+            ocr_model=normalize_ocr_model(raw_model),
             hf_mode=_enum_from(
                 HeaderFooterMode, data.get("hf_mode"), HeaderFooterMode.NATIVE
             ),
@@ -1022,7 +996,7 @@ __all__ = [
     "ConvertOptions",
     "ConvertProgress",
     "ConvertReport",
-    "DEFAULT_OCR_HUB_URL",
+    "DEFAULT_OCR_MODEL",
     "DocKind",
     "ErrorCode",
     "FilePreflight",
@@ -1035,11 +1009,10 @@ __all__ = [
     "PresetId",
     "QueueItemStatus",
     "RecognitionZones",
-    "VALID_OCR_HUB_MODELS",
+    "VALID_OCR_MODELS",
     "ZoneExtractPolicy",
     "ZoneRect",
     "error_message_zh",
-    "normalize_ocr_hub_model",
-    "sanitize_ocr_hub_url",
+    "normalize_ocr_model",
     "utc_now_iso",
 ]

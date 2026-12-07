@@ -1,27 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller cross-platform specification for EdiTool v2.0 (Windows --onefile & macOS .app).
+"""PyInstaller cross-platform specification for EdiTool v3.0 (Windows --onefile & macOS .app).
 
 Guarantees:
 - Windows: Single-file executable ``dist/EdiTool.exe`` (``exclude_binaries=False``, ``console=False``,
-  ``disable_windowed_traceback=True``, ``upx=False``) with embedded 7-size ``.ico``
-  and Windows PE ``VSVersionInfo`` (~66 MiB, strictly <= 100 MiB).
+  ``disable_windowed_traceback=True``, ``upx=False``) with embedded 7-size ``.ico``,
+  Windows PE ``VSVersionInfo``, and bundled offline neural OCR ONNX models.
 - macOS: Signed ``dist/EdiTool.app`` bundle (``arm64`` / ``x64``, ``LSMinimumSystemVersion=14.0``,
-  ``.icns``, ``CFBundleDocumentTypes`` for ``.pdf``, DMG <= 75 MiB).
-- Explicitly collects ``pypdfium2_raw`` (``pdfium.dll`` / ``libpdfium.dylib``), platform OCR
-  bindings (Windows ``winrt`` / macOS ``Vision``), ``python-docx`` template, and Chinese/Unicode CMaps.
-- Cross-version safe across Python 3.12-3.15 (collects ``abi3t-compat/python3t.dll``
-  only when present on Python 3.15+).
-- Strips dead/unused heavy modules (``cryptography``/``cffi``, pure JP/KR CMaps,
-  ``cv2``, ``pdf2docx``, ``fontTools``, ``lxml.objectify/html/sax/isoschematron``,
-  ``numpy.random/fft/f2py/testing``, ``PIL._imagingft/_imagingtk/_imagingcms`` & cold
-  image plugins, duplicate VC++ runtimes, unused Qt6 modules & ``qjpeg``).
+  ``.icns``, ``CFBundleDocumentTypes`` for ``.pdf``) with bundled offline neural OCR ONNX models.
+- Explicitly collects ``pypdfium2_raw``, bundled PP-OCRv6 + PP-LCNet ``.onnx`` weights,
+  ``cv2``, ``shapely``, ``onnxruntime`` (or ``openvino`` on Python 3.15+), platform OCR bindings
+  (Windows ``winrt`` / macOS ``Vision``), ``python-docx`` template, and Chinese/Unicode CMaps.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 import runpy
 import sys as _sys
-from pathlib import Path
 from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
@@ -30,7 +25,7 @@ from PyInstaller.utils.hooks import (
 
 IS_WIN = _sys.platform == "win32"
 IS_MACOS = _sys.platform == "darwin"
-APP_VERSION = "2.0.1"
+APP_VERSION = "3.0.0"
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
@@ -38,12 +33,22 @@ ENTRY_SCRIPT = SRC_DIR / "inkflow_pdf" / "main.py"
 RTHOOK_CRYPTO = REPO_ROOT / "packaging" / "rthook_stub_crypto.py"
 ICON_PATH = REPO_ROOT / "packaging" / "assets" / ("app.icns" if IS_MACOS else "app.ico")
 VERSION_INFO_PATH = REPO_ROOT / "build" / "version_info.txt"
+OCR_MODELS_DIR = SRC_DIR / "inkflow_pdf" / "engine" / "ocr" / "models"
+REQUIRED_ONNX_MODELS = (
+    "cls.onnx",
+    "det_fast.onnx",
+    "rec_fast.onnx",
+    "det_accurate.onnx",
+    "rec_accurate.onnx",
+)
 
-# Ensure icon and PE version resource exist even when pyinstaller is invoked directly
+# Ensure icon, PE version resource, and bundled offline ONNX models exist
 if not ICON_PATH.is_file():
     runpy.run_path(str(REPO_ROOT / "packaging" / "icon_gen.py"), run_name="__main__")
-if IS_WIN and not VERSION_INFO_PATH.is_file():
+if IS_WIN:
     runpy.run_path(str(REPO_ROOT / "packaging" / "version_info.py"), run_name="__main__")
+if not all((OCR_MODELS_DIR / fn).is_file() for fn in REQUIRED_ONNX_MODELS):
+    runpy.run_path(str(REPO_ROOT / "packaging" / "fetch_ocr_models.py"), run_name="__main__")
 
 # ---------------------------------------------------------------------------
 # Explicit Binary & Data Collection
@@ -53,7 +58,7 @@ collected_binaries: list[tuple[str, str]] = []
 collected_datas: list[tuple[str, str]] = []
 hidden_imports: list[str] = []
 
-# 1. All inkflow_pdf submodules (entry lazily imports worker, cli, ui, engine)
+# 1. All inkflow_pdf submodules + 5 bundled offline ONNX neural weights
 hidden_imports += collect_submodules("inkflow_pdf")
 hidden_imports += [
     "inkflow_pdf.engine.pipeline",
@@ -64,7 +69,13 @@ hidden_imports += [
     "inkflow_pdf.engine.exact_converter",
     "inkflow_pdf.engine.cjk_fonts",
     "inkflow_pdf.engine.ooxml_sanitizer",
+    "inkflow_pdf.engine.ocr.neural_ocr",
 ]
+for _onnx_name in REQUIRED_ONNX_MODELS:
+    _onnx_file = OCR_MODELS_DIR / _onnx_name
+    if not _onnx_file.is_file():
+        raise RuntimeError(f"Required offline OCR model missing: {_onnx_file}")
+    collected_datas.append((str(_onnx_file), "inkflow_pdf/engine/ocr/models"))
 
 # 2. pypdfium2_raw (pdfium.dll on Windows / libpdfium.dylib on macOS + version.json)
 collected_binaries += collect_dynamic_libs("pypdfium2_raw")
@@ -80,7 +91,66 @@ try:
 except Exception as exc:
     raise RuntimeError(f"Failed to locate pypdfium2_raw/{_PDFIUM_LIB_NAME}: {exc}") from exc
 
-# 3. Platform-specific offline OCR runtime
+# 3. Neural OCR native dependencies: cv2, shapely, and onnxruntime (or openvino on Python 3.15+)
+hidden_imports += ["cv2"]
+collected_binaries += collect_dynamic_libs("cv2")
+
+collected_binaries += collect_dynamic_libs("shapely")
+hidden_imports += [
+    m
+    for m in collect_submodules("shapely")
+    if ".tests" not in m and not m.endswith(".conftest")
+]
+
+_HAS_ORT = False
+try:
+    import onnxruntime as _ort_pkg  # noqa: F401
+
+    _HAS_ORT = True
+    collected_binaries += collect_dynamic_libs("onnxruntime")
+    collected_datas += collect_data_files("onnxruntime")
+    hidden_imports += [
+        m
+        for m in collect_submodules("onnxruntime")
+        if not m.startswith(("onnxruntime.tools", "onnxruntime.transformers", "onnxruntime.quantization"))
+    ]
+except ImportError:
+    pass
+
+if not _HAS_ORT:
+    try:
+        import openvino as _ov_pkg
+
+        _ov_root = Path(_ov_pkg.__file__).resolve().parent
+        _ov_keep_dlls = {
+            "openvino.dll",
+            "openvino_c.dll",
+            "openvino_intel_cpu_plugin.dll",
+            "openvino_onnx_frontend.dll",
+        }
+        for _ov_lib in sorted((_ov_root / "libs").glob("*")):
+            if not _ov_lib.is_file():
+                continue
+            _lname = _ov_lib.name.lower()
+            if _lname in _ov_keep_dlls or _lname.startswith("tbb") or _lname.endswith(".xml"):
+                collected_binaries.append((str(_ov_lib), "openvino/libs"))
+        hidden_imports += [
+            m
+            for m in collect_submodules("openvino")
+            if not m.startswith(
+                (
+                    "openvino.tools",
+                    "openvino.frontend.pytorch",
+                    "openvino.frontend.tensorflow",
+                    "openvino.frontend.paddle",
+                    "openvino.frontend.jax",
+                )
+            )
+        ]
+    except ImportError as exc:
+        raise RuntimeError("Neither onnxruntime nor openvino is installed for neural OCR!") from exc
+
+# 4. Platform-specific system OCR runtime (secondary local option)
 if IS_WIN:
     winrt_submodules = [
         "winrt",
@@ -119,11 +189,11 @@ if IS_WIN:
 if IS_MACOS:
     hidden_imports += ["objc", "Foundation", "Vision", "Quartz", "CoreML", "Cocoa"]
 
-# 4. python-docx templates & pdfminer CJK CMaps
+# 5. python-docx templates & pdfminer CJK CMaps
 collected_datas += collect_data_files("docx")
 collected_datas += collect_data_files("pdfminer")
 
-# 5. Optional Python 3.15+ abi3t compatibility shim (Windows abi3t-compat/python3t.dll).
+# 6. Optional Python 3.15+ abi3t compatibility shim (Windows abi3t-compat/python3t.dll).
 if IS_WIN:
     _seen_abi3t_dlls: set[str] = set()
     for _py_root in (
@@ -229,16 +299,12 @@ hidden_imports += [
 # ---------------------------------------------------------------------------
 
 EXCLUDED_MODULES = [
-    # Removed/unused heavy dependencies
-    "cv2",
     "pdf2docx",
     "fontTools",
-    # Transitive pdfminer crypto dependencies (PDFs decrypted in-memory by PyMuPDF; stubbed via rthook)
     "cryptography",
     "cffi",
     "_cffi_backend",
     "pycparser",
-    # Unused lxml extensions (python-docx & ooxml_sanitizer only use etree + _elementpath)
     "lxml.objectify",
     "lxml.html",
     "lxml.sax",
@@ -246,20 +312,14 @@ EXCLUDED_MODULES = [
     "lxml.isoschematron",
     "lxml.cssselect",
     "lxml.doctestcompare",
-    # Unused NumPy subpackages (OCR/image array ops only use core ndarray/linalg)
-    "numpy.random",
-    "numpy.fft",
     "numpy.f2py",
     "numpy.testing",
-    "numpy.polynomial",
-    # Unused Pillow native extensions & cold raster plugins
     "PIL._imagingft",
     "PIL._imagingtk",
     "PIL.ImageTk",
     "PIL._imagingcms",
     "PIL.ImageCms",
     *_COLD_PIL_PLUGIN_MODULES,
-    # Unused stdlib test/RPC frameworks & dev-only packages
     "unittest",
     "xmlrpc",
     "fire",
@@ -275,19 +335,16 @@ EXCLUDED_MODULES = [
     "iniconfig",
     "doctest",
     "pydoc",
-    "onnxruntime",
     "rapidocr",
     "rapidocr_onnxruntime",
     "pikepdf",
     "pypdf",
-    "shapely",
     "psutil",
     "matplotlib",
     "scipy",
     "pandas",
     "IPython",
     "jupyter",
-    # Unused PySide6 modules
     "PySide6.QtWebEngine",
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebEngineWidgets",
@@ -334,6 +391,8 @@ EXCLUDED_MODULES = [
     "PySide6.QtLabsStyleKit",
     "PySide6.QtLottie",
 ]
+if _HAS_ORT:
+    EXCLUDED_MODULES.append("openvino")
 if not IS_MACOS:
     EXCLUDED_MODULES.extend(
         [
@@ -345,8 +404,13 @@ if not IS_MACOS:
 
 STRIP_BINARY_TOKENS = (
     "opencv_videoio_ffmpeg",
-    "opencv_",
-    "onnxruntime",
+    "openvino_intel_npu",
+    "openvino_intel_gpu",
+    "openvino_pytorch_frontend",
+    "openvino_tensorflow",
+    "openvino_paddle_frontend",
+    "openvino_jax_frontend",
+    "openvino_gguf_frontend",
     "_rust.",
     "_cffi_backend",
     "_imagingft",
@@ -398,7 +462,6 @@ if not IS_MACOS:
     STRIP_BINARY_TOKENS = STRIP_BINARY_TOKENS + ("qicns", "qt6opengl", "qt6dbus")
 
 STRIP_PATH_SEGMENTS = (
-    "/cv2/",
     "/pdf2docx/",
     "/fonttools/",
     "/cryptography/",
@@ -406,8 +469,6 @@ STRIP_PATH_SEGMENTS = (
     ".dist-info/",
     "/lxml/isoschematron/",
     "/lxml/html/",
-    "/numpy/random/",
-    "/numpy/fft/",
     "/numpy/f2py/",
     "/numpy/testing/",
     "/docx/templates/default-docx-template/",
@@ -438,19 +499,14 @@ def _should_strip(dest_name: str, src_path: str) -> bool:
     base = Path(dest_name).name.lower()
     src_base = Path(src_path).name.lower() if src_path else ""
 
-    if base.startswith("cv2.") or src_base.startswith("cv2."):
-        return True
     if ("/lxml/" in norm_dest) and base.startswith("objectify."):
         return True
 
-    # Deduplicate redundant VC++ runtime copies inside PySide6/ and shiboken6/
-    # (root VCRUNTIME140*.dll and PySide6/MSVCP140*.dll remain intact)
     if norm_dest.startswith("/shiboken6/") and base.startswith(("vcruntime140", "msvcp140")):
         return True
     if norm_dest.startswith("/pyside6/") and base.startswith("vcruntime140"):
         return True
 
-    # Keep Chinese (GB/CNS/Big5/HK/ETen) & generic Identity/Unicode CMaps; strip pure JP/KR CMaps
     if "/pdfminer/cmap/" in norm_dest:
         if base.endswith(".py"):
             return False
@@ -468,13 +524,11 @@ def _should_strip(dest_name: str, src_path: str) -> bool:
         if tok in base or tok in src_base:
             return True
 
-    # Keep Chinese & English Qt base translations only; strip rest
     if "/pyside6/translations/" in qt_norm:
         if base in ("qtbase_zh_cn.qm", "qt_zh_cn.qm", "qtbase_en.qm"):
             return False
         return True
 
-    # Keep essential Qt platform, style & icon plugins
     if "/pyside6/plugins/platforms/" in qt_norm:
         if IS_MACOS:
             return base not in ("libqcocoa.dylib", "libqoffscreen.dylib")
@@ -509,7 +563,6 @@ a = Analysis(
     optimize=0,
 )
 
-# Post-filter collected binaries, datas, and pure Python modules to guarantee lean bundle
 a.binaries = [item for item in a.binaries if not _should_strip(item[0], item[1])]
 a.datas = [item for item in a.datas if not _should_strip(item[0], item[1])]
 _COLD_PIL_SET = set(_COLD_PIL_PLUGIN_MODULES) | {"PIL.ImageCms"}
@@ -518,7 +571,6 @@ a.pure = [
     for item in a.pure
     if not item[0].startswith(
         (
-            "cv2",
             "pdf2docx",
             "fontTools",
             "cryptography",
@@ -533,11 +585,16 @@ a.pure = [
 
 # Hard build-time assertions inside spec
 _bin_names = [Path(item[0]).name.lower() for item in a.binaries]
+_data_names = [Path(item[0]).name.lower() for item in a.datas]
 _pure_names = [item[0] for item in a.pure]
 
 assert any(name == _PDFIUM_LIB_NAME.lower() for name in _bin_names), (
     f"Build error: pypdfium2_raw/{_PDFIUM_LIB_NAME} missing from PyInstaller binaries!"
 )
+for _req_onnx in REQUIRED_ONNX_MODELS:
+    assert _req_onnx.lower() in _data_names, (
+        f"Build error: Required offline OCR ONNX model {_req_onnx} missing from PyInstaller datas!"
+    )
 if IS_WIN:
     assert any(
         "winrt" in item[0].lower() and Path(item[0]).suffix.lower() in (".pyd", ".dll")
@@ -553,21 +610,18 @@ elif IS_MACOS:
     assert "libqicns.dylib" in _bin_names, (
         "Build error: Required Qt imageformat plugin (libqicns.dylib) missing!"
     )
-assert any(name.startswith(("_ssl", "libssl", "libcrypto")) for name in _bin_names), (
-    "Build error: OpenSSL/_ssl runtime missing from PyInstaller binaries!"
-)
-assert not any("opencv_videoio_ffmpeg" in name or name.startswith("cv2.") for name in _bin_names), (
-    "Build error: cv2 / opencv_videoio_ffmpeg binary was NOT stripped!"
+assert not any("opencv_videoio_ffmpeg" in name for name in _bin_names), (
+    "Build error: opencv_videoio_ffmpeg binary was NOT stripped!"
 )
 assert not any(
     "_rust." in name or name.startswith("_cffi_backend") or name in ("qjpeg.dll", "libqjpeg.dylib")
     for name in _bin_names
 ), "Build error: cryptography/_cffi_backend/qjpeg binary was NOT stripped!"
 assert not any(
-    mod in ("cv2", "cryptography", "cffi")
-    or mod.startswith(("cv2.", "pdf2docx", "fontTools", "cryptography.", "cffi."))
+    mod in ("cryptography", "cffi")
+    or mod.startswith(("pdf2docx", "fontTools", "cryptography.", "cffi."))
     for mod in _pure_names
-), "Build error: Forbidden pure modules (cv2/pdf2docx/fontTools/cryptography/cffi) leaked into PYZ!"
+), "Build error: Forbidden pure modules (pdf2docx/fontTools/cryptography/cffi) leaked into PYZ!"
 
 pyz = PYZ(a.pure)
 

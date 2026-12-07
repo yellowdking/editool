@@ -1839,9 +1839,7 @@ class WorkbenchPage(QWidget):
                 "body_only",
                 "body_only_keep_toc",
                 "ocr_provider",
-                "ocr_hub_url",
-                "ocr_hub_key",
-                "ocr_hub_model",
+                "ocr_model",
             ):
                 if hasattr(global_opts, attr):
                     setattr(spec.options, attr, getattr(global_opts, attr))

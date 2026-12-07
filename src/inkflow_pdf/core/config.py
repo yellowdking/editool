@@ -8,26 +8,25 @@ Enforces conservative concurrency (default ``max_workers=1``, upper bound ``2``)
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import os
-import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
+import uuid
 
 from inkflow_pdf.core.fs_utils import get_app_data_dir, safe_remove
 from inkflow_pdf.core.models import (
     ConflictPolicy,
     ConvertMode,
     ConvertOptions,
-    DEFAULT_OCR_HUB_URL,
+    DEFAULT_OCR_MODEL,
     HeaderFooterMode,
     OCRMode,
     OCRProvider,
     PresetId,
-    VALID_OCR_HUB_MODELS,
-    normalize_ocr_hub_model,
-    sanitize_ocr_hub_url,
+    VALID_OCR_MODELS,
+    normalize_ocr_model,
 )
 
 CONFIG_SCHEMA_VERSION = 1
@@ -35,7 +34,6 @@ MIN_WORKERS = 1
 MAX_WORKERS = 2
 VALID_THEMES = ("system", "light", "dark")
 VALID_AFTER_CONVERT_ACTIONS = ("none", "open_word_single", "open_dir")
-_LEGACY_DEFAULT_OCR_HUB_URLS = ("127.0.0.1:18620", "http://127.0.0.1:18620")
 
 
 def _clamp_workers(value: Any) -> int:
@@ -81,10 +79,8 @@ class AppConfig:
     last_mode: ConvertMode = ConvertMode.FLOWING
     last_ocr_mode: OCRMode = OCRMode.AUTO
     ocr_lang: str = "zh-Hans"
-    ocr_provider: OCRProvider = OCRProvider.AUTO
-    ocr_hub_url: str = DEFAULT_OCR_HUB_URL
-    ocr_hub_key: str = ""
-    ocr_hub_model: str = "fast"
+    ocr_provider: OCRProvider = OCRProvider.NEURAL
+    ocr_model: str = DEFAULT_OCR_MODEL
     last_hf_mode: HeaderFooterMode = HeaderFooterMode.NATIVE
     keep_images: bool = True
     remove_watermarks: bool = True
@@ -105,22 +101,12 @@ class AppConfig:
         object.__setattr__(
             self,
             "ocr_provider",
-            _enum_parse(OCRProvider, self.ocr_provider, OCRProvider.AUTO),
+            _enum_parse(OCRProvider, self.ocr_provider, OCRProvider.NEURAL),
         )
         object.__setattr__(
             self,
-            "ocr_hub_url",
-            sanitize_ocr_hub_url(self.ocr_hub_url),
-        )
-        object.__setattr__(
-            self,
-            "ocr_hub_key",
-            "" if self.ocr_hub_key is None else str(self.ocr_hub_key),
-        )
-        object.__setattr__(
-            self,
-            "ocr_hub_model",
-            normalize_ocr_hub_model(self.ocr_hub_model),
+            "ocr_model",
+            normalize_ocr_model(self.ocr_model),
         )
 
         norm_action = _normalize_after_convert_action(self.after_convert_action, fallback="")
@@ -139,28 +125,14 @@ class AppConfig:
                 object.__setattr__(
                     self,
                     "ocr_provider",
-                    _enum_parse(OCRProvider, value, OCRProvider.AUTO),
+                    _enum_parse(OCRProvider, value, OCRProvider.NEURAL),
                 )
                 return
-            if name == "ocr_hub_url":
+            if name == "ocr_model":
                 object.__setattr__(
                     self,
-                    "ocr_hub_url",
-                    sanitize_ocr_hub_url(value),
-                )
-                return
-            if name == "ocr_hub_key":
-                object.__setattr__(
-                    self,
-                    "ocr_hub_key",
-                    "" if value is None else str(value),
-                )
-                return
-            if name == "ocr_hub_model":
-                object.__setattr__(
-                    self,
-                    "ocr_hub_model",
-                    normalize_ocr_hub_model(value),
+                    "ocr_model",
+                    normalize_ocr_model(value),
                 )
                 return
             if name == "after_convert_action":
@@ -188,9 +160,7 @@ class AppConfig:
             ocr_mode=self.last_ocr_mode,
             ocr_lang=self.ocr_lang,
             ocr_provider=self.ocr_provider,
-            ocr_hub_url=self.ocr_hub_url,
-            ocr_hub_key=self.ocr_hub_key,
-            ocr_hub_model=self.ocr_hub_model,
+            ocr_model=self.ocr_model,
             hf_mode=self.last_hf_mode,
             keep_images=self.keep_images,
             remove_watermarks=self.remove_watermarks,
@@ -210,9 +180,7 @@ class AppConfig:
         self.last_ocr_mode = options.ocr_mode
         self.ocr_lang = options.ocr_lang
         self.ocr_provider = options.ocr_provider
-        self.ocr_hub_url = options.ocr_hub_url
-        self.ocr_hub_key = options.ocr_hub_key
-        self.ocr_hub_model = options.ocr_hub_model
+        self.ocr_model = options.ocr_model
         self.last_hf_mode = options.hf_mode
         self.keep_images = options.keep_images
         self.remove_watermarks = options.remove_watermarks
@@ -249,11 +217,9 @@ class AppConfig:
             "last_ocr_mode": self.last_ocr_mode.value,
             "ocr_lang": self.ocr_lang,
             "ocr_provider": _enum_parse(
-                OCRProvider, self.ocr_provider, OCRProvider.AUTO
+                OCRProvider, self.ocr_provider, OCRProvider.NEURAL
             ).value,
-            "ocr_hub_url": sanitize_ocr_hub_url(self.ocr_hub_url),
-            "ocr_hub_key": self.ocr_hub_key,
-            "ocr_hub_model": normalize_ocr_hub_model(self.ocr_hub_model),
+            "ocr_model": normalize_ocr_model(self.ocr_model),
             "last_hf_mode": self.last_hf_mode.value,
             "keep_images": bool(self.keep_images),
             "remove_watermarks": bool(self.remove_watermarks),
@@ -303,17 +269,10 @@ class AppConfig:
             open_after = legacy_open
 
         parsed_provider = _enum_parse(
-            OCRProvider, data.get("ocr_provider"), OCRProvider.AUTO
+            OCRProvider, data.get("ocr_provider"), OCRProvider.NEURAL
         )
-        raw_hub_url = data.get("ocr_hub_url", DEFAULT_OCR_HUB_URL)
-        hub_url = sanitize_ocr_hub_url(raw_hub_url)
-        if (
-            parsed_provider != OCRProvider.OCR_HUB
-            and hub_url.strip().rstrip("/").lower() in _LEGACY_DEFAULT_OCR_HUB_URLS
-        ):
-            hub_url = ""
-        raw_hub_key = data.get("ocr_hub_key", "")
-        hub_key = "" if raw_hub_key is None else str(raw_hub_key)
+        # Migrate legacy configs without ``ocr_model`` to desktop high-accuracy default
+        raw_ocr_model = data.get("ocr_model", DEFAULT_OCR_MODEL)
 
         return cls(
             schema_version=CONFIG_SCHEMA_VERSION,
@@ -337,9 +296,7 @@ class AppConfig:
             ),
             ocr_lang=str(data.get("ocr_lang", "zh-Hans")),
             ocr_provider=parsed_provider,
-            ocr_hub_url=hub_url,
-            ocr_hub_key=hub_key,
-            ocr_hub_model=normalize_ocr_hub_model(data.get("ocr_hub_model", "fast")),
+            ocr_model=normalize_ocr_model(raw_ocr_model),
             last_hf_mode=_enum_parse(
                 HeaderFooterMode,
                 data.get("last_hf_mode"),
@@ -386,7 +343,6 @@ class ConfigManager:
                 raise ValueError("config root must be JSON object")
             self._config = AppConfig.from_dict(parsed)
         except (OSError, ValueError, json.JSONDecodeError):
-            # Back up unreadable config rather than crashing startup
             try:
                 backup = self.path.with_suffix(".json.bak")
                 os.replace(self.path, backup)
@@ -453,7 +409,7 @@ __all__ = [
     "MAX_WORKERS",
     "MIN_WORKERS",
     "VALID_AFTER_CONVERT_ACTIONS",
-    "VALID_OCR_HUB_MODELS",
+    "VALID_OCR_MODELS",
     "VALID_THEMES",
     "load_config",
     "save_config",

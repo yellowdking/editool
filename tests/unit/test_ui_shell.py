@@ -1251,7 +1251,7 @@ def test_settings_page_cards_parenting_zero_overlap_solid_scroll_and_no_native_c
         sb = sc.verticalScrollBar()
         for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
             theme_mgr.set_theme(mode, force_emit=True)
-            for prov in ("auto", "official", "ocr_hub", "local"):
+            for prov in ("accurate", "fast", "local"):
                 sp._ocr_provider_segment.set_current_key(prov, emit=True)
                 for ocr_info in (
                     OcrStatusInfo(available=True, has_chinese=True, languages=["zh-Hans-CN"]),
@@ -1330,6 +1330,8 @@ def test_ocr_recheck_button_real_click_and_signal_safety(
     QCoreApplication.processEvents()
 
     try:
+        page._ocr_provider_segment.set_current_key("local", emit=False)
+        page._sync_ocr_controls_for_key("local")
         # 1. Real QPushButton.click() emits clicked(False) through Qt's meta-object system
         page._ocr_recheck_btn.click()
         QCoreApplication.processEvents()
@@ -1378,15 +1380,13 @@ def test_ocr_recheck_button_real_click_and_signal_safety(
         page.close()
 
 
-def test_settings_ocr_card_provider_toggle_persistence_and_async_probe(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_v300_settings_offline_ocr_card_tier_toggle_and_legacy_migration(
+    qapp: QApplication, tmp_path: Path
 ) -> None:
-    from dataclasses import dataclass
     import json
-    import threading
 
     from inkflow_pdf import __version__
-    from inkflow_pdf.engine import ocr as ocr_mod
+    from inkflow_pdf.core.models import OCRProvider
 
     cfg_path = tmp_path / "config.json"
     cfg_mgr = ConfigManager(cfg_path)
@@ -1396,280 +1396,61 @@ def test_settings_ocr_card_provider_toggle_persistence_and_async_probe(
     QCoreApplication.processEvents()
 
     try:
-        # 1. Verify 5 minimalist card titles, empty subtitles, 4-state segment, no model tier row
         titles = [c.title_label.text() if c.title_label else "" for c in page._cards]
         assert titles == ["外观", "默认策略", "并发", "OCR", "数据与关于"]
         for card in page._cards:
             assert card._subtitle_label is None
         assert page._about_title_lbl.text() == f"EdiTool v{__version__}"
-        assert page._ocr_provider_segment.keys() == ["auto", "official", "ocr_hub", "local"]
+        assert page._ocr_provider_segment.keys() == ["accurate", "fast", "local"]
         assert [
             page._ocr_provider_segment.button(k).text()
             for k in page._ocr_provider_segment.keys()
-        ] == ["自动", "官方服务", "自定义", "本地离线"]
-        assert not hasattr(page, "_ocr_hub_model_segment")
-        assert not hasattr(page, "_lbl_ocr_hub_model")
+        ] == ["高精度", "快速", "系统原生"]
+        assert not hasattr(page, "_ocr_hub_url_edit")
+        assert not hasattr(page, "_ocr_hub_key_edit")
+        assert not hasattr(page, "_ocr_hub_test_btn")
+        assert not hasattr(page, "_ocr_hub_guide_box")
 
-        # 2. Verify dynamic row visibility across all 4 states: auto / official / ocr_hub / local
-        page.refresh_ocr_status(OcrStatusInfo(available=False, has_chinese=False, languages=[]))
-
-        # State A: auto -> 服务节点 + 官方默认 + 测试 + 本地语种/状态, URL/Key & guide hidden
-        assert page._ocr_provider_segment.current_key() == "auto"
-        assert page._lbl_ocr_hub_url.isVisibleTo(page) is True
-        assert page._lbl_ocr_hub_url.text() == "服务节点"
-        assert page._ocr_official_lbl.isVisibleTo(page) is True
-        assert page._ocr_official_lbl.text() == "官方默认"
-        assert page._ocr_hub_test_btn.isVisibleTo(page) is True
-        assert page._ocr_hub_url_edit.isVisibleTo(page) is False
-        assert page._lbl_ocr_hub_key.isVisibleTo(page) is False
-        assert page._ocr_hub_key_edit.isVisibleTo(page) is False
-        assert page._ocr_hub_guide_box.isVisibleTo(page) is False
-        assert page._ocr_lang_combo.isVisibleTo(page) is True
-        assert page._ocr_badge.isVisibleTo(page) is True
-        assert page._ocr_recheck_btn.isVisibleTo(page) is True
-        assert page._ocr_banner.isVisibleTo(page) is True
-
-        # State B: official -> 服务节点 + 官方默认 + 测试 only; URL/Key, guide & local rows hidden
-        page._ocr_provider_segment.set_current_key("official", emit=True)
-        QCoreApplication.processEvents()
-        assert page._lbl_ocr_hub_url.isVisibleTo(page) is True
-        assert page._lbl_ocr_hub_url.text() == "服务节点"
-        assert page._ocr_official_lbl.isVisibleTo(page) is True
-        assert page._ocr_hub_test_btn.isVisibleTo(page) is True
-        assert page._ocr_hub_url_edit.isVisibleTo(page) is False
-        assert page._lbl_ocr_hub_key.isVisibleTo(page) is False
-        assert page._ocr_hub_key_edit.isVisibleTo(page) is False
-        assert page._ocr_hub_guide_box.isVisibleTo(page) is False
-        assert page._ocr_lang_combo.isVisibleTo(page) is False
-        assert page._ocr_badge.isVisibleTo(page) is False
+        # Default state: accurate (built-in high-precision offline neural OCR)
+        assert page._ocr_provider_segment.current_key() == "accurate"
+        page.refresh_ocr_status()
+        assert page._ocr_badge.text() == "已就绪"
+        assert page._ocr_badge.tone == "ok"
         assert page._ocr_recheck_btn.isVisibleTo(page) is False
         assert page._ocr_banner.isVisibleTo(page) is False
 
-        # State C: ocr_hub (自定义) -> empty URL edit + 测试 + 访问密钥 + 自建说明; 官方默认 & local hidden
-        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
-        QCoreApplication.processEvents()
-        assert page._lbl_ocr_hub_url.isVisibleTo(page) is True
-        assert page._lbl_ocr_hub_url.text() == "服务地址"
-        assert page._ocr_official_lbl.isVisibleTo(page) is False
-        assert page._ocr_hub_url_edit.isVisibleTo(page) is True
-        assert page._ocr_hub_url_edit.text() == ""
-        assert page._ocr_hub_url_edit.placeholderText() == "如 192.168.1.10:18620"
-        assert page._ocr_hub_test_btn.isVisibleTo(page) is True
-        assert page._lbl_ocr_hub_key.isVisibleTo(page) is True
-        assert page._ocr_hub_key_edit.isVisibleTo(page) is True
-        assert page._ocr_hub_key_edit.placeholderText() == "选填"
-        assert page._ocr_hub_guide_box.isVisibleTo(page) is True
-        assert page._ocr_lang_combo.isVisibleTo(page) is False
-        assert page._ocr_badge.isVisibleTo(page) is False
-        assert page._ocr_recheck_btn.isVisibleTo(page) is False
-        assert page._ocr_banner.isVisibleTo(page) is False
-
-        # Verify self-hosted setup guide content, external repo link & clipboard copy button
-        assert page._ocr_guide_title_lbl.text() == "自定义服务端搭建说明"
-        assert page._ocr_guide_repo_lbl.openExternalLinks() is True
-        assert "https://github.com/yellowdking/ocr-hub" in page._ocr_guide_repo_lbl.text()
-        expected_docker_cmd = (
-            "docker run -d --name ocr-hub -p 18620:18620 "
-            "-v ocr-models:/opt/ocr-hub/models --restart unless-stopped bbplin/ocr-hub:latest"
-        )
-        assert page._ocr_guide_cmd_lbl.text() == expected_docker_cmd
-        assert bool(
-            page._ocr_guide_cmd_lbl.textInteractionFlags()
-            & Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        assert "18620" in page._ocr_guide_hint_lbl.text()
-        assert "OCR_API_KEY" in page._ocr_guide_hint_lbl.text()
-
-        copy_toasts: list[tuple[str, str]] = []
-        page.toast_requested.connect(lambda m, t: copy_toasts.append((m, t)))
-        QApplication.clipboard().setText("")
-        assert page._ocr_copy_cmd_btn.text() == "复制命令"
-        page._ocr_copy_cmd_btn.click()
-        QCoreApplication.processEvents()
-        assert QApplication.clipboard().text() == expected_docker_cmd
-        assert page._ocr_copy_cmd_btn.text() == "已复制"
-        assert ("已复制", "ok") in copy_toasts
-        page._reset_copy_cmd_button()
-        assert page._ocr_copy_cmd_btn.text() == "复制命令"
-
-        # State D: local -> hub rows & self-hosted guide completely hidden; local rows visible
-        page._ocr_provider_segment.set_current_key("local", emit=True)
-        QCoreApplication.processEvents()
-        assert page._lbl_ocr_hub_url.isVisibleTo(page) is False
-        assert page._ocr_official_lbl.isVisibleTo(page) is False
-        assert page._ocr_hub_url_edit.isVisibleTo(page) is False
-        assert page._ocr_hub_test_btn.isVisibleTo(page) is False
-        assert page._lbl_ocr_hub_key.isVisibleTo(page) is False
-        assert page._ocr_hub_key_edit.isVisibleTo(page) is False
-        assert page._ocr_hub_guide_box.isVisibleTo(page) is False
-        assert page._ocr_lang_combo.isVisibleTo(page) is True
-        assert page._ocr_badge.isVisibleTo(page) is True
-        assert page._ocr_recheck_btn.isVisibleTo(page) is True
-        assert page._ocr_banner.isVisibleTo(page) is True
-
-        # 2b. Verify legacy 127.0.0.1:18620 cleanup & official IP scrubbing on load_from_config
-        for legacy_payload in (
-            {"ocr_provider": "auto", "ocr_hub_url": "127.0.0.1:18620"},
-            {"ocr_provider": "official", "ocr_hub_url": "http://127.0.0.1:18620/"},
-            {"ocr_provider": "ocr_hub", "ocr_hub_url": "43.155.231.14:18620"},
-            {"ocr_provider": "ocr_hub", "ocr_hub_url": "http://43.155.231.14:18620/v1"},
-        ):
-            leg_cfg_path = tmp_path / "legacy_clean.json"
-            leg_cfg_path.write_text(
-                json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8"
-            )
-            page_clean = SettingsPage(
-                config_manager=ConfigManager(leg_cfg_path), probe_ocr_on_init=False
-            )
-            page_clean._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
-            assert page_clean._ocr_hub_url_edit.text() == ""
-            page_clean.close()
-
-        # 3. Verify persistence & lossless round-trip across custom <-> auto/official
-        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
-        page._ocr_hub_url_edit.setText("10.0.0.8:18620")
-        page._ocr_hub_key_edit.setText("sk-hub-secret")
+        # Switch to fast -> persists neural + fast
+        page._ocr_provider_segment.set_current_key("fast", emit=True)
         page._set_combo_by_data(page._ocr_lang_combo, "zh-Hant")
-        page._save_from_controls()
-
-        raw_saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert raw_saved["ocr_provider"] == "ocr_hub"
-        assert raw_saved["ocr_hub_url"] == "10.0.0.8:18620"
-        assert raw_saved["ocr_hub_key"] == "sk-hub-secret"
-        assert raw_saved["ocr_lang"] == "zh-Hant"
-
-        # Switching to official -> auto -> back to ocr_hub preserves custom URL & Key
-        page._ocr_provider_segment.set_current_key("official", emit=True)
-        raw_official = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert raw_official["ocr_provider"] == "official"
-        assert raw_official["ocr_hub_url"] == "10.0.0.8:18620"
-        assert raw_official["ocr_hub_key"] == "sk-hub-secret"
-
-        page2 = SettingsPage(config_manager=ConfigManager(cfg_path), probe_ocr_on_init=False)
-        assert page2._ocr_provider_segment.current_key() == "official"
-        page2._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
-        assert page2._ocr_hub_url_edit.text() == "10.0.0.8:18620"
-        assert page2._ocr_hub_key_edit.text() == "sk-hub-secret"
-        assert page2._ocr_lang_combo.currentData() == "zh-Hant"
-        page2.close()
-
-        # Legacy "winrt" -> "local" and "custom" -> "ocr_hub" normalization
-        for legacy_val, expected_key in (("winrt", "local"), ("custom", "ocr_hub")):
-            raw_saved["ocr_provider"] = legacy_val
-            cfg_path.write_text(json.dumps(raw_saved, ensure_ascii=False), encoding="utf-8")
-            page_leg = SettingsPage(config_manager=ConfigManager(cfg_path), probe_ocr_on_init=False)
-            assert page_leg._ocr_provider_segment.current_key() == expected_key
-            page_leg.close()
-
-        # 4. Real button click async probe off GUI thread (both official/auto & custom ocr_hub)
-        @dataclass
-        class _ProbeRes:
-            ok: bool
-            latency_ms: int = 0
-            message: str = ""
-            version: str = ""
-
-        seen_calls: list[tuple[str, str, bool]] = []
-        next_result = _ProbeRes(ok=True, latency_ms=118, message="已连通 118ms")
-
-        def _fake_probe(url: str, api_key: str = "", timeout: float = 6.0) -> _ProbeRes:
-            is_bg = threading.current_thread() is not threading.main_thread()
-            seen_calls.append((url, api_key, is_bg))
-            return next_result
-
-        monkeypatch.setattr(ocr_mod, "probe_ocr_hub", _fake_probe, raising=False)
-
-        probed_events: list[tuple[bool, str]] = []
-        page.ocr_hub_probed.connect(lambda ok, txt: probed_events.append((ok, txt)))
-
-        # Official mode click: probes official endpoint with api_key="" and NEVER overwrites custom URL/Key
-        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
-        page._ocr_hub_url_edit.setText("10.0.0.8:18620")
-        page._ocr_hub_key_edit.setText("sk-hub-secret")
-        page._save_from_controls()
-
-        page._ocr_provider_segment.set_current_key("official", emit=True)
-        page._ocr_hub_test_btn.click()
-        assert _process_until(lambda: len(probed_events) == 1)
-        off_url, off_key, off_bg = seen_calls[-1]
-        assert off_url != "10.0.0.8:18620"
-        assert off_key == ""
-        assert off_bg is True
-        assert page._ocr_hub_status_badge.isVisibleTo(page) is True
-        assert page._ocr_hub_status_badge.text() == "已连通 118ms"
-        assert page._ocr_hub_status_badge.tone == "ok"
-
-        after_off_probe = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert after_off_probe["ocr_hub_url"] == "10.0.0.8:18620"
-        assert after_off_probe["ocr_hub_key"] == "sk-hub-secret"
-
-        # Switching mode clears stale connectivity badge immediately
-        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
         QCoreApplication.processEvents()
-        assert page._ocr_hub_status_badge.text() == ""
-        assert page._ocr_hub_status_badge.isVisibleTo(page) is False
-        assert page._ocr_hub_url_edit.text() == "10.0.0.8:18620"
-        assert page._ocr_hub_key_edit.text() == "sk-hub-secret"
+        raw_fast = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw_fast["ocr_provider"] == "neural"
+        assert raw_fast["ocr_model"] == "fast"
+        assert raw_fast["ocr_lang"] == "zh-Hant"
+        assert "ocr_hub_url" not in raw_fast
+        assert "ocr_hub_key" not in raw_fast
 
-        # Custom mode empty URL click: NO thread/probe call, shows "请填写地址" immediately!
-        probed_events.clear()
-        calls_before_empty = len(seen_calls)
-        page._ocr_hub_url_edit.setText("   ")
-        page._ocr_hub_test_btn.click()
+        # Switch to local -> shows recheck button & missing-pack banner when system pack unavailable
+        page._ocr_provider_segment.set_current_key("local", emit=True)
+        page.refresh_ocr_status(OcrStatusInfo(available=False, has_chinese=False, languages=[]))
         QCoreApplication.processEvents()
-        assert len(seen_calls) == calls_before_empty
-        assert page._ocr_hub_status_badge.isVisibleTo(page) is True
-        assert page._ocr_hub_status_badge.text() == "请填写地址"
-        assert page._ocr_hub_test_btn.isEnabled() is True
-        assert probed_events == [(False, "请填写地址")]
-        assert json.loads(cfg_path.read_text(encoding="utf-8"))["ocr_hub_url"] == ""
+        assert page._ocr_recheck_btn.isVisibleTo(page) is True
+        assert page._ocr_banner.isVisibleTo(page) is True
+        raw_local = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw_local["ocr_provider"] == "local"
 
-        # Typing a non-empty URL clears the "请填写地址" prompt cleanly
-        page._ocr_hub_url_edit.setText("127.0.0.1:18620")
-        QCoreApplication.processEvents()
-        assert page._ocr_hub_status_badge.isVisibleTo(page) is False
-
-        # Custom mode click: probes custom URL + custom Key
-        probed_events.clear()
-        next_result = _ProbeRes(ok=True, latency_ms=24, message="已连通 24ms")
-        page._ocr_hub_test_btn.click()
-
-        assert _process_until(lambda: len(probed_events) == 1)
-        assert seen_calls[-1] == ("127.0.0.1:18620", "sk-hub-secret", True)
-        assert probed_events[-1] == (True, "已连通 24ms")
-        assert page._ocr_hub_status_badge.isVisibleTo(page) is True
-        assert page._ocr_hub_status_badge.text() == "已连通 24ms"
-        assert page._ocr_hub_status_badge.tone == "ok"
-        assert page._ocr_hub_test_btn.isEnabled() is True
-
-        # Verify use_official keyword routing when probe_ocr_hub supports use_official
-        kw_calls: list[tuple[str, str, bool]] = []
-
-        def _fake_probe_v132(
-            url: str,
-            api_key: str = "",
-            timeout: float = 6.0,
-            *,
-            use_official: bool = False,
-        ) -> _ProbeRes:
-            kw_calls.append((url, api_key, use_official))
-            return _ProbeRes(ok=True, latency_ms=55, message="已连通 55ms")
-
-        monkeypatch.setattr(ocr_mod, "probe_ocr_hub", _fake_probe_v132, raising=False)
-        probed_events.clear()
-        page._ocr_provider_segment.set_current_key("auto", emit=True)
-        page._ocr_hub_test_btn.click()
-        assert _process_until(lambda: len(probed_events) == 1)
-        assert kw_calls[-1] == ("", "", True)
-
-        probed_events.clear()
-        page._ocr_provider_segment.set_current_key("ocr_hub", emit=True)
-        page._ocr_hub_url_edit.setText("192.168.1.10:18620")
-        page._ocr_hub_test_btn.click()
-        assert _process_until(lambda: len(probed_events) == 1)
-        assert kw_calls[-1] == ("192.168.1.10:18620", "sk-hub-secret", False)
-
-        monkeypatch.setattr(ocr_mod, "probe_ocr_hub", _fake_probe, raising=False)
+        # Legacy cloud config migrates cleanly to offline accurate / local
+        for legacy_payload, exp_key, exp_prov in (
+            ({"ocr_provider": "official", "ocr_hub_url": "43.155.231.14:18620"}, "accurate", OCRProvider.NEURAL),
+            ({"ocr_provider": "ocr_hub", "ocr_hub_url": "10.0.0.8:18620"}, "accurate", OCRProvider.NEURAL),
+            ({"ocr_provider": "winrt"}, "local", OCRProvider.LOCAL),
+        ):
+            leg_path = tmp_path / "legacy_v2.json"
+            leg_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+            p_leg = SettingsPage(config_manager=ConfigManager(leg_path), probe_ocr_on_init=False)
+            assert p_leg._ocr_provider_segment.current_key() == exp_key
+            assert p_leg.config_manager.config.ocr_provider == exp_prov
+            p_leg.close()
 
         for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
             page.apply_theme(mode)
@@ -1680,16 +1461,8 @@ def test_settings_ocr_card_provider_toggle_persistence_and_async_probe(
                 page.resize(width, height)
                 QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
                 assert not audit_layout_clipping(
-                    page, scene_label=f"ocr_probe_ok_{mode.value}_{width}x{height}"
+                    page, scene_label=f"offline_ocr_{mode.value}_{width}x{height}"
                 )
-
-        for err_msg in ("未连接", "认证失败", "连接超时", "地址无效"):
-            probed_events.clear()
-            next_result = _ProbeRes(ok=False, latency_ms=0, message=err_msg)
-            page._ocr_hub_test_btn.click()
-            assert _process_until(lambda: len(probed_events) == 1)
-            assert page._ocr_hub_status_badge.text() == err_msg
-            assert page._ocr_hub_status_badge.tone == "err"
     finally:
         page.close()
 
@@ -1727,8 +1500,12 @@ def test_minimalist_copy_compliance_and_real_windows_zero_child_hwnd(
 
     forbidden_tokens = (
         "43.155.231.14",
-        "识别精度",
-        "高精度",
+        "18620",
+        "官方服务",
+        "服务地址",
+        "访问密钥",
+        "ocr-hub",
+        "ONNX",
         "WinRT",
         "OHP-v1",
         "PP-OCRv6",

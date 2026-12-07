@@ -1290,7 +1290,7 @@ class MainWindow(QMainWindow):
             return
         try:
             opts = cfg.to_convert_options()
-            for attr in ("ocr_provider", "ocr_hub_url", "ocr_hub_key", "ocr_hub_model"):
+            for attr in ("ocr_provider", "ocr_model"):
                 if hasattr(cfg, attr) and not hasattr(opts, attr):
                     setattr(opts, attr, getattr(cfg, attr))
             self.workbench_page.set_global_options(opts)

@@ -54,17 +54,22 @@ RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "2.0.1"
-EXPECTED_VERSION_QUAD = (2, 0, 1, 0)
-MAX_RELEASE_ASSET_BYTES = 100 * 1024 * 1024  # 100 MiB hard gate
-MAX_MACOS_DMG_BYTES = 75 * 1024 * 1024  # 75 MiB macOS DMG gate
-MAX_SLIM_EXE_BYTES = 73 * 1024 * 1024  # 73 MiB V1.3 slimming gate (baseline 74.95 MiB -> ~67 MiB)
-MIN_RELEASE_ASSET_BYTES = 15 * 1024 * 1024  # sanity lower bound
+EXPECTED_VERSION = "3.0.0"
+EXPECTED_VERSION_QUAD = (3, 0, 0, 0)
+MAX_RELEASE_ASSET_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
+MAX_MACOS_DMG_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
+MIN_RELEASE_ASSET_BYTES = 80 * 1024 * 1024  # bundled neural OCR models lower bound
+REQUIRED_ONNX_MODELS: tuple[str, ...] = (
+    "cls.onnx",
+    "det_fast.onnx",
+    "rec_fast.onnx",
+    "det_accurate.onnx",
+    "rec_accurate.onnx",
+)
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 FORBIDDEN_CARCHIVE_PATTERNS: tuple[str, ...] = (
     "opencv_videoio_ffmpeg*",
-    "cv2.*",
     "_rust.*",
     "_cffi_backend*",
     "qt6webengine*.dll",
@@ -73,7 +78,6 @@ FORBIDDEN_CARCHIVE_PATTERNS: tuple[str, ...] = (
     "qt6multimedia*.dll",
     "qt6sql*.dll",
     "qt6svg*.dll",
-    "onnxruntime*.dll",
     "_imagingft*",
     "_imagingtk*",
     "_imagingcms*",
@@ -375,15 +379,9 @@ def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
             f"Release asset suspiciously small ({mib:.2f} MiB): {asset}"
         )
         assert sz <= MAX_RELEASE_ASSET_BYTES, (
-            f"Release asset exceeded 100 MiB hard gate: {mib:.2f} MiB "
+            f"Release asset exceeded sanity bound: {mib:.2f} MiB "
             f"({sz:,} bytes > {MAX_RELEASE_ASSET_BYTES:,} bytes)"
         )
-
-    exe_sz = RELEASE_EXE.stat().st_size
-    assert exe_sz < MAX_SLIM_EXE_BYTES, (
-        f"Single-file EXE exceeded V1.3 73 MiB slimming gate: "
-        f"{exe_sz / (1024.0 * 1024.0):.2f} MiB ({exe_sz:,} bytes >= {MAX_SLIM_EXE_BYTES:,} bytes)"
-    )
 
     sha_raw = SHA256_FILE.read_bytes()
     assert not sha_raw.startswith(b"\xef\xbb\xbf"), "SHA256SUMS.txt must NOT contain UTF-8 BOM"
@@ -471,7 +469,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "2.0.1.0" in utf16_text
+    assert "3.0.0.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
@@ -531,6 +529,10 @@ def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> N
     ]
     assert winrt_bins, "WinRT OCR binary extensions (.pyd/.dll) missing from CArchive!"
 
+    for req_onnx in REQUIRED_ONNX_MODELS:
+        assert req_onnx in basenames_lower, (
+            f"Required bundled offline OCR model {req_onnx} missing from CArchive!"
+        )
     for req_qt in ("qwindows.dll", "qoffscreen.dll", "qmodernwindowsstyle.dll", "qtbase_zh_cn.qm", "qico.dll"):
         assert req_qt in basenames_lower, f"Required Qt asset {req_qt} missing from CArchive!"
     assert any("unigb" in n for n in basenames_lower), "Chinese CMap (UniGB) missing from CArchive!"
@@ -539,7 +541,7 @@ def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> N
     for member in toc_names:
         norm = member.replace("\\", "/").lower()
         base = Path(member).name.lower()
-        if norm.startswith(("cv2/", "pdf2docx/", "fonttools/", "cryptography/", "cffi/")) or ".dist-info/" in norm:
+        if norm.startswith(("pdf2docx/", "fonttools/", "cryptography/", "cffi/")) or ".dist-info/" in norm:
             violations.append(member)
             continue
         if "/pdfminer/cmap/" in norm and base.startswith(("unijis", "uniks", "to-unicode-adobe-japan", "to-unicode-adobe-korea")):
@@ -554,8 +556,8 @@ def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> N
         pyz_reader = pkg.open_embedded_archive(pyz_name)
         if isinstance(pyz_reader, ZlibArchiveReader):
             for mod_name in pyz_reader.toc.keys():
-                if mod_name in ("cv2", "cryptography", "cffi", "_cffi_backend") or mod_name.startswith(
-                    ("cv2.", "pdf2docx", "fontTools", "cryptography.", "cffi.")
+                if mod_name in ("cryptography", "cffi", "_cffi_backend") or mod_name.startswith(
+                    ("pdf2docx", "fontTools", "cryptography.", "cffi.")
                 ):
                     violations.append(f"PYZ:{mod_name}")
 
@@ -860,6 +862,8 @@ def test_macos_app_and_dmg_within_75mib_signed_and_sha256_verified() -> None:
     )
 
     all_names = {p.name.lower() for p in MACOS_APP_BUNDLE.rglob("*") if p.is_file() or p.is_symlink()}
+    for req_onnx in REQUIRED_ONNX_MODELS:
+        assert req_onnx in all_names, f"Required offline OCR model {req_onnx} missing from {MACOS_APP_BUNDLE}"
     for req_lib in ("libpdfium.dylib", "libqcocoa.dylib", "libqoffscreen.dylib", "libqicns.dylib"):
         assert req_lib in all_names, f"Required library/plugin {req_lib} missing from {MACOS_APP_BUNDLE}"
     for forbidden in ("libqjpeg.dylib",):

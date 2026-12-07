@@ -1094,12 +1094,6 @@ QToolButton[navRail="true"]:checked {{
     border: 1px solid {t.accent_border};
 }}
 
-QFrame#OcrHubCmdFrame {{
-    background-color: {t.bg_elevated};
-    border: 1px solid {t.border};
-    border-radius: 7px;
-}}
-
 QFrame[modeCard="true"] {{
     background-color: {t.bg_surface};
     border: 1px solid {t.border};

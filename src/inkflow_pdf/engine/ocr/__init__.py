@@ -1,4 +1,4 @@
-"""OCR subsystem for InkFlow PDF (OCR Hub PP-OCRv6 + Vision/WinRT offline fallback)."""
+"""Pure-offline OCR subsystem for EdiTool (bundled PP-OCRv6 neural engine + Vision/WinRT)."""
 
 from __future__ import annotations
 
@@ -10,29 +10,27 @@ from .base import (
     DEFAULT_OCR_UNAVAILABLE_GUIDE,
     NullOCRBackend,
     OCRBackend,
-    OCRHubProbeResult,
     OCRLine,
     OCRPageResult,
     OCRWord,
 )
 
 __all__ = [
-    "AutoFallbackOCRBackend",
-    "DEFAULT_OCR_HUB_URL",
+    "DEFAULT_NEURAL_MODEL",
+    "NeuralOCRBackend",
     "NullOCRBackend",
     "OCRBackend",
-    "OCRHubBackend",
-    "OCRHubProbeResult",
     "OCRLine",
     "OCRPageResult",
     "OCRWord",
-    "OFFICIAL_OCR_HUB_URL",
+    "VALID_NEURAL_MODELS",
     "VisionOCRBackend",
     "WinRTOCRBackend",
-    "clear_ocr_hub_probe_cache",
+    "clear_neural_ocr_cache",
     "get_default_ocr_backend",
-    "parse_ocr_hub_endpoint",
-    "probe_ocr_hub",
+    "get_system_ocr_backend",
+    "has_bundled_neural_models",
+    "normalize_neural_model_tier",
     "rebuild_ocr_page",
     "reset_default_ocr_backend",
     "resolve_ocr_backend",
@@ -40,14 +38,16 @@ __all__ = [
 
 _DEFAULT_BACKEND_LOCK = threading.Lock()
 _DEFAULT_BACKEND_INSTANCE: OCRBackend | None = None
+_SYSTEM_BACKEND_INSTANCE: OCRBackend | None = None
+_NEURAL_BACKENDS: dict[str, OCRBackend] = {}
 
 
-def get_default_ocr_backend() -> OCRBackend:
-    """Return process-wide singleton offline OCR backend (Vision, WinRT, or NullOCRBackend)."""
-    global _DEFAULT_BACKEND_INSTANCE
+def get_system_ocr_backend() -> OCRBackend:
+    """Return process-wide singleton OS-native offline OCR backend (Vision or WinRT)."""
+    global _SYSTEM_BACKEND_INSTANCE
     with _DEFAULT_BACKEND_LOCK:
-        if _DEFAULT_BACKEND_INSTANCE is not None:
-            return _DEFAULT_BACKEND_INSTANCE
+        if _SYSTEM_BACKEND_INSTANCE is not None:
+            return _SYSTEM_BACKEND_INSTANCE
 
         candidate: OCRBackend | None = None
         if sys.platform == "darwin":
@@ -61,26 +61,96 @@ def get_default_ocr_backend() -> OCRBackend:
 
         if candidate is not None:
             if candidate.is_available():
-                _DEFAULT_BACKEND_INSTANCE = candidate
+                _SYSTEM_BACKEND_INSTANCE = candidate
             else:
                 reason = candidate.unavailable_reason()
                 candidate.close()
-                _DEFAULT_BACKEND_INSTANCE = NullOCRBackend(reason=reason)
+                _SYSTEM_BACKEND_INSTANCE = NullOCRBackend(reason=reason)
         else:
-            _DEFAULT_BACKEND_INSTANCE = NullOCRBackend(reason=DEFAULT_OCR_UNAVAILABLE_GUIDE)
-        return _DEFAULT_BACKEND_INSTANCE
+            _SYSTEM_BACKEND_INSTANCE = NullOCRBackend(reason=DEFAULT_OCR_UNAVAILABLE_GUIDE)
+        return _SYSTEM_BACKEND_INSTANCE
 
 
-def reset_default_ocr_backend() -> None:
-    """Close and clear the cached singleton OCR backend (useful for tests/shutdown)."""
+def _get_cached_neural_backend(tier: str = "accurate") -> OCRBackend | None:
+    from .neural_ocr import NeuralOCRBackend, normalize_neural_model_tier
+
+    norm = normalize_neural_model_tier(tier)
+    with _DEFAULT_BACKEND_LOCK:
+        cached = _NEURAL_BACKENDS.get(norm)
+        if cached is not None and cached.is_available():
+            return cached
+        candidate = NeuralOCRBackend(model=norm)
+        if candidate.is_available():
+            _NEURAL_BACKENDS[norm] = candidate
+            return candidate
+        candidate.close()
+        return None
+
+
+def get_default_ocr_backend() -> OCRBackend:
+    """Return process-wide default offline OCR backend (bundled Neural accurate -> OS native)."""
     global _DEFAULT_BACKEND_INSTANCE
     with _DEFAULT_BACKEND_LOCK:
         if _DEFAULT_BACKEND_INSTANCE is not None:
-            try:
-                _DEFAULT_BACKEND_INSTANCE.close()
-            except Exception:
-                pass
-            _DEFAULT_BACKEND_INSTANCE = None
+            return _DEFAULT_BACKEND_INSTANCE
+
+    neural = _get_cached_neural_backend("accurate")
+    if neural is not None:
+        with _DEFAULT_BACKEND_LOCK:
+            _DEFAULT_BACKEND_INSTANCE = neural
+            return _DEFAULT_BACKEND_INSTANCE
+
+    sys_backend = get_system_ocr_backend()
+    with _DEFAULT_BACKEND_LOCK:
+        _DEFAULT_BACKEND_INSTANCE = sys_backend
+        return _DEFAULT_BACKEND_INSTANCE
+
+
+def resolve_ocr_backend(
+    options: Any = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    fallback_factory: Any = None,
+) -> OCRBackend:
+    """Resolve the active local offline OCR backend for ``ConvertOptions``."""
+    _ = cancel_event
+    raw_provider = getattr(options, "ocr_provider", "neural") if options is not None else "neural"
+    prov_val = str(getattr(raw_provider, "value", raw_provider) or "neural").strip().lower()
+
+    raw_model = (
+        getattr(options, "ocr_model", None)
+        if options is not None
+        else None
+    ) or "accurate"
+    model_val = str(raw_model).strip().lower()
+
+    if prov_val in ("local", "system", "winrt", "vision") or model_val in ("local", "system"):
+        if callable(fallback_factory):
+            return fallback_factory()
+        return get_system_ocr_backend()
+
+    tier = "fast" if model_val == "fast" else "accurate"
+    neural = _get_cached_neural_backend(tier)
+    if neural is not None:
+        return neural
+    if callable(fallback_factory):
+        return fallback_factory()
+    return get_system_ocr_backend()
+
+
+def reset_default_ocr_backend() -> None:
+    """Close and clear cached singleton OCR backends."""
+    global _DEFAULT_BACKEND_INSTANCE, _SYSTEM_BACKEND_INSTANCE
+    with _DEFAULT_BACKEND_LOCK:
+        for inst in (_DEFAULT_BACKEND_INSTANCE, _SYSTEM_BACKEND_INSTANCE, *_NEURAL_BACKENDS.values()):
+            if inst is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+        _DEFAULT_BACKEND_INSTANCE = None
+        _SYSTEM_BACKEND_INSTANCE = None
+        _NEURAL_BACKENDS.clear()
 
 
 def __getattr__(name: str) -> Any:
@@ -93,18 +163,16 @@ def __getattr__(name: str) -> Any:
 
         return getattr(vision_ocr, name)
     if name in (
-        "AutoFallbackOCRBackend",
-        "DEFAULT_OCR_HUB_URL",
-        "OCRHubBackend",
-        "OFFICIAL_OCR_HUB_URL",
-        "clear_ocr_hub_probe_cache",
-        "parse_ocr_hub_endpoint",
-        "probe_ocr_hub",
-        "resolve_ocr_backend",
+        "DEFAULT_NEURAL_MODEL",
+        "NeuralOCRBackend",
+        "VALID_NEURAL_MODELS",
+        "clear_neural_ocr_cache",
+        "has_bundled_neural_models",
+        "normalize_neural_model_tier",
     ):
-        from . import ocr_hub
+        from . import neural_ocr
 
-        return getattr(ocr_hub, name)
+        return getattr(neural_ocr, name)
     if name == "rebuild_ocr_page":
         from . import layout_rebuilder
 

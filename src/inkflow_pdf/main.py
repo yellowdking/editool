@@ -148,6 +148,7 @@ def _dispatch_headless_subcommand(argv: list[str]) -> Optional[int]:
                 ooxml_sanitizer,
                 pipeline,
             )
+            from inkflow_pdf.engine.ocr import NeuralOCRBackend
 
             assert callable(getattr(pipeline, "run_preflight", None))
             assert callable(getattr(pipeline, "run_conversion", None))
@@ -155,7 +156,13 @@ def _dispatch_headless_subcommand(argv: list[str]) -> Optional[int]:
             assert callable(getattr(exact_converter, "convert_exact", None))
             assert callable(getattr(cjk_fonts, "apply_cjk_typography", None))
             assert callable(getattr(ooxml_sanitizer, "sanitize_and_finalize", None))
-            sys.stdout.write("ENGINE_OK (flowing + exact + cjk_fonts + ooxml_sanitizer)\n")
+            for _tier in ("accurate", "fast"):
+                _ocr = NeuralOCRBackend(_tier)
+                try:
+                    assert _ocr.is_available(), f"NeuralOCRBackend({_tier}) unavailable: {_ocr.unavailable_reason()}"
+                finally:
+                    _ocr.close()
+            sys.stdout.write("ENGINE_OK (flowing + exact + neural_ocr + cjk_fonts + ooxml_sanitizer)\n")
             sys.stdout.flush()
             return 0
         except Exception:

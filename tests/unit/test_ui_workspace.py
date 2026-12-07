@@ -1626,35 +1626,28 @@ def test_v13_minimal_copy_compliance_and_ocr_hub_options_passthrough(
         finally:
             dlg.close()
 
-        # 5. OCR Hub fields lossless passthrough across set_options / options() / presets / modes / specs
-        ocr_provider_cls = getattr(models_mod, "OCRProvider", None)
-        hub_provider_val = ocr_provider_cls.OCR_HUB if ocr_provider_cls is not None else "ocr_hub"
+        # 5. Offline OCR fields lossless passthrough across set_options / options() / presets / modes / specs
+        ocr_provider_cls = getattr(models_mod, "OCRProvider")
+        offline_opts = ConvertOptions(
+            ocr_provider=ocr_provider_cls.NEURAL,
+            ocr_model="fast",
+        )
 
-        hub_opts = ConvertOptions()
-        setattr(hub_opts, "ocr_provider", hub_provider_val)
-        setattr(hub_opts, "ocr_hub_url", "10.0.0.88:18620")
-        setattr(hub_opts, "ocr_hub_key", "sk-hub-secret-99")
-        setattr(hub_opts, "ocr_hub_model", "fast")
-
-        wb.set_global_options(hub_opts)
+        wb.set_global_options(offline_opts)
         for pid in (PresetId.GENERAL, PresetId.ACADEMIC, PresetId.TABLE, PresetId.SCAN):
             cp.select_preset(pid, emit=True)
             for got in (cp.options(), cp.get_options(), wb.get_global_options()):
-                assert getattr(got, "ocr_provider", None) == hub_provider_val
-                assert getattr(got, "ocr_hub_url", None) == "10.0.0.88:18620"
-                assert getattr(got, "ocr_hub_key", None) == "sk-hub-secret-99"
-                assert getattr(got, "ocr_hub_model", None) == "fast"
+                assert getattr(got, "ocr_provider", None) == ocr_provider_cls.NEURAL
+                assert getattr(got, "ocr_model", None) == "fast"
 
         cp._on_mode_selected(ConvertMode.EXACT)
         cp.set_body_only(True, keep_toc=True, emit=True)
         got_after_mode = cp.options()
         assert got_after_mode.mode == ConvertMode.EXACT
-        assert getattr(got_after_mode, "ocr_provider", None) == hub_provider_val
-        assert getattr(got_after_mode, "ocr_hub_url", None) == "10.0.0.88:18620"
-        assert getattr(got_after_mode, "ocr_hub_key", None) == "sk-hub-secret-99"
-        assert getattr(got_after_mode, "ocr_hub_model", None) == "fast"
+        assert getattr(got_after_mode, "ocr_provider", None) == ocr_provider_cls.NEURAL
+        assert getattr(got_after_mode, "ocr_model", None) == "fast"
 
-        # Verify task specs emitted on start_requested & retry_ocr_requested preserve ocr_hub_*
+        # Verify task specs emitted on start_requested & retry_ocr_requested preserve ocr_provider & ocr_model
         ids = wb.add_files([str(pdf)])
         wb.update_item_preflight(
             ids[0],
@@ -1680,10 +1673,8 @@ def test_v13_minimal_copy_compliance_and_ocr_hub_options_passthrough(
         assert len(started) == 1
         start_opts = started[0][0].options
         assert start_opts is not None
-        assert getattr(start_opts, "ocr_provider", None) == hub_provider_val
-        assert getattr(start_opts, "ocr_hub_url", None) == "10.0.0.88:18620"
-        assert getattr(start_opts, "ocr_hub_key", None) == "sk-hub-secret-99"
-        assert getattr(start_opts, "ocr_hub_model", None) == "fast"
+        assert getattr(start_opts, "ocr_provider", None) == ocr_provider_cls.NEURAL
+        assert getattr(start_opts, "ocr_model", None) == "fast"
 
         wb.update_item_done(
             ids[0],
@@ -1707,10 +1698,8 @@ def test_v13_minimal_copy_compliance_and_ocr_hub_options_passthrough(
         retry_opts = retries[0].options
         assert retry_opts is not None
         assert retry_opts.ocr_mode == OCRMode.FORCE
-        assert getattr(retry_opts, "ocr_provider", None) == hub_provider_val
-        assert getattr(retry_opts, "ocr_hub_url", None) == "10.0.0.88:18620"
-        assert getattr(retry_opts, "ocr_hub_key", None) == "sk-hub-secret-99"
-        assert getattr(retry_opts, "ocr_hub_model", None) == "fast"
+        assert getattr(retry_opts, "ocr_provider", None) == ocr_provider_cls.NEURAL
+        assert getattr(retry_opts, "ocr_model", None) == "fast"
 
         # 6. Sweep all workbench capture scenes for banned copy & WA_NativeWindow == False
         for scene_id in ("01_empty", "02_queue_preflight", "03_converting", "04_completed_report", "05_preview_select"):

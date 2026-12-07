@@ -6,6 +6,11 @@ python-docx==1.2.0
 lxml>=6.1.0
 Pillow>=13.0.0
 numpy>=2.0.0
+opencv-python-headless>=4.10.0,<5.2
+Shapely>=2.0.5
+onnxruntime>=1.23.2; (sys_platform != 'darwin' or platform_machine != 'x86_64') and python_version < '3.15'
+onnxruntime>=1.23.0,<1.24.0; sys_platform == 'darwin' and platform_machine == 'x86_64' and python_version < '3.14'
+openvino>=2025.0; python_version >= '3.15'
 winrt-runtime; sys_platform == 'win32'
 winrt-Windows.Media.Ocr; sys_platform == 'win32'
 winrt-Windows.Graphics.Imaging; sys_platform == 'win32'

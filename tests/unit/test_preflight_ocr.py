@@ -758,7 +758,9 @@ def test_null_ocr_backend_contract() -> None:
 
 
 def test_winrt_ocr_real_cjk_english_accuracy_and_downscale() -> None:
-    backend = get_default_ocr_backend()
+    from inkflow_pdf.engine.ocr import get_system_ocr_backend
+
+    backend = get_system_ocr_backend()
 
     # Render a clean Chinese + English test page image (works with system fonts or built-in china-s)
     lines_expected = [
@@ -879,9 +881,9 @@ def test_winrt_ocr_real_cjk_english_accuracy_and_downscale() -> None:
 
 def test_winrt_ocr_graceful_degradation_when_zh_hans_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify OCR language fallback and NullOCRBackend degradation when offline OCR packs are absent."""
-    from inkflow_pdf.engine.ocr import winrt_ocr
+    from inkflow_pdf.engine.ocr import get_system_ocr_backend, winrt_ocr
 
-    # 1. Simulate zero installed offline OCR language packs -> get_default_ocr_backend returns NullOCRBackend
+    # 1. Simulate zero installed offline OCR language packs -> get_system_ocr_backend returns NullOCRBackend
     orig_winrt_init = WinRTOCRBackend._initialize
     orig_vision_init = VisionOCRBackend._initialize
 
@@ -899,7 +901,7 @@ def test_winrt_ocr_graceful_degradation_when_zh_hans_missing(monkeypatch: pytest
     try:
         monkeypatch.setattr(WinRTOCRBackend, "_initialize", _init_no_winrt_langs)
         monkeypatch.setattr(VisionOCRBackend, "_initialize", _init_no_vision_langs)
-        fallback_backend = winrt_ocr.get_default_ocr_backend()
+        fallback_backend = get_system_ocr_backend()
         assert isinstance(fallback_backend, NullOCRBackend)
         assert not fallback_backend.is_available()
         assert fallback_backend.available_languages() == []
@@ -1532,782 +1534,130 @@ def _make_ocr_opts(**kwargs):
     return opts
 
 
-class _MockOCRHubState:
-    """Mutable state for the real loopback HTTP/1.1 mock `ocr-hub v0.4.0` server."""
 
-    def __init__(self, *, auth_mode: str = "builtin", api_key: str = "") -> None:
-        import secrets as _secrets
-
-        self.auth_mode = auth_mode  # "builtin" | "key" | "none"
-        self.api_key = api_key
-        self.require_signature = True
-        self.server_secret: bytes = _secrets.token_bytes(32)
-        self.clock_skew_s: float = 0.0
-        self.ticket_ttl_s: int = 600
-        self.sig_ttl_s: int = 300
-        self.force_403: bool = False
-        self.ban_429: bool = False
-        self.rate_limit_remaining_429: int = 0
-        self.close_next_keepalive: bool = False
-
-        self.lock = threading.Lock()
-        self.accept_count: int = 0
-        self.handshake_count: int = 0
-        self.models_count: int = 0
-        self.ocr_count: int = 0
-        self.seen_nonces: set[str] = set()
-        self.last_ocr_query: str = ""
-        self.last_ocr_content_type: str = ""
-        self.last_ocr_body_len: int = 0
-        self.last_ocr_img_size: tuple[int, int] = (0, 0)
-        self.ocr_lines_payload: list[dict] | None = None
-
-    def rotate_secret(self) -> None:
-        import secrets as _secrets
-
-        with self.lock:
-            self.server_secret = _secrets.token_bytes(32)
-
-
-def _start_mock_ocr_hub_server(state: _MockOCRHubState):
-    """Launch a real HTTP/1.1 ThreadingHTTPServer bound to 127.0.0.1:0 implementing OHP-v1."""
-    import hmac as _hmac
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import json as _json
-    import secrets as _secrets
-
-    from inkflow_pdf.engine.ocr.ocr_hub import (
-        OHP_PROTOCOL_KEY,
-        OHP_VERSION,
-        compute_handshake_proof,
-        derive_session_key,
-    )
-
-    class _CountingHTTPServer(ThreadingHTTPServer):
-        daemon_threads = True
-
-        def get_request(self):
-            sock, addr = super().get_request()
-            with state.lock:
-                state.accept_count += 1
-            return sock, addr
-
-    class _Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, format: str, *args) -> None:  # noqa: A002
-            return None
-
-        def _send_json(self, status: int, obj: dict, *, force_close: bool = False) -> None:
-            raw = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            if force_close:
-                self.send_header("Connection", "close")
-                self.close_connection = True
-            else:
-                self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _read_body(self) -> bytes:
-            cl = int(self.headers.get("Content-Length") or "0")
-            return self.rfile.read(cl) if cl > 0 else b""
-
-        def _srv_now(self) -> int:
-            return int(time.time() + state.clock_skew_s)
-
-        def _check_security_gates(self) -> bool:
-            if state.force_403:
-                self._send_json(403, {"detail": "禁止访问"})
-                return False
-            if state.ban_429:
-                self._send_json(429, {"detail": "请求受限"})
-                return False
-            return True
-
-        def _verify_hmac(self, secret: str, body: bytes) -> bool:
-            ts_hdr = (self.headers.get("X-OCR-Timestamp") or "").strip()
-            nonce_hdr = (self.headers.get("X-OCR-Nonce") or "").strip()
-            sig_hdr = (self.headers.get("X-OCR-Signature") or "").strip().lower()
-            if not (ts_hdr and nonce_hdr and sig_hdr):
-                return False
-            try:
-                ts_val = int(ts_hdr, 10)
-            except ValueError:
-                return False
-            if abs(self._srv_now() - ts_val) > state.sig_ttl_s:
-                return False
-
-            body_hash = hashlib.sha256(body).hexdigest()
-            canonical = f"{ts_val}\n{nonce_hdr}\n{self.command.upper()}\n{self.path}\n{body_hash}"
-            expected = _hmac.new(
-                secret.encode("utf-8"),
-                canonical.encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            if not _hmac.compare_digest(expected, sig_hdr):
-                return False
-
-            replay_key = f"{ts_val}:{nonce_hdr}"
-            with state.lock:
-                if replay_key in state.seen_nonces:
-                    return False
-                state.seen_nonces.add(replay_key)
-            return True
-
-        def _verify_auth(self, body: bytes) -> bool:
-            if state.auth_mode == "none":
-                return True
-
-            if state.auth_mode == "builtin":
-                ticket = (self.headers.get("X-OCR-Ticket") or "").strip()
-                parts = ticket.split(".")
-                if len(parts) != 5 or parts[0] != "v1":
-                    self._send_json(401, {"detail": "需协议握手认证"})
-                    return False
-                _, exp_s, c_nonce, s_nonce, mac = parts
-                try:
-                    exp = int(exp_s, 10)
-                except ValueError:
-                    self._send_json(401, {"detail": "票据无效"})
-                    return False
-                with state.lock:
-                    srv_secret = state.server_secret
-                payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
-                exp_mac = _hmac.new(
-                    srv_secret,
-                    f"{payload}|loopback".encode("utf-8"),
-                    hashlib.sha256,
-                ).hexdigest()
-                if not _hmac.compare_digest(exp_mac, mac.lower()):
-                    self._send_json(401, {"detail": "票据无效"})
-                    return False
-                if self._srv_now() > exp:
-                    self._send_json(401, {"detail": "票据已过期"})
-                    return False
-                session_key = derive_session_key(c_nonce, s_nonce)
-                if not self._verify_hmac(session_key, body):
-                    self._send_json(401, {"detail": "签名无效"})
-                    return False
-                return True
-
-            # "key" mode
-            if self.headers.get("X-OCR-Signature") is not None:
-                if self._verify_hmac(state.api_key, body):
-                    return True
-                self._send_json(401, {"detail": "签名无效"})
-                return False
-            if state.require_signature:
-                self._send_json(401, {"detail": "需签名认证"})
-                return False
-            return False
-
-        def do_GET(self) -> None:
-            body = self._read_body()
-            if not self._check_security_gates():
-                return
-            route = self.path.split("?", 1)[0]
-            if route in ("/health", "/healthz"):
-                self._send_json(200, {"status": "ok"})
-                return
-            if route == "/v1/models":
-                if not self._verify_auth(body):
-                    return
-                with state.lock:
-                    state.models_count += 1
-                    close_now = state.close_next_keepalive
-                    state.close_next_keepalive = False
-                self._send_json(
-                    200,
-                    {
-                        "object": "list",
-                        "version": "0.4.0",
-                        "data": [
-                            {"id": "fast", "name": "fast", "loaded": False},
-                            {"id": "accurate", "name": "accurate", "loaded": True},
-                        ],
-                    },
-                    force_close=close_now,
-                )
-                return
-            self._send_json(404, {"detail": "未找到"})
-
-        def do_POST(self) -> None:
-            body = self._read_body()
-            if not self._check_security_gates():
-                return
-            route = self.path.split("?", 1)[0]
-
-            if route == "/v1/handshake":
-                with state.lock:
-                    state.handshake_count += 1
-                try:
-                    req_obj = _json.loads(body.decode("utf-8"))
-                    c_nonce = str(req_obj["client_nonce"])
-                    ts_req = int(req_obj["ts"])
-                    c_name = str(req_obj.get("client") or "ocr-hub-sdk/1")
-                except Exception:
-                    self._send_json(401, {"detail": "握手参数无效"})
-                    return
-                proof = (self.headers.get("X-OCR-Proof") or "").strip().lower()
-                exp_proof = compute_handshake_proof(ts_req, c_nonce, c_name)
-                if not _hmac.compare_digest(exp_proof, proof):
-                    self._send_json(401, {"detail": "握手证明无效"})
-                    return
-                srv_now = self._srv_now()
-                if abs(srv_now - ts_req) > state.sig_ttl_s:
-                    self._send_json(409, {"detail": "时钟偏差", "server_time": srv_now})
-                    return
-                s_nonce = _secrets.token_hex(16)
-                exp = srv_now + state.ticket_ttl_s
-                with state.lock:
-                    srv_secret = state.server_secret
-                payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
-                mac = _hmac.new(
-                    srv_secret,
-                    f"{payload}|loopback".encode("utf-8"),
-                    hashlib.sha256,
-                ).hexdigest()
-                self._send_json(
-                    200,
-                    {
-                        "protocol": OHP_VERSION,
-                        "ticket": f"{payload}.{mac}",
-                        "server_nonce": s_nonce,
-                        "server_time": srv_now,
-                        "expires_in": state.ticket_ttl_s,
-                    },
-                )
-                return
-
-            if route == "/v1/ocr":
-                if not self._verify_auth(body):
-                    return
-                with state.lock:
-                    if state.rate_limit_remaining_429 > 0:
-                        state.rate_limit_remaining_429 -= 1
-                        self._send_json(429, {"detail": "请求过于频繁"})
-                        return
-                    state.ocr_count += 1
-                    state.last_ocr_query = self.path.split("?", 1)[1] if "?" in self.path else ""
-                    state.last_ocr_content_type = str(self.headers.get("Content-Type") or "")
-                    state.last_ocr_body_len = len(body)
-                    close_now = state.close_next_keepalive
-                    state.close_next_keepalive = False
-
-                w_px, h_px = 0, 0
-                if body[:3] == b"\xff\xd8\xff" or body[:8] == b"\x89PNG\r\n\x1a\n":
-                    with Image.open(io.BytesIO(body)) as im:
-                        w_px, h_px = im.size
-                with state.lock:
-                    state.last_ocr_img_size = (w_px, h_px)
-                    custom_lines = state.ocr_lines_payload
-
-                lines_out = (
-                    custom_lines
-                    if custom_lines is not None
-                    else [
-                        {
-                            "text": "中 国 工 人 出 版 社",
-                            "score": 0.992,
-                            "box": [[120.0, 90.0], [520.0, 90.0], [520.0, 132.0], [120.0, 132.0]],
-                            "rect": [120, 90, 400, 42],
-                            "page": 1,
-                        }
-                    ]
-                )
-                self._send_json(
-                    200,
-                    {
-                        "text": "\n".join(x["text"] for x in lines_out),
-                        "lines": lines_out,
-                        "meta": {
-                            "model": "accurate",
-                            "width": w_px,
-                            "height": h_px,
-                            "pages": 1,
-                            "elapsed_ms": 18.5,
-                        },
-                    },
-                    force_close=close_now,
-                )
-                return
-
-            self._send_json(404, {"detail": "未找到"})
-
-    srv = _CountingHTTPServer(("127.0.0.1", 0), _Handler)
-    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-    th.start()
-    return srv
-
-
-def test_parse_ocr_hub_endpoint_variants_and_localhost_ipv4() -> None:
-    from inkflow_pdf.engine.ocr import parse_ocr_hub_endpoint
-
-    # Bare host, host:port, localhost -> 127.0.0.1
-    assert parse_ocr_hub_endpoint("127.0.0.1") == (
-        "http",
-        "127.0.0.1",
-        18620,
-        "",
-        "http://127.0.0.1:18620",
-    )
-    assert parse_ocr_hub_endpoint("localhost:18620/v1/ocr") == (
-        "http",
-        "127.0.0.1",
-        18620,
-        "",
-        "http://127.0.0.1:18620",
-    )
-    assert parse_ocr_hub_endpoint("10.0.0.8:19000/v1/ocr/batch/") == (
-        "http",
-        "10.0.0.8",
-        19000,
-        "",
-        "http://10.0.0.8:19000",
-    )
-    # Custom schemes ocrhub:// & ocrhubs:// + https default 443 + reverse-proxy subpath
-    assert parse_ocr_hub_endpoint("ocrhub://192.168.1.20/sub/v1/models") == (
-        "http",
-        "192.168.1.20",
-        18620,
-        "/sub",
-        "http://192.168.1.20:18620/sub",
-    )
-    assert parse_ocr_hub_endpoint("https://ocr.example.com/api/v1/ocr") == (
-        "https",
-        "ocr.example.com",
-        443,
-        "/api",
-        "https://ocr.example.com/api",
-    )
-    assert parse_ocr_hub_endpoint("ocrhubs://ocr.example.com/healthz") == (
-        "https",
-        "ocr.example.com",
-        443,
-        "",
-        "https://ocr.example.com",
-    )
-    # IPv6 literal
-    assert parse_ocr_hub_endpoint("[::1]:18620/health") == (
-        "http",
-        "::1",
-        18620,
-        "",
-        "http://[::1]:18620",
-    )
-
-    for bad in ("", "   ", "ftp://127.0.0.1:18620", "http://127.0.0.1:99999", "http://:18620"):
-        with pytest.raises(ValueError):
-            parse_ocr_hub_endpoint(bad)
-
-
-def test_ocr_hub_ohp_v1_keepalive_clock_skew_401_rehandshake_and_429_backoff(
+def test_v300_neural_ocr_zero_network_4way_orientation_narrow_strip_and_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from inkflow_pdf.engine.ocr import OCRHubBackend, OCRHubProbeResult, probe_ocr_hub
-    import inkflow_pdf.engine.ocr.ocr_hub as hub_mod
-
-    hub_mod.clear_ocr_hub_probe_cache()
-    state = _MockOCRHubState(auth_mode="builtin")
-    srv = _start_mock_ocr_hub_server(state)
-    port = srv.server_address[1]
-    url = f"127.0.0.1:{port}"
-
-    try:
-        # 1. probe_ocr_hub returns concise "已连通 XXms"
-        probe_res = probe_ocr_hub(url, timeout=3.0)
-        assert isinstance(probe_res, OCRHubProbeResult)
-        assert probe_res.ok is True
-        assert probe_res.latency_ms >= 1
-        assert probe_res.message == f"已连通 {probe_res.latency_ms}ms"
-        assert probe_res.version == "0.4.0"
-
-        # Reset counters to verify strict single TCP Keep-Alive reuse across handshake + 3 OCR pages
-        with state.lock:
-            state.accept_count = 0
-            state.handshake_count = 0
-            state.ocr_count = 0
-
-        sample_img = Image.new("RGB", (800, 400), (255, 255, 255))
-        hub = OCRHubBackend(url, model="accurate")
-        try:
-            for _ in range(3):
-                r = hub.recognize(sample_img)
-                assert not r.is_empty
-                assert r.lines[0].text == "中国工人出版社"
-            assert state.handshake_count == 1
-            assert state.ocr_count == 3
-            assert state.accept_count == 1, f"Expected 1 Keep-Alive TCP connection, got {state.accept_count}"
-            assert state.last_ocr_content_type == "image/jpeg"
-            assert "format=json" in state.last_ocr_query
-            assert "model=accurate" in state.last_ocr_query
-            assert "preprocess=true" in state.last_ocr_query
-            assert "sort=true" in state.last_ocr_query
-
-            # 2. Stale Keep-Alive socket drop -> transparent 1x reconnect
-            state.close_next_keepalive = True
-            r_after_close = hub.recognize(sample_img)
-            assert not r_after_close.is_empty
-            r_reconnect = hub.recognize(sample_img)
-            assert not r_reconnect.is_empty
-            assert state.accept_count == 2
-
-            # 3. 401 server secret rotation / ticket invalidation -> automatic 1x re-handshake & retry
-            state.rotate_secret()
-            r_rehand = hub.recognize(sample_img)
-            assert not r_rehand.is_empty
-            assert state.handshake_count == 2
-        finally:
-            hub.close()
-
-        # 4. 409 clock-skew calibration (+7200s server offset)
-        state.clock_skew_s = 7200.0
-        with state.lock:
-            state.handshake_count = 0
-        hub_skew = OCRHubBackend(url)
-        try:
-            r_skew = hub_skew.recognize(sample_img)
-            assert not r_skew.is_empty
-            # First handshake hit 409, second calibrated and succeeded
-            assert state.handshake_count == 2
-        finally:
-            hub_skew.close()
-        state.clock_skew_s = 0.0
-
-        # 5. HTTP 429 token-bucket rate-limit backoff recovery (verifying default schedule & fresh nonces)
-        recorded_sleeps: list[float] = []
-        monkeypatch.setattr(
-            hub_mod,
-            "_sleep_cancellable",
-            lambda secs, ev: (recorded_sleeps.append(secs), False)[1],
-        )
-        state.rate_limit_remaining_429 = 3
-        hub_429 = OCRHubBackend(url)
-        try:
-            assert hub_429._client is not None
-            assert hub_429._client.backoff_schedule == (1.2, 2.0, 2.2, 2.5, 3.0)
-            r_429 = hub_429.recognize(sample_img)
-            assert not r_429.is_empty
-            assert recorded_sleeps == [1.2, 2.0, 2.2]
-        finally:
-            hub_429.close()
-
-        # 6. HTTP 429 IP ban ("请求受限") skips backoff and returns concise error
-        recorded_sleeps.clear()
-        state.ban_429 = True
-        pr_ban = probe_ocr_hub(url, timeout=2.0)
-        assert not pr_ban.ok and pr_ban.message == "请求受限"
-        hub_ban = OCRHubBackend(url)
-        try:
-            r_ban = hub_ban.recognize(sample_img)
-            assert r_ban.is_empty
-            assert recorded_sleeps == []
-        finally:
-            hub_ban.close()
-        state.ban_429 = False
-
-        # 7. HTTP 403 IP allowlist block -> "禁止访问"
-        state.force_403 = True
-        pr_403 = probe_ocr_hub(url, timeout=2.0)
-        assert not pr_403.ok and pr_403.message == "禁止访问"
-        state.force_403 = False
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_ocr_hub_api_key_mode_box_rect_mapping_toc_and_logo_compat() -> None:
-    from inkflow_pdf.engine.ocr import OCRHubBackend, probe_ocr_hub
-
-    state = _MockOCRHubState(auth_mode="key", api_key="sk_secret_v13")
-    # Provide TOC lines mixing 4-point `box`, `rect`-only fallback `[x, y, w, h]`, and circular logo token
-    state.ocr_lines_payload = [
-        {
-            "text": "目 录",
-            "score": 0.99,
-            "box": [[680.5, 110.0], [920.5, 110.0], [920.5, 162.0], [680.5, 162.0]],
-        },
-        {
-            "text": "第一章 残酷的乐观主义",
-            "score": 0.98,
-            # Deliberately omit `box` to test `rect: [x, y, w, h]` -> (x, y, x+w, y+h) conversion!
-            "rect": [200, 280, 560, 42],
-        },
-        {
-            "text": "031",
-            "score": 0.99,
-            "rect": [1260, 284, 82, 36],
-        },
-        {
-            "text": "第二章 直觉主义者",
-            "score": 0.97,
-            "box": [[200.0, 360.0], [680.0, 360.0], [680.0, 402.0], [200.0, 402.0]],
-        },
-        {
-            "text": "069",
-            "score": 0.99,
-            "box": [[1260.0, 364.0], [1342.0, 364.0], [1342.0, 400.0], [1260.0, 400.0]],
-        },
-    ]
-    srv = _start_mock_ocr_hub_server(state)
-    port = srv.server_address[1]
-    url = f"http://127.0.0.1:{port}/v1/ocr"
-
-    try:
-        # Wrong or missing api_key -> "认证失败"
-        bad_probe = probe_ocr_hub(url, api_key="wrong_key", timeout=2.0)
-        assert not bad_probe.ok and bad_probe.message == "认证失败"
-
-        ok_probe = probe_ocr_hub(url, api_key="sk_secret_v13", timeout=2.0)
-        assert ok_probe.ok and ok_probe.message.startswith("已连通 ")
-        # Private key mode never calls /v1/handshake
-        assert state.handshake_count == 0
-
-        hub = OCRHubBackend(url, api_key="sk_secret_v13", model="fast")
-        try:
-            img = Image.new("RGB", (1600, 2400), (255, 255, 255))
-            res = hub.recognize(img)
-            assert state.handshake_count == 0
-            assert "model=fast" in state.last_ocr_query
-            assert len(res.lines) == 5
-            # Check rect [200, 280, 560, 42] mapped to (200.0, 280.0, 760.0, 322.0)
-            assert res.lines[1].bbox == pytest.approx((200.0, 280.0, 760.0, 322.0))
-            assert res.lines[2].bbox == pytest.approx((1260.0, 284.0, 1342.0, 320.0))
-
-            # Verify seamless downstream TOC tab-stop reconstruction in rebuild_ocr_page
-            geom = PageGeometry(
-                page_index=0,
-                width_pt=400.0,
-                height_pt=600.0,
-                margin_left_pt=54.0,
-                margin_right_pt=54.0,
-            )
-            toc_ir = rebuild_ocr_page(res, geom, known_skew_angle=0.0)
-            toc_entries = [
-                b for b in toc_ir.blocks if isinstance(b, ParagraphBlock) and getattr(b, "is_toc_entry", False)
-            ]
-            assert [p.text for p in toc_entries] == [
-                "第一章 残酷的乐观主义\t031",
-                "第二章 直觉主义者\t069",
-            ]
-        finally:
-            hub.close()
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_pipeline_220dpi_skips_stroke_enhance_and_auto_offline_fallback(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    """Verify pure-offline NeuralOCRBackend (accurate & fast), 0 network sockets, 4-way orientation, and batching."""
     import socket as _socket
 
-    from inkflow_pdf.core.models import ConvertMode, OCRMode
-    from inkflow_pdf.engine.exact_converter import convert_exact
-    from inkflow_pdf.engine.flowing_converter import convert_flowing
-    import inkflow_pdf.engine.ocr.image_enhance as ie_mod
-    import inkflow_pdf.engine.ocr.layout_rebuilder as lr_mod
+    from inkflow_pdf.core.models import OCRProvider
     from inkflow_pdf.engine.ocr import (
-        AutoFallbackOCRBackend,
-        OCRHubBackend,
-        clear_ocr_hub_probe_cache,
-        probe_ocr_hub,
+        NeuralOCRBackend,
+        has_bundled_neural_models,
         resolve_ocr_backend,
     )
+    from inkflow_pdf.engine.ocr.layout_rebuilder import rotate_rgb_cw
 
-    clear_ocr_hub_probe_cache()
+    assert has_bundled_neural_models("accurate") is True
+    assert has_bundled_neural_models("fast") is True
 
-    # 1. Verify offline `auto` fallback completes in < 0.5s and 15s negative cache hits in < 10ms
-    sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    closed_port = sock.getsockname()[1]
-    sock.close()
+    def _forbid_network(*_args, **_kwargs):
+        raise AssertionError("NeuralOCRBackend must NEVER open a network socket!")
 
-    closed_url = f"127.0.0.1:{closed_port}"
-    pr_offline = probe_ocr_hub(closed_url, timeout=3.0)
-    assert not pr_offline.ok and pr_offline.message == "未连接"
+    monkeypatch.setattr(_socket, "create_connection", _forbid_network)
 
-    # Unresponsive accepted socket -> "连接超时"
-    hang_srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-    hang_srv.bind(("127.0.0.1", 0))
-    hang_srv.listen(1)
-    hang_port = hang_srv.getsockname()[1]
-    try:
-        pr_timeout = probe_ocr_hub(f"127.0.0.1:{hang_port}", timeout=0.3)
-        assert not pr_timeout.ok and pr_timeout.message == "连接超时"
-    finally:
-        hang_srv.close()
+    acc = NeuralOCRBackend("accurate")
+    fast = NeuralOCRBackend("fast")
+    assert acc.is_available() is True
+    assert fast.is_available() is True
+    assert acc.preferred_dpi == 240
+    assert acc.needs_stroke_enhancement is False
+    assert "zh-Hans" in acc.available_languages()
 
-    pr_bad = probe_ocr_hub("not://valid", timeout=1.0)
-    assert not pr_bad.ok and pr_bad.message == "地址无效"
+    # Routing contract
+    r_acc = resolve_ocr_backend(ConvertOptions(ocr_provider=OCRProvider.NEURAL, ocr_model="accurate"))
+    r_fast = resolve_ocr_backend(ConvertOptions(ocr_provider=OCRProvider.NEURAL, ocr_model="fast"))
+    assert r_acc.name == "neural_accurate"
+    assert r_fast.name == "neural_fast"
 
-    clear_ocr_hub_probe_cache()
-    sentinel_local = NullOCRBackend(reason="local_sentinel")
-    monkeypatch.setenv("EDITOOL_OCR_HUB_URL", closed_url)
-    opts_auto_off = _make_ocr_opts(ocr_provider="auto")
-    t0 = time.perf_counter()
-    resolved_1 = resolve_ocr_backend(opts_auto_off, fallback_factory=lambda: sentinel_local)
-    dt_first = time.perf_counter() - t0
-    assert resolved_1 is sentinel_local
-    assert dt_first < 0.5, f"Offline auto probe took {dt_first:.3f}s (must be < 0.5s)"
+    # Build clean CJK + German/Latin test image
+    im = Image.new("RGB", (920, 380), (255, 255, 255))
+    dr = ImageDraw.Draw(im)
+    f_cjk = _load_pil_cjk_font(32)
+    sample_lines = [
+        "墨转本地离线高精度识别测试",
+        "支持德语 schön 与编号 ① 精准还原",
+        "自动纠正扫描页四向旋转角度",
+    ]
+    for idx, txt in enumerate(sample_lines):
+        dr.text((48, 52 + idx * 95), txt, fill=(18, 18, 18), font=f_cjk)
 
-    t1 = time.perf_counter()
-    resolved_2 = resolve_ocr_backend(opts_auto_off, fallback_factory=lambda: sentinel_local)
-    dt_cached = time.perf_counter() - t1
-    assert resolved_2 is sentinel_local
-    assert dt_cached < 0.015, f"Negative cache lookup took {dt_cached:.4f}s"
-    monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
+    # Verify all 4 orientations (0 / 90 / 180 / 270) restore upright dimensions & accurate text
+    for expected_cw, raw_rot_cw in ((0, 0), (90, 270), (180, 180), (270, 90)):
+        rot_im = rotate_rgb_cw(im, raw_rot_cw) if raw_rot_cw else im
+        res = fast.recognize(rot_im)
+        assert res.orientation_deg == expected_cw
+        assert (res.image_width, res.image_height) == (920, 380)
+        joined = "\n".join(ln.text for ln in res.lines)
+        assert _cer("".join(sample_lines), joined) <= 0.05
+        assert "schön" in joined
 
-    # 2. Verify 220 DPI rendering + 0 calls to enhance_scan_for_ocr + 1x skew check when using OCRHubBackend
-    state = _MockOCRHubState(auth_mode="builtin")
-    srv = _start_mock_ocr_hub_server(state)
-    live_url = f"127.0.0.1:{srv.server_address[1]}"
+    # Verify accurate tier + narrow footer strip in a single recognize_batch call
+    strip = Image.new("RGB", (1400, 68), (255, 255, 255))
+    ImageDraw.Draw(strip).text((670, 14), "— 17 —", fill=(20, 20, 20), font=_load_pil_cjk_font(26))
+    b_res = acc.recognize_batch([im, strip])
+    assert len(b_res) == 2
+    assert _cer("".join(sample_lines), b_res[0].full_text) <= 0.04
+    assert any("17" in ln.text for ln in b_res[1].lines)
+    assert all(len(ln.words) >= 1 for ln in b_res[0].lines)
 
-    try:
-        # Build a 2-page scanned PDF: Page 0 has text image, Page 1 is a pure white blank scan
-        scan_img = Image.new("RGB", (1200, 1700), (255, 255, 255))
-        sdraw = ImageDraw.Draw(scan_img)
-        sdraw.text((120, 200), "远程OCR轻量管线验证正文", fill=(0, 0, 0), font=_load_pil_cjk_font(40))
-        buf_scan = io.BytesIO()
-        scan_img.save(buf_scan, format="PNG")
 
-        blank_img = Image.new("RGB", (1200, 1700), (255, 255, 255))
-        buf_blank = io.BytesIO()
-        blank_img.save(buf_blank, format="PNG")
+def test_v300_neural_ocr_rotated_pdf_flowing_and_exact_conversion(tmp_path: Path) -> None:
+    """Verify convert_flowing and convert_exact restore portrait orientation & Chinese text using NeuralOCRBackend."""
+    from inkflow_pdf.core.models import ConvertMode, OCRMode, OCRProvider
+    from inkflow_pdf.engine.exact_converter import convert_exact
+    from inkflow_pdf.engine.flowing_converter import convert_flowing
+    from inkflow_pdf.engine.ocr import NeuralOCRBackend
+    from inkflow_pdf.engine.ocr.layout_rebuilder import rotate_rgb_cw
 
-        pdf_path = tmp_path / "scan_2p.pdf"
-        fdoc = pymupdf.open()
-        p0 = fdoc.new_page(width=595, height=842)
-        p0.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=buf_scan.getvalue())
-        p1 = fdoc.new_page(width=595, height=842)
-        p1.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=buf_blank.getvalue())
-        pdf_path.write_bytes(fdoc.tobytes())
-        fdoc.close()
+    def _page_png(restore_cw: int) -> tuple[bytes, int, int]:
+        base = Image.new("RGB", (1000, 1400), (255, 255, 255))
+        d = ImageDraw.Draw(base)
+        f = _load_pil_cjk_font(36)
+        d.text((110, 170), "第一行：离线测试标题", fill=(10, 10, 10), font=f)
+        d.text((110, 290), "第二行：正文段落内容完整保留", fill=(10, 10, 10), font=f)
+        d.text((110, 410), "第三行：方向自动恢复纵向排版", fill=(10, 10, 10), font=f)
+        raw = rotate_rgb_cw(base, (360 - restore_cw) % 360) if restore_cw else base
+        buf = io.BytesIO()
+        raw.save(buf, format="PNG")
+        return buf.getvalue(), raw.width, raw.height
 
-        enhance_calls = 0
-        orig_enhance = ie_mod.enhance_scan_for_ocr
+    p0_png, _, _ = _page_png(0)
+    p90_png, _, _ = _page_png(90)
 
-        def _spy_enhance(im, **kw):
-            nonlocal enhance_calls
-            enhance_calls += 1
-            return orig_enhance(im, **kw)
+    pdf_path = tmp_path / "rotated_offline_2p.pdf"
+    fdoc = pymupdf.open()
+    for b_png, pw, ph in ((p0_png, 595, 842), (p90_png, 842, 595)):
+        pg = fdoc.new_page(width=pw, height=ph)
+        pg.insert_image(pymupdf.Rect(0, 0, pw, ph), stream=b_png)
+    pdf_path.write_bytes(fdoc.tobytes())
+    fdoc.close()
 
-        skew_calls = 0
-        orig_skew = lr_mod.estimate_skew_angle
+    opts_flow = ConvertOptions(
+        mode=ConvertMode.FLOWING,
+        ocr_mode=OCRMode.FORCE,
+        ocr_provider=OCRProvider.NEURAL,
+        ocr_model="fast",
+    )
+    pre = preprocess_pdf(pdf_path, opts_flow)
+    neural_fast = NeuralOCRBackend("fast")
 
-        def _spy_skew(*a, **kw):
-            nonlocal skew_calls
-            skew_calls += 1
-            return orig_skew(*a, **kw)
+    doc_f, stats_f = convert_flowing(pre, opts_flow, ocr=neural_fast)
+    assert stats_f.converted_pages == 2
+    assert stats_f.ocr_pages == 2
+    flow_txt = "\n".join(p.text for p in doc_f.paragraphs if p.text.strip())
+    assert "离线测试标题" in flow_txt
+    assert "方向自动恢复纵向排版" in flow_txt
+    for sec in doc_f.sections:
+        assert sec.page_width < sec.page_height
 
-        monkeypatch.setattr(ie_mod, "enhance_scan_for_ocr", _spy_enhance)
-        monkeypatch.setattr(lr_mod, "estimate_skew_angle", _spy_skew)
-
-        opts_hub = _make_ocr_opts(
-            mode=ConvertMode.FLOWING,
-            ocr_mode=OCRMode.AUTO,
-            ocr_provider="ocr_hub",
-            ocr_hub_url=live_url,
-            dpi_ocr=300,
-        )
-        pre = preprocess_pdf(pdf_path, opts_hub)
-
-        doc_flow, stats_flow = convert_flowing(pre, opts_hub)
-        assert stats_flow.ocr_pages == 1
-        assert stats_flow.blank_pages == 1
-        assert enhance_calls == 0, "OCRHubBackend must completely skip enhance_scan_for_ocr!"
-        # Only 1 skew check on non-blank Page 0 (deskew_image), zero duplicate call inside rebuild_ocr_page!
-        assert skew_calls == 1
-        # A4 (595x842 pt) at 220 DPI -> ~1818x2573 px (NOT 300 DPI 2479x3508 px!)
-        w_sent, h_sent = state.last_ocr_img_size
-        assert 1750 <= w_sent <= 1860 and 2500 <= h_sent <= 2620
-        assert any("中国工人出版社" in p.text for p in doc_flow.paragraphs)
-
-        # Verify exact_converter also uses 220 DPI, skips enhance_scan_for_ocr, and fast-screens blank scan Page 1!
-        ocr_calls_before_exact = state.ocr_count
-        opts_exact = _make_ocr_opts(
-            mode=ConvertMode.EXACT,
-            ocr_mode=OCRMode.AUTO,
-            ocr_provider="ocr_hub",
-            ocr_hub_url=live_url,
-            dpi_ocr=300,
-        )
-        _, stats_exact = convert_exact(pre, opts_exact)
-        assert stats_exact.ocr_pages == 1
-        assert stats_exact.blank_pages == 1
-        assert enhance_calls == 0
-        # Blank scan Page 1 must NOT trigger any HTTP /v1/ocr request!
-        assert state.ocr_count - ocr_calls_before_exact == 1
-
-        # 3. Verify AutoFallbackOCRBackend mid-run server shutdown smoothly falls back to local backend!
-        from inkflow_pdf.engine.ocr.base import OCRBackend
-
-        class _LocalMockOCR(OCRBackend):
-            needs_stroke_enhancement = True
-            preferred_dpi = 300
-
-            def __init__(self) -> None:
-                pass
-
-            @property
-            def name(self) -> str:
-                return "mock_winrt"
-
-            def is_available(self) -> bool:
-                return True
-
-            def available_languages(self) -> list[str]:
-                return ["zh-Hans"]
-
-            def unavailable_reason(self) -> str:
-                return ""
-
-            def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
-                return OCRPageResult(
-                    lines=[OCRLine("本地回退识别成功", (10, 10, 200, 40), [OCRWord("本地回退识别成功", (10, 10, 200, 40))])],
-                    image_width=400,
-                    image_height=200,
-                    backend_name="mock_winrt",
-                )
-
-            def close(self) -> None:
-                return None
-
-        monkeypatch.setenv("EDITOOL_OCR_HUB_URL", live_url)
-        clear_ocr_hub_probe_cache()
-        auto_backend = resolve_ocr_backend(
-            _make_ocr_opts(ocr_provider="auto"),
-            fallback_factory=_LocalMockOCR,
-        )
-        assert isinstance(auto_backend, AutoFallbackOCRBackend)
-        assert auto_backend.preferred_dpi == 220
-        assert auto_backend.needs_stroke_enhancement is False
-
-        # Page 1 succeeds on OCR Hub (tell server to close worker socket after this response so shutdown is immediate)
-        state.close_next_keepalive = True
-        res_hub_ok = auto_backend.recognize(scan_img)
-        assert res_hub_ok.backend_name == "ocr_hub"
-
-        # Shut down OCR Hub mid-book -> Page 2 seamlessly falls back to _LocalMockOCR (and runs stroke enhance!)
-        srv.shutdown()
-        srv.server_close()
-        srv = None
-
-        res_local_fb = auto_backend.recognize(scan_img)
-        assert res_local_fb.backend_name == "mock_winrt"
-        assert res_local_fb.lines[0].text == "本地回退识别成功"
-        assert enhance_calls == 1
-        assert auto_backend.preferred_dpi == 300
-        assert auto_backend.needs_stroke_enhancement is True
-        auto_backend.close()
-    finally:
-        if srv is not None:
-            srv.shutdown()
-            srv.server_close()
+    opts_ex = opts_flow.copy(mode=ConvertMode.EXACT)
+    doc_e, stats_e = convert_exact(pre, opts_ex, ocr=neural_fast)
+    assert stats_e.converted_pages == 2
+    assert stats_e.ocr_pages == 2
+    for sec in doc_e.sections:
+        assert sec.page_width < sec.page_height
 
 
 def test_v13_subset_book_filter_5line_divider_noncontiguous_merge_and_fused_margin_nums() -> None:
@@ -2532,1178 +1882,6 @@ def test_v13_subset_book_filter_5line_divider_noncontiguous_merge_and_fused_marg
     assert not any("不稳定当下SURVEILLANCE" in t for t in out_paras)
 
 
-def test_v131_official_ocr_routing_ci_isolation_and_wan_timeout_tiers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify v1.3.1 OFFICIAL_OCR_HUB_URL routing, 'fast' official pin, CI 0ms isolation, and WAN timeout tiers."""
-    import inspect
-    import socket as _socket
-
-    from inkflow_pdf.engine.ocr import (
-        AutoFallbackOCRBackend,
-        DEFAULT_OCR_HUB_URL,
-        OCRHubBackend,
-        OFFICIAL_OCR_HUB_URL,
-        clear_ocr_hub_probe_cache,
-        probe_ocr_hub,
-        resolve_ocr_backend,
-    )
-    import inkflow_pdf.engine.ocr.ocr_hub as hub_mod
-
-    assert DEFAULT_OCR_HUB_URL == ""
-    assert OFFICIAL_OCR_HUB_URL == "43.155.231.14:18620"
-
-    # 1. Verify default timeouts and model tier on OCRHubBackend & probe_ocr_hub
-    b_def = OCRHubBackend()
-    try:
-        assert b_def._model == "fast"
-        assert b_def._client is not None
-        assert b_def._client.connect_timeout == pytest.approx(4.0)
-        assert b_def._client.read_timeout == pytest.approx(60.0)
-    finally:
-        b_def.close()
-
-    sig_probe = inspect.signature(probe_ocr_hub)
-    assert sig_probe.parameters["url"].default == ""
-    assert sig_probe.parameters["timeout"].default == pytest.approx(6.0)
-    assert sig_probe.parameters["use_official"].default is False
-
-    # 2. _resolve_hub_settings: official/auto ignore custom URL/key & force 'fast' even on legacy 'accurate' config
-    monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
-    monkeypatch.delenv("OCR_HUB_URL", raising=False)
-    monkeypatch.delenv("EDITOOL_OCR_HUB_KEY", raising=False)
-    monkeypatch.delenv("OCR_HUB_API_KEY", raising=False)
-    monkeypatch.delenv("EDITOOL_OCR_HUB_MODEL", raising=False)
-    monkeypatch.delenv("OCR_HUB_MODEL", raising=False)
-
-    saved_custom_opts = _make_ocr_opts(
-        ocr_provider="auto",
-        ocr_hub_url="192.168.10.20:18620",
-        ocr_hub_key="private-custom-key",
-        ocr_hub_model="accurate",
-    )
-    assert hub_mod._resolve_hub_settings(saved_custom_opts) == (
-        "auto",
-        OFFICIAL_OCR_HUB_URL,
-        "",
-        "fast",
-    )
-    assert hub_mod._resolve_hub_settings(
-        _make_ocr_opts(
-            ocr_provider="official",
-            ocr_hub_url="192.168.10.20:18620",
-            ocr_hub_key="private-custom-key",
-            ocr_hub_model="accurate",
-        )
-    ) == ("official", OFFICIAL_OCR_HUB_URL, "", "fast")
-
-    # Explicit EDITOOL_OCR_HUB_MODEL=accurate overrides official model pin
-    monkeypatch.setenv("EDITOOL_OCR_HUB_MODEL", "accurate")
-    assert hub_mod._resolve_hub_settings(saved_custom_opts)[3] == "accurate"
-    monkeypatch.delenv("EDITOOL_OCR_HUB_MODEL", raising=False)
-
-    # Custom / ocr_hub mode uses user's custom URL, key, and model
-    assert hub_mod._resolve_hub_settings(
-        _make_ocr_opts(
-            ocr_provider="custom",
-            ocr_hub_url="192.168.10.20:18620",
-            ocr_hub_key="private-custom-key",
-            ocr_hub_model="accurate",
-        )
-    ) == ("ocr_hub", "192.168.10.20:18620", "private-custom-key", "accurate")
-
-    # 3. CI / Pytest isolation guardrail: 0 outbound sockets, 0ms instant return
-    monkeypatch.delenv("EDITOOL_ALLOW_OFFICIAL_OCR_IN_TESTS", raising=False)
-    sock_calls: list[tuple] = []
-    orig_create_conn = _socket.create_connection
-
-    def _forbid_wan_socket(address, *args, **kwargs):
-        sock_calls.append(address)
-        raise AssertionError(f"Forbidden network socket attempt during isolated test: {address}")
-
-    monkeypatch.setattr(_socket, "create_connection", _forbid_wan_socket)
-
-    sentinel_fb = NullOCRBackend(reason="isolated_local_fb")
-    t0 = time.perf_counter()
-    res_auto_iso = resolve_ocr_backend(
-        _make_ocr_opts(ocr_provider="auto"),
-        fallback_factory=lambda: sentinel_fb,
-    )
-    assert res_auto_iso is sentinel_fb
-    assert (time.perf_counter() - t0) < 0.02
-    assert sock_calls == []
-
-    res_off_iso = resolve_ocr_backend(_make_ocr_opts(ocr_provider="official"))
-    assert isinstance(res_off_iso, NullOCRBackend)
-    assert res_off_iso.unavailable_reason() == "OCR Hub 不可用（未连接）"
-    assert sock_calls == []
-
-    pr_empty_custom = probe_ocr_hub("", use_official=False)
-    assert not pr_empty_custom.ok and pr_empty_custom.latency_ms == 0 and pr_empty_custom.message == "请填写地址"
-    assert probe_ocr_hub("").message == "请填写地址"
-    pr_empty_iso = probe_ocr_hub("", use_official=True)
-    assert not pr_empty_iso.ok and pr_empty_iso.message == "未连接"
-    pr_off_iso = probe_ocr_hub(OFFICIAL_OCR_HUB_URL)
-    assert not pr_off_iso.ok and pr_off_iso.message == "未连接"
-    assert sock_calls == []
-
-    # Also verify GITHUB_ACTIONS=="true" triggers isolation when PYTEST_CURRENT_TEST is absent
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    assert hub_mod._is_test_or_ci_isolated() is True
-    assert probe_ocr_hub("", use_official=True).message == "未连接"
-    assert probe_ocr_hub("", use_official=False).message == "请填写地址"
-    monkeypatch.setenv("GITHUB_ACTIONS", "false")
-    assert hub_mod._is_test_or_ci_isolated() is False
-
-    # Restore socket.create_connection for mock loopback tests
-    monkeypatch.setattr(_socket, "create_connection", orig_create_conn)
-
-    # 4. Loopback vs WAN timeout tiering & non-isolated official probe routing
-    assert hub_mod._is_loopback_host("127.0.0.1") is True
-    assert hub_mod._is_loopback_host("localhost") is True
-    assert hub_mod._is_loopback_host("::1") is True
-    assert hub_mod._is_loopback_host("43.155.231.14") is False
-    assert hub_mod._is_loopback_host("10.0.0.8") is False
-    assert hub_mod._is_loopback_host("ocr.example.com") is False
-
-    # Test probe_ocr_hub("", use_official=False) in non-isolated runtime -> NEVER probes official!
-    # Test probe_ocr_hub("", use_official=True) in non-isolated runtime -> routes to OFFICIAL_OCR_HUB_URL with (3.5s, 6.0s)
-    captured_probes: list[tuple[str, str, float, float]] = []
-
-    class _FakeProbeClient:
-        def __init__(self, url: str, *, api_key: str = "", connect_timeout: float = 4.0, read_timeout: float = 60.0, **_kw) -> None:
-            self.base_url = f"http://{url}"
-            self.api_key = api_key
-            captured_probes.append((url, api_key, connect_timeout, read_timeout))
-
-        def request_signed(self, *_a, **_kw):
-            return 200, "application/json", b'{"object":"list","version":"0.4.0","data":[]}'
-
-        def close(self) -> None:
-            return None
-
-    orig_client_cls = hub_mod._OHPSessionClient
-    monkeypatch.setattr(hub_mod, "_OHPSessionClient", _FakeProbeClient)
-    pr_custom_blank = probe_ocr_hub("", use_official=False)
-    assert not pr_custom_blank.ok and pr_custom_blank.message == "请填写地址"
-    assert captured_probes == []
-    pr_live_sim = probe_ocr_hub("", use_official=True)
-    assert pr_live_sim.ok is True
-    assert pr_live_sim.version == "0.4.0"
-    assert captured_probes == [(OFFICIAL_OCR_HUB_URL, "", 3.5, 6.0)]
-    monkeypatch.setattr(hub_mod, "_OHPSessionClient", orig_client_cls)
-
-    # Test WAN auto probe skips check_liveness (/health) and uses (2.0s, 4.0s) + 15s negative cache
-    clear_ocr_hub_probe_cache()
-    liveness_calls: list[tuple[float, float]] = []
-    ready_calls: list[tuple[float | None, float]] = []
-    wan_should_succeed = False
-
-    def _spy_liveness(self, *, connect_timeout: float = 0.45, read_timeout: float = 0.45) -> bool:
-        liveness_calls.append((connect_timeout, read_timeout))
-        return True
-
-    def _spy_probe_ready(
-        self,
-        *,
-        connect_timeout: float | None = None,
-        read_timeout: float = 5.0,
-        force_handshake: bool = False,
-    ) -> bool:
-        ready_calls.append((connect_timeout, read_timeout))
-        return wan_should_succeed
-
-    monkeypatch.setattr(hub_mod._OHPSessionClient, "check_liveness", _spy_liveness)
-    monkeypatch.setattr(OCRHubBackend, "_probe_ready", _spy_probe_ready)
-
-    # First WAN failure -> skips liveness, probes ready(2.0, 4.0), caches negative entry
-    r_wan_fail = resolve_ocr_backend(
-        _make_ocr_opts(ocr_provider="auto"),
-        fallback_factory=lambda: sentinel_fb,
-    )
-    assert r_wan_fail is sentinel_fb
-    assert liveness_calls == []
-    assert ready_calls == [(2.0, 4.0)]
-
-    # Second WAN call within 15s -> hits negative cache in 0ms without calling _probe_ready again
-    r_wan_cached = resolve_ocr_backend(
-        _make_ocr_opts(ocr_provider="auto"),
-        fallback_factory=lambda: sentinel_fb,
-    )
-    assert r_wan_cached is sentinel_fb
-    assert ready_calls == [(2.0, 4.0)]
-
-    # Clear cache & simulate WAN success -> returns AutoFallbackOCRBackend wrapping 'fast' official hub
-    clear_ocr_hub_probe_cache()
-    ready_calls.clear()
-    wan_should_succeed = True
-    r_wan_ok = resolve_ocr_backend(
-        _make_ocr_opts(ocr_provider="auto", ocr_hub_model="accurate"),
-        fallback_factory=lambda: sentinel_fb,
-    )
-    try:
-        assert isinstance(r_wan_ok, AutoFallbackOCRBackend)
-        assert r_wan_ok._hub._model == "fast"
-        assert liveness_calls == []
-        assert ready_calls == [(2.0, 4.0)]
-    finally:
-        r_wan_ok.close()
-
-    # Loopback auto probe -> calls check_liveness(0.35, 0.45) + _probe_ready(0.35, 0.45)
-    clear_ocr_hub_probe_cache()
-    liveness_calls.clear()
-    ready_calls.clear()
-    monkeypatch.setenv("EDITOOL_OCR_HUB_URL", "127.0.0.1:18620")
-    r_loop_ok = resolve_ocr_backend(
-        _make_ocr_opts(ocr_provider="auto"),
-        fallback_factory=lambda: sentinel_fb,
-    )
-    try:
-        assert isinstance(r_loop_ok, AutoFallbackOCRBackend)
-        assert liveness_calls == [(0.35, 0.45)]
-        assert ready_calls == [(0.35, 0.45)]
-    finally:
-        r_loop_ok.close()
-
-
-def test_v132_custom_empty_url_probe_and_resolve_null_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify v1.3.2 custom mode empty URL never falls back to 127.0.0.1:18620 or official server."""
-    import socket as _socket
-    from types import SimpleNamespace
-
-    from inkflow_pdf.core.models import OCRProvider
-    from inkflow_pdf.engine.ocr import OCRHubBackend, probe_ocr_hub, resolve_ocr_backend
-
-    monkeypatch.delenv("EDITOOL_OCR_HUB_URL", raising=False)
-    monkeypatch.delenv("OCR_HUB_URL", raising=False)
-
-    orig_create_conn = _socket.create_connection
-    sock_attempts: list[tuple] = []
-
-    def _forbid_any_socket(address, *args, **kwargs):
-        sock_attempts.append(address)
-        raise AssertionError(f"Unexpected socket attempt for empty custom OCR URL: {address}")
-
-    monkeypatch.setattr(_socket, "create_connection", _forbid_any_socket)
-
-    # 1. probe_ocr_hub with use_official=False (default) and blank/whitespace URL -> "请填写地址"
-    for blank in ("", "   ", "\t\n"):
-        pr = probe_ocr_hub(blank, use_official=False)
-        assert pr.ok is False
-        assert pr.latency_ms == 0
-        assert pr.message == "请填写地址"
-    assert sock_attempts == []
-
-    # 2. resolve_ocr_backend with OCRProvider.OCR_HUB / "custom" and empty URL -> NullOCRBackend("未填写自定义 OCR 服务地址")
-    for prov in (OCRProvider.OCR_HUB, "ocr_hub", "custom"):
-        res_empty = resolve_ocr_backend(_make_ocr_opts(ocr_provider=prov, ocr_hub_url=""))
-        assert isinstance(res_empty, NullOCRBackend)
-        assert res_empty.unavailable_reason() == "未填写自定义 OCR 服务地址"
-
-    # Even if an un-sanitized namespace carries 43.155.231.14 in custom mode, it is stripped to ""
-    ns_official_leak = SimpleNamespace(
-        ocr_provider="ocr_hub",
-        ocr_hub_url="http://43.155.231.14:18620",
-        ocr_hub_key="",
-        ocr_hub_model="fast",
-    )
-    res_sanitized = resolve_ocr_backend(ns_official_leak)
-    assert isinstance(res_sanitized, NullOCRBackend)
-    assert res_sanitized.unavailable_reason() == "未填写自定义 OCR 服务地址"
-    assert sock_attempts == []
-
-    # 3. Restore sockets and verify env var EDITOOL_OCR_HUB_URL works for both probe(use_official=True) and custom empty URL
-    monkeypatch.setattr(_socket, "create_connection", orig_create_conn)
-    state = _MockOCRHubState(auth_mode="builtin")
-    srv = _start_mock_ocr_hub_server(state)
-    live_url = f"127.0.0.1:{srv.server_address[1]}"
-    try:
-        monkeypatch.setenv("EDITOOL_OCR_HUB_URL", live_url)
-        pr_off_env = probe_ocr_hub("", use_official=True, timeout=3.0)
-        assert pr_off_env.ok is True
-        assert pr_off_env.message.startswith("已连通 ")
-
-        # Custom mode with empty options.ocr_hub_url honours explicit EDITOOL_OCR_HUB_URL
-        resolved_env_hub = resolve_ocr_backend(_make_ocr_opts(ocr_provider="ocr_hub", ocr_hub_url=""))
-        try:
-            assert isinstance(resolved_env_hub, OCRHubBackend)
-            assert resolved_env_hub.is_available() is True
-        finally:
-            resolved_env_hub.close()
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def _mock_map_upright_box_to_original(
-    bbox: tuple[float, float, float, float],
-    angle_applied: int,
-    up_w: int,
-    up_h: int,
-) -> list[list[float]]:
-    """Mirror ``ocr-hub v0.5.0`` ``map_upright_box_to_original`` from upright bbox to original image box."""
-    x0, y0, x1, y1 = bbox
-    upright_pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    orig_w, orig_h = (up_h, up_w) if angle_applied in (90, 270) else (up_w, up_h)
-    mapped: list[list[float]] = []
-    for xu, yu in upright_pts:
-        if angle_applied == 90:
-            xo, yo = yu, float(orig_h) - xu
-        elif angle_applied == 180:
-            xo, yo = float(orig_w) - xu, float(orig_h) - yu
-        elif angle_applied == 270:
-            xo, yo = float(orig_w) - yu, xu
-        else:
-            xo, yo = xu, yu
-        mapped.append([round(xo, 2), round(yo, 2)])
-    return mapped
-
-
-def test_v14_ocr_hub_v05_orientation_unrotate_skew_guard_and_converters(tmp_path: Path) -> None:
-    """Verify v1.4.0 ocr-hub v0.5.0 orientation restoration, 3840 cap, skew guard, and flowing/exact portrait sections."""
-    from docx.oxml.ns import qn
-
-    from inkflow_pdf.core.models import ConvertMode, OCRMode
-    from inkflow_pdf.engine.exact_converter import convert_exact
-    from inkflow_pdf.engine.flowing_converter import convert_flowing
-    from inkflow_pdf.engine.ocr import OCRHubBackend
-    from inkflow_pdf.engine.ocr.layout_rebuilder import rotate_rgb_cw
-    from inkflow_pdf.engine.ocr.ocr_hub import _detect_and_unrotate_v05_lines
-
-    assert OCRHubBackend.max_image_dimension == 3840
-
-    # 1. Verify 0/90/180/270 map_upright_box_to_original restoration in OCRHubBackend
-    up_w, up_h = 1200, 1600
-    upright_boxes = [
-        ("第一行标题内容", (140.0, 160.0, 960.0, 204.0)),
-        ("第二行正文测试段落信息完整保留", (140.0, 260.0, 1020.0, 296.0)),
-        ("第三行末尾落款内容验证", (140.0, 340.0, 880.0, 376.0)),
-    ]
-
-    state = _MockOCRHubState(auth_mode="builtin")
-    srv = _start_mock_ocr_hub_server(state)
-    live_url = f"127.0.0.1:{srv.server_address[1]}"
-    try:
-        hub = OCRHubBackend(live_url)
-        try:
-            for angle in (0, 90, 180, 270):
-                orig_w, orig_h = (up_h, up_w) if angle in (90, 270) else (up_w, up_h)
-                payload = []
-                for idx_l, (txt, ub) in enumerate(upright_boxes):
-                    mapped_box = _mock_map_upright_box_to_original(ub, angle, up_w, up_h)
-                    if idx_l == 2 and angle != 0:
-                        # Also test rect-only fallback inside already-detected rotated page
-                        xs = [p[0] for p in mapped_box]
-                        ys = [p[1] for p in mapped_box]
-                        payload.append(
-                            {
-                                "text": txt,
-                                "score": 0.99,
-                                "rect": [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
-                            }
-                        )
-                    else:
-                        payload.append({"text": txt, "score": 0.99, "box": mapped_box})
-
-                with state.lock:
-                    state.ocr_lines_payload = payload
-
-                orig_im = Image.new("RGB", (orig_w, orig_h), (255, 255, 255))
-                res = hub.recognize(orig_im)
-                assert res.orientation_deg == angle
-                assert res.image_width == up_w
-                assert res.image_height == up_h
-                assert [ln.text for ln in res.lines] == [t for t, _ in upright_boxes]
-                for ln, (_, exp_ub) in zip(res.lines, upright_boxes):
-                    assert ln.bbox == pytest.approx(exp_ub, abs=0.2)
-        finally:
-            hub.close()
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # 2. Upright page with vertical side inscription must NOT trigger false rotation
-    upright_with_seal = [
-        {"text": "第一行正常横排正文内容", "box": [[120, 150], [920, 150], [920, 188], [120, 188]]},
-        {"text": "第二行正常横排正文内容", "box": [[120, 220], [920, 220], [920, 258], [120, 258]]},
-        {"text": "第三行正常横排正文内容", "box": [[120, 290], [920, 290], [920, 328], [120, 328]]},
-        # Vertical inscription boxes (len >= 2, w_len < h_len * 0.75) pointing down/up
-        {"text": "竖排题字", "box": [[1080, 200], [1080, 232], [1040, 232], [1040, 200]]},
-        {"text": "印章款识", "box": [[1080, 420], [1080, 456], [1030, 456], [1030, 420]]},
-    ]
-    lines_seal, seal_w, seal_h, seal_ang = _detect_and_unrotate_v05_lines(
-        upright_with_seal, 1.0, 1.0, 1200, 1600
-    )
-    assert seal_ang == 0
-    assert (seal_w, seal_h) == (1200, 1600)
-    assert len(lines_seal) == 5
-
-    # 3. estimate_skew_angle returns 0.0 for crisp 90° and 270° rotated scans, and rotate_rgb_cw restores upright
-    upright_scan = Image.new("RGB", (1000, 1400), (255, 255, 255))
-    udraw = ImageDraw.Draw(upright_scan)
-    cjk_font = _load_pil_cjk_font(34)
-    for row_i in range(12):
-        udraw.text(
-            (100, 120 + row_i * 95),
-            f"第{row_i + 1}行：清晰的中文横向排版扫描样张正文用于方向测试。",
-            fill=(0, 0, 0),
-            font=cjk_font,
-        )
-    rot90_arr = rotate_rgb_cw(np.asarray(upright_scan, dtype=np.uint8), 270)  # simulated 90° CW-needed scan
-    rot270_arr = rotate_rgb_cw(np.asarray(upright_scan, dtype=np.uint8), 90)  # simulated 270° CW-needed scan
-    assert rot90_arr.shape == (1000, 1400, 3)
-    assert rot270_arr.shape == (1000, 1400, 3)
-    assert estimate_skew_angle(rot90_arr) == 0.0
-    assert estimate_skew_angle(rot270_arr) == 0.0
-    restored_pil = rotate_rgb_cw(Image.fromarray(rot90_arr), 90)
-    assert isinstance(restored_pil, Image.Image)
-    assert restored_pil.size == (1000, 1400)
-
-    # 4. Build 3-page rotated scan PDF (0°, 90° CW-needed landscape, 180° upside-down) + 1-page 90° CW PDF
-    def _render_3line_page_bytes(angle_cw_needed: int) -> tuple[bytes, int, int]:
-        base = Image.new("RGB", (1100, 1550), (255, 255, 255))
-        d = ImageDraw.Draw(base)
-        f = _load_pil_cjk_font(38)
-        d.text((120, 180), "第一行：测试标题", fill=(0, 0, 0), font=f)
-        d.text((120, 300), "第二行：正文段落", fill=(0, 0, 0), font=f)
-        d.text((120, 420), "第三行：结尾落款", fill=(0, 0, 0), font=f)
-        # Rotate upright page by -angle_cw_needed (i.e. 360 - angle) to simulate rotated raw scan
-        raw_im = rotate_rgb_cw(base, (360 - angle_cw_needed) % 360) if angle_cw_needed else base
-        bio = io.BytesIO()
-        raw_im.save(bio, format="PNG")
-        return bio.getvalue(), raw_im.width, raw_im.height
-
-    p0_bytes, _, _ = _render_3line_page_bytes(0)
-    p1_bytes, _, _ = _render_3line_page_bytes(90)
-    p2_bytes, _, _ = _render_3line_page_bytes(180)
-
-    pdf_3p_path = tmp_path / "rotated_3p.pdf"
-    f3 = pymupdf.open()
-    for b_png, pw, ph in ((p0_bytes, 595, 842), (p1_bytes, 842, 595), (p2_bytes, 595, 842)):
-        pg = f3.new_page(width=pw, height=ph)
-        pg.insert_image(pymupdf.Rect(0, 0, pw, ph), stream=b_png)
-    pdf_3p_path.write_bytes(f3.tobytes())
-    f3.close()
-
-    pdf_1p_90_path = tmp_path / "rotated_1p_90.pdf"
-    f1 = pymupdf.open()
-    pg1 = f1.new_page(width=842, height=595)
-    pg1.insert_image(pymupdf.Rect(0, 0, 842, 595), stream=p1_bytes)
-    pdf_1p_90_path.write_bytes(f1.tobytes())
-    f1.close()
-
-    # Use a real HTTP mock server with dynamic per-request angle sequence
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import hmac as _hmac
-    import json as _json
-    import secrets as _secrets
-    from inkflow_pdf.engine.ocr.ocr_hub import OHP_VERSION
-
-    def _start_seq_v05_server(angle_seq: list[int]):
-        srv_secret = _secrets.token_bytes(32)
-        seq_state = {"idx": 0}
-        lock = threading.Lock()
-
-        class _V05Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, format: str, *args) -> None:  # noqa: A002
-                return None
-
-            def _send(self, code: int, obj: dict) -> None:
-                raw = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_GET(self) -> None:
-                cl = int(self.headers.get("Content-Length") or "0")
-                if cl > 0:
-                    self.rfile.read(cl)
-                route = self.path.split("?", 1)[0]
-                if route == "/health":
-                    self._send(200, {"status": "ok"})
-                    return
-                if route == "/v1/models":
-                    self._send(200, {"object": "list", "version": "0.5.0", "data": [{"id": "fast"}]})
-                    return
-                self._send(404, {"detail": "not found"})
-
-            def do_POST(self) -> None:
-                cl = int(self.headers.get("Content-Length") or "0")
-                body = self.rfile.read(cl) if cl > 0 else b""
-                route = self.path.split("?", 1)[0]
-                if route == "/v1/handshake":
-                    req_obj = _json.loads(body.decode("utf-8"))
-                    c_nonce = str(req_obj["client_nonce"])
-                    ts_req = int(req_obj["ts"])
-                    s_nonce = _secrets.token_hex(16)
-                    exp = ts_req + 600
-                    payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
-                    mac = _hmac.new(srv_secret, f"{payload}|loop".encode("utf-8"), hashlib.sha256).hexdigest()
-                    self._send(
-                        200,
-                        {
-                            "protocol": OHP_VERSION,
-                            "ticket": f"{payload}.{mac}",
-                            "server_nonce": s_nonce,
-                            "server_time": ts_req,
-                            "expires_in": 600,
-                        },
-                    )
-                    return
-                if route == "/v1/ocr":
-                    with Image.open(io.BytesIO(body)) as im:
-                        w_px, h_px = im.size
-                        gray_arr = np.asarray(im.convert("L"), dtype=np.float32)
-                    if len(angle_seq) == 1:
-                        ang = angle_seq[0]
-                    elif len(angle_seq) > 1 and set(angle_seq) <= {0, 90, 180}:
-                        if w_px > h_px:
-                            ang = 90
-                        elif float(gray_arr[h_px // 2 :, :].mean()) + 0.05 < float(
-                            gray_arr[: h_px // 2, :].mean()
-                        ):
-                            ang = 180
-                        else:
-                            ang = 0
-                    else:
-                        with lock:
-                            ang = angle_seq[seq_state["idx"] % len(angle_seq)]
-                            seq_state["idx"] += 1
-                    up_w_req, up_h_req = (h_px, w_px) if ang in (90, 270) else (w_px, h_px)
-                    up_lines = [
-                        ("第一行：测试标题", (up_w_req * 0.11, up_h_req * 0.12, up_w_req * 0.65, up_h_req * 0.145)),
-                        ("第二行：正文段落", (up_w_req * 0.11, up_h_req * 0.20, up_w_req * 0.65, up_h_req * 0.225)),
-                        ("第三行：结尾落款", (up_w_req * 0.11, up_h_req * 0.28, up_w_req * 0.65, up_h_req * 0.305)),
-                    ]
-                    lines_out = [
-                        {
-                            "text": txt,
-                            "score": 0.99,
-                            "box": _mock_map_upright_box_to_original(ub, ang, up_w_req, up_h_req),
-                            "page": 1,
-                        }
-                        for txt, ub in up_lines
-                    ]
-                    self._send(
-                        200,
-                        {
-                            "text": "\n".join(x["text"] for x in lines_out),
-                            "lines": lines_out,
-                            "meta": {"model": "fast", "width": w_px, "height": h_px, "pages": 1},
-                        },
-                    )
-                    return
-                self._send(404, {"detail": "not found"})
-
-        s = ThreadingHTTPServer(("127.0.0.1", 0), _V05Handler)
-        s.daemon_threads = True
-        threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-        return s
-
-    # 4a. Streaming path (1-page 90° CW rotated scan PDF) -> upright portrait section + normal font + order
-    srv_1p = _start_seq_v05_server([90])
-    try:
-        opts_stream = _make_ocr_opts(
-            mode=ConvertMode.FLOWING,
-            ocr_mode=OCRMode.AUTO,
-            ocr_provider="ocr_hub",
-            ocr_hub_url=f"127.0.0.1:{srv_1p.server_address[1]}",
-            body_only=False,
-        )
-        pre_1p = preprocess_pdf(pdf_1p_90_path, opts_stream)
-        doc_stream, stats_stream = convert_flowing(pre_1p, opts_stream)
-        assert stats_stream.ocr_pages == 1
-        assert len(doc_stream.sections) == 1
-        assert doc_stream.sections[0].page_width < doc_stream.sections[0].page_height
-        stream_paras = [p for p in doc_stream.paragraphs if p.text.strip()]
-        stream_txt = "\n".join(p.text for p in stream_paras)
-        assert stream_txt.index("第一行") < stream_txt.index("第二行") < stream_txt.index("第三行")
-        for p in stream_paras:
-            for r in p.runs:
-                if r.font.size is not None:
-                    assert r.font.size.pt < 24.0
-    finally:
-        srv_1p.shutdown()
-        srv_1p.server_close()
-
-    # 4b. Buffered path (3-page 0°/90°/180° rotated scan PDF) -> all portrait sections + normal font + order
-    srv_3p = _start_seq_v05_server([0, 90, 180])
-    try:
-        opts_buf = _make_ocr_opts(
-            mode=ConvertMode.FLOWING,
-            ocr_mode=OCRMode.AUTO,
-            ocr_provider="ocr_hub",
-            ocr_hub_url=f"127.0.0.1:{srv_3p.server_address[1]}",
-            body_only=False,
-        )
-        pre_3p = preprocess_pdf(pdf_3p_path, opts_buf)
-        doc_buf, stats_buf = convert_flowing(pre_3p, opts_buf)
-        assert stats_buf.ocr_pages == 3
-        for sec in doc_buf.sections:
-            assert sec.page_width < sec.page_height
-        buf_paras = [p for p in doc_buf.paragraphs if p.text.strip()]
-        for p in buf_paras:
-            for r in p.runs:
-                if r.font.size is not None:
-                    assert r.font.size.pt < 24.0
-        buf_txt = "\n".join(p.text for p in buf_paras)
-        first_positions = [m.start() for m in re.finditer("第一行", buf_txt)]
-        second_positions = [m.start() for m in re.finditer("第二行", buf_txt)]
-        third_positions = [m.start() for m in re.finditer("第三行", buf_txt)]
-        assert len(first_positions) == len(second_positions) == len(third_positions) == 3
-        for a, b, c in zip(first_positions, second_positions, third_positions):
-            assert a < b < c
-    finally:
-        srv_3p.shutdown()
-        srv_3p.server_close()
-
-    # 4c. Exact converter (3-page 0°/90°/180° rotated scan PDF) -> all portrait sections + normal font + order
-    srv_ex = _start_seq_v05_server([0, 90, 180])
-    try:
-        opts_ex = _make_ocr_opts(
-            mode=ConvertMode.EXACT,
-            ocr_mode=OCRMode.AUTO,
-            ocr_provider="ocr_hub",
-            ocr_hub_url=f"127.0.0.1:{srv_ex.server_address[1]}",
-        )
-        pre_ex = preprocess_pdf(pdf_3p_path, opts_ex)
-        doc_ex, stats_ex = convert_exact(pre_ex, opts_ex)
-        assert stats_ex.ocr_pages == 3
-        for sec in doc_ex.sections:
-            assert sec.page_width < sec.page_height
-        # Inspect DrawingML Choice textboxes in XML order (avoids duplicate mc:Fallback)
-        mc_choice_tag = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Choice"
-        choice_texts: list[str] = []
-        for choice in doc_ex.element.body.iter(mc_choice_tag):
-            pts_txt = "".join(t.text or "" for t in choice.iter(qn("w:t")))
-            if pts_txt.strip():
-                choice_texts.append(pts_txt.strip())
-            for sz_el in choice.iter(qn("w:sz")):
-                val = int(sz_el.get(qn("w:val")) or "0")
-                assert (val / 2.0) < 24.0, f"Unexpected giant font size {val / 2.0}pt in exact textbox"
-        ex_joined = "\n".join(choice_texts)
-        f_pos = [m.start() for m in re.finditer("第一行", ex_joined)]
-        s_pos = [m.start() for m in re.finditer("第二行", ex_joined)]
-        t_pos = [m.start() for m in re.finditer("第三行", ex_joined)]
-        assert len(f_pos) == len(s_pos) == len(t_pos) == 3
-        for a, b, c in zip(f_pos, s_pos, t_pos):
-            assert a < b < c
-    finally:
-        srv_ex.shutdown()
-        srv_ex.server_close()
-
-
-def _parse_multipart_jpeg_parts(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
-    """Parse ``multipart/form-data`` request into ``[(filename, jpeg_bytes), ...]``."""
-    m = re.search(r"boundary=([^\s;]+)", content_type or "")
-    assert m is not None, f"Missing boundary in Content-Type: {content_type!r}"
-    boundary = m.group(1).strip('"').encode("utf-8")
-    delimiter = b"--" + boundary
-    parts: list[tuple[str, bytes]] = []
-    for raw_chunk in body.split(delimiter)[1:]:
-        if raw_chunk.startswith(b"--"):
-            break
-        chunk = raw_chunk
-        if chunk.startswith(b"\r\n"):
-            chunk = chunk[2:]
-        if chunk.endswith(b"\r\n"):
-            chunk = chunk[:-2]
-        hdr_blob, sep, payload = chunk.partition(b"\r\n\r\n")
-        assert sep == b"\r\n\r\n"
-        hdr_text = hdr_blob.decode("utf-8", errors="replace")
-        assert 'name="files"' in hdr_text
-        assert "Content-Type: image/jpeg" in hdr_text
-        fn_m = re.search(r'filename="([^"]+)"', hdr_text)
-        assert fn_m is not None
-        parts.append((fn_m.group(1), payload))
-    return parts
-
-
-def _start_v15_batch_mock_server(
-    *,
-    batch_status: int = 200,
-    rescue_status: int = 200,
-    delay_s: float = 0.0,
-    fail_on_batch_call: int = 0,
-):
-    """Launch a real HTTP/1.1 mock ``ocr-hub v0.5.0`` server supporting ``/v1/ocr`` & ``/v1/ocr/batch``."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import hmac as _hmac
-    import json as _json
-    import secrets as _secrets
-
-    from inkflow_pdf.engine.ocr.ocr_hub import (
-        OHP_VERSION,
-        compute_handshake_proof,
-        derive_session_key,
-    )
-
-    srv_secret = _secrets.token_bytes(32)
-    state_lock = threading.Lock()
-    stats: dict[str, object] = {
-        "accept_count": 0,
-        "handshake_count": 0,
-        "batch_calls": [],
-        "rescue_calls": [],
-        "single_calls": [],
-        "active_inflight": 0,
-        "max_inflight": 0,
-        "seen_nonces": set(),
-    }
-
-    class _CountingServer(ThreadingHTTPServer):
-        daemon_threads = True
-
-        def get_request(self):
-            sock, addr = super().get_request()
-            with state_lock:
-                stats["accept_count"] = int(stats["accept_count"]) + 1
-            return sock, addr
-
-    class _V15Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, format: str, *args) -> None:  # noqa: A002
-            return None
-
-        def _send_json(self, code: int, obj: dict) -> None:
-            raw = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _read_body(self) -> bytes:
-            cl = int(self.headers.get("Content-Length") or "0")
-            return self.rfile.read(cl) if cl > 0 else b""
-
-        def _verify_ohp(self, body: bytes) -> bool:
-            ticket = (self.headers.get("X-OCR-Ticket") or "").strip()
-            parts = ticket.split(".")
-            if len(parts) != 5 or parts[0] != "v1":
-                self._send_json(401, {"detail": "需协议握手认证"})
-                return False
-            _, exp_s, c_nonce, s_nonce, mac = parts
-            payload = f"v1.{exp_s}.{c_nonce}.{s_nonce}"
-            exp_mac = _hmac.new(
-                srv_secret,
-                f"{payload}|v15".encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            if not _hmac.compare_digest(exp_mac, mac.lower()):
-                self._send_json(401, {"detail": "票据无效"})
-                return False
-            ts_hdr = (self.headers.get("X-OCR-Timestamp") or "").strip()
-            nonce_hdr = (self.headers.get("X-OCR-Nonce") or "").strip()
-            sig_hdr = (self.headers.get("X-OCR-Signature") or "").strip().lower()
-            body_hash = hashlib.sha256(body).hexdigest()
-            canonical = f"{ts_hdr}\n{nonce_hdr}\n{self.command.upper()}\n{self.path}\n{body_hash}"
-            session_key = derive_session_key(c_nonce, s_nonce)
-            exp_sig = _hmac.new(
-                session_key.encode("utf-8"),
-                canonical.encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            if not _hmac.compare_digest(exp_sig, sig_hdr):
-                self._send_json(401, {"detail": "签名无效"})
-                return False
-            replay_key = f"{ts_hdr}:{nonce_hdr}"
-            with state_lock:
-                seen = stats["seen_nonces"]
-                assert isinstance(seen, set)
-                if replay_key in seen:
-                    self._send_json(401, {"detail": "重放攻击"})
-                    return False
-                seen.add(replay_key)
-            return True
-
-        def do_GET(self) -> None:
-            self._read_body()
-            route = self.path.split("?", 1)[0]
-            if route == "/health":
-                self._send_json(200, {"status": "ok"})
-                return
-            if route == "/v1/models":
-                self._send_json(200, {"object": "list", "version": "0.5.0", "data": [{"id": "fast"}]})
-                return
-            self._send_json(404, {"detail": "not found"})
-
-        def do_POST(self) -> None:
-            body = self._read_body()
-            route, _, query = self.path.partition("?")
-
-            if route == "/v1/handshake":
-                req_obj = _json.loads(body.decode("utf-8"))
-                c_nonce = str(req_obj["client_nonce"])
-                ts_req = int(req_obj["ts"])
-                c_name = str(req_obj.get("client") or "ocr-hub-sdk/1")
-                proof = (self.headers.get("X-OCR-Proof") or "").strip().lower()
-                if not _hmac.compare_digest(compute_handshake_proof(ts_req, c_nonce, c_name), proof):
-                    self._send_json(401, {"detail": "握手证明无效"})
-                    return
-                s_nonce = _secrets.token_hex(16)
-                exp = ts_req + 600
-                payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
-                mac = _hmac.new(srv_secret, f"{payload}|v15".encode("utf-8"), hashlib.sha256).hexdigest()
-                with state_lock:
-                    stats["handshake_count"] = int(stats["handshake_count"]) + 1
-                self._send_json(
-                    200,
-                    {
-                        "protocol": OHP_VERSION,
-                        "ticket": f"{payload}.{mac}",
-                        "server_nonce": s_nonce,
-                        "server_time": ts_req,
-                        "expires_in": 600,
-                    },
-                )
-                return
-
-            if not self._verify_ohp(body):
-                return
-
-            if route == "/v1/ocr":
-                with Image.open(io.BytesIO(body)) as im:
-                    w_px, h_px = im.size
-                with state_lock:
-                    single_calls = stats["single_calls"]
-                    assert isinstance(single_calls, list)
-                    idx = len(single_calls)
-                    single_calls.append({"query": query, "size": (w_px, h_px)})
-                if delay_s > 0:
-                    time.sleep(delay_s)
-                if "model=fast" in query and rescue_status != 0:
-                    # Include 1 low-conf candidate + 1 high-conf line + 1 out-of-range line
-                    lines = [
-                        {
-                            "text": "低置信识别待补救",
-                            "score": 0.58,
-                            "box": [[40, 40], [360, 40], [360, 76], [40, 76]],
-                        },
-                        {
-                            "text": "高置信正常正文行",
-                            "score": 0.96,
-                            "box": [[40, 100], [360, 100], [360, 136], [40, 136]],
-                        },
-                        {
-                            "text": "极低置信跳过",
-                            "score": 0.30,
-                            "box": [[40, 160], [280, 160], [280, 196], [40, 196]],
-                        },
-                    ]
-                else:
-                    lines = [
-                        {
-                            "text": f"单图识别结果_{w_px}",
-                            "score": 0.95,
-                            "box": [[20, 20], [320, 20], [320, 56], [20, 56]],
-                        }
-                    ]
-                self._send_json(200, {"lines": lines, "meta": {"width": w_px, "height": h_px}})
-                return
-
-            if route == "/v1/ocr/batch":
-                ctype = str(self.headers.get("Content-Type") or "")
-                parts = _parse_multipart_jpeg_parts(ctype, body)
-                sizes: list[tuple[int, int]] = []
-                for _, jpg_bytes in parts:
-                    assert jpg_bytes[:3] == b"\xff\xd8\xff", "Expected raw binary JPEG payload"
-                    with Image.open(io.BytesIO(jpg_bytes)) as im:
-                        sizes.append(im.size)
-
-                is_rescue = "model=accurate" in query and "preprocess=false" in query
-                if is_rescue:
-                    with state_lock:
-                        rescue_calls = stats["rescue_calls"]
-                        assert isinstance(rescue_calls, list)
-                        rescue_calls.append({"query": query, "sizes": sizes})
-                    if rescue_status != 200:
-                        self._send_json(rescue_status, {"detail": "rescue limited"})
-                        return
-                    items = [
-                        {
-                            "index": i,
-                            "filename": f"rescue_{i}.jpg",
-                            "ok": True,
-                            "result": {
-                                "text": "高精度补救后正文行",
-                                "lines": [
-                                    {
-                                        "text": "高精度补救后正文行",
-                                        "score": 0.94,
-                                        "box": [[4, 4], [max(20, sw - 4), 4], [max(20, sw - 4), max(20, sh - 4)], [4, max(20, sh - 4)]],
-                                    }
-                                ],
-                                "meta": {"model": "accurate", "width": sw, "height": sh},
-                            },
-                            "error": None,
-                        }
-                        for i, (sw, sh) in enumerate(sizes)
-                    ]
-                    self._send_json(200, {"items": items, "elapsed_ms": 9.5})
-                    return
-
-                with state_lock:
-                    batch_calls = stats["batch_calls"]
-                    assert isinstance(batch_calls, list)
-                    call_num = len(batch_calls) + 1
-                    batch_calls.append({"query": query, "sizes": sizes, "filenames": [fn for fn, _ in parts]})
-                    stats["active_inflight"] = int(stats["active_inflight"]) + 1
-                    stats["max_inflight"] = max(int(stats["max_inflight"]), int(stats["active_inflight"]))
-
-                try:
-                    if delay_s > 0:
-                        time.sleep(delay_s)
-                    if fail_on_batch_call and call_num >= fail_on_batch_call:
-                        import socket as _sock
-
-                        self.close_connection = True
-                        with contextlib.suppress(OSError):
-                            self.connection.shutdown(_sock.SHUT_RDWR)
-                        with contextlib.suppress(OSError):
-                            self.connection.close()
-                        return
-                    if batch_status != 200:
-                        self._send_json(batch_status, {"detail": "not implemented"})
-                        return
-                    items = [
-                        {
-                            "index": i,
-                            "filename": parts[i][0],
-                            "ok": True,
-                            "result": {
-                                "text": f"批处理图_{i}",
-                                "lines": [
-                                    {
-                                        "text": f"批处理图_{i}",
-                                        "score": 0.93,
-                                        "box": [[10, 15], [max(30, sw - 10), 15], [max(30, sw - 10), 45], [10, 45]],
-                                    }
-                                ],
-                                "meta": {"model": "fast", "width": sw, "height": sh},
-                            },
-                            "error": None,
-                        }
-                        for i, (sw, sh) in enumerate(sizes)
-                    ]
-                    self._send_json(200, {"items": items, "elapsed_ms": 18.4})
-                finally:
-                    with state_lock:
-                        stats["active_inflight"] = max(0, int(stats["active_inflight"]) - 1)
-                return
-
-            self._send_json(404, {"detail": "未找到"})
-
-    srv = _CountingServer(("127.0.0.1", 0), _V15Handler)
-    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-    return srv, stats
-
-
-def test_v15_ocr_hub_batch_multipart_concurrency_and_404_fallback() -> None:
-    """Verify binary multipart ``POST /v1/ocr/batch``, 2-slot Keep-Alive concurrency, >16 chunking, and 404 fallback."""
-    from concurrent.futures import ThreadPoolExecutor
-    from inkflow_pdf.engine.ocr import AutoFallbackOCRBackend, OCRHubBackend
-
-    # 1. Multipart batching + >16 auto-chunking + 2-slot zero-lock concurrency
-    srv, stats = _start_v15_batch_mock_server(batch_status=200, rescue_status=0, delay_s=0.06)
-    url = f"127.0.0.1:{srv.server_address[1]}"
-    try:
-        hub = OCRHubBackend(url, model="fast")
-        hub.adaptive_accurate_rescue = False
-        try:
-            imgs_18 = [Image.new("RGB", (200 + i * 2, 160), (255, 255, 255)) for i in range(18)]
-            res_18 = hub.recognize_batch(imgs_18)
-            assert len(res_18) == 18
-            assert [r.lines[0].text for r in res_18[:16]] == [f"批处理图_{i}" for i in range(16)]
-            assert [r.lines[0].text for r in res_18[16:]] == ["批处理图_0", "批处理图_1"]
-            batch_calls = stats["batch_calls"]
-            assert isinstance(batch_calls, list) and len(batch_calls) == 2
-            assert len(batch_calls[0]["sizes"]) == 16
-            assert len(batch_calls[1]["sizes"]) == 2
-            assert batch_calls[0]["filenames"][0] == "page_0.jpg"
-            assert "model=fast&preprocess=true&sort=true" in batch_calls[0]["query"]
-            assert stats["handshake_count"] == 1
-
-            # Concurrent 2-inflight batch calls share single handshake & open 2 parallel sockets
-            batch_a = [Image.new("RGB", (240, 180), (255, 255, 255)) for _ in range(3)]
-            batch_b = [Image.new("RGB", (240, 180), (255, 255, 255)) for _ in range(3)]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                fa = pool.submit(hub.recognize_batch, batch_a)
-                fb = pool.submit(hub.recognize_batch, batch_b)
-                ra, rb = fa.result(), fb.result()
-            assert len(ra) == 3 and len(rb) == 3
-            assert int(stats["max_inflight"]) == 2
-            assert int(stats["accept_count"]) >= 2
-            assert stats["handshake_count"] == 1
-        finally:
-            hub.close()
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # 2. HTTP 404 on /v1/ocr/batch -> remembers _batch_unsupported=True and falls back to 2-worker /v1/ocr
-    srv_404, stats_404 = _start_v15_batch_mock_server(batch_status=404, rescue_status=0)
-    url_404 = f"127.0.0.1:{srv_404.server_address[1]}"
-    try:
-        hub_404 = OCRHubBackend(url_404, model="fast")
-        hub_404.adaptive_accurate_rescue = False
-        try:
-            imgs = [Image.new("RGB", (260 + i * 2, 180), (255, 255, 255)) for i in range(3)]
-            res_fb = hub_404.recognize_batch(imgs)
-            assert len(res_fb) == 3
-            assert hub_404._batch_unsupported is True
-            assert len(stats_404["batch_calls"]) == 1
-            assert len(stats_404["single_calls"]) == 3
-            assert [r.lines[0].text for r in res_fb] == ["单图识别结果_260", "单图识别结果_262", "单图识别结果_264"]
-
-            # Subsequent call goes straight to /v1/ocr without hitting /v1/ocr/batch again
-            res_fb2 = hub_404.recognize_batch(imgs[:2])
-            assert len(res_fb2) == 2
-            assert len(stats_404["batch_calls"]) == 1
-            assert len(stats_404["single_calls"]) == 5
-        finally:
-            hub_404.close()
-    finally:
-        srv_404.shutdown()
-        srv_404.server_close()
-
-    # 3. AutoFallbackOCRBackend.recognize_batch mid-run disconnect -> closes Hub & runs local enhance + fallback
-    srv_drop, _ = _start_v15_batch_mock_server(batch_status=200, rescue_status=0, fail_on_batch_call=2)
-    url_drop = f"127.0.0.1:{srv_drop.server_address[1]}"
-    local_calls: list[tuple[int, int]] = []
-
-    class _LocalFallback(NullOCRBackend):
-        needs_stroke_enhancement = True
-
-        @property
-        def name(self) -> str:
-            return "local_stub"
-
-        def is_available(self) -> bool:
-            return True
-
-        def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
-            im = image if isinstance(image, Image.Image) else Image.new("RGB", (100, 100))
-            local_calls.append(im.size)
-            return OCRPageResult(
-                lines=[OCRLine("本地兜底结果", (10.0, 10.0, 120.0, 36.0))],
-                image_width=im.size[0],
-                image_height=im.size[1],
-                backend_name=self.name,
-            )
-
-    try:
-        hub_drop = OCRHubBackend(url_drop, model="fast")
-        hub_drop.adaptive_accurate_rescue = False
-        auto_fb = AutoFallbackOCRBackend(hub_drop, fallback_factory=lambda: _LocalFallback())
-        try:
-            imgs_18 = [Image.new("RGB", (240, 180), (255, 255, 255)) for _ in range(18)]
-            out_18 = auto_fb.recognize_batch(imgs_18)
-            assert len(out_18) == 18
-            # First chunk (16 images) succeeded via Hub; remaining 2 fell back to local
-            assert out_18[0].lines[0].text == "批处理图_0"
-            assert out_18[15].lines[0].text == "批处理图_15"
-            assert out_18[16].lines[0].text == "本地兜底结果"
-            assert out_18[17].lines[0].text == "本地兜底结果"
-            assert len(local_calls) == 2
-            assert auto_fb._hub_failed is True
-            assert hub_drop._closed is True
-        finally:
-            auto_fb.close()
-    finally:
-        srv_drop.shutdown()
-        srv_drop.server_close()
-
-
-def test_v15_adaptive_accurate_rescue_and_ultra_long_short_side() -> None:
-    """Verify adaptive accurate rescue (success + silent 429 fallback) and 1200x4800 ultra-long preservation."""
-    from inkflow_pdf.engine.ocr import OCRHubBackend
-
-    # 1. Adaptive accurate rescue replaces 0.42..0.76 lines when score > old + 0.02
-    srv_ok, stats_ok = _start_v15_batch_mock_server(batch_status=200, rescue_status=200)
-    url_ok = f"127.0.0.1:{srv_ok.server_address[1]}"
-    try:
-        hub = OCRHubBackend(url_ok, model="fast")
-        try:
-            assert hub.adaptive_accurate_rescue is True
-            page_img = Image.new("RGB", (800, 1000), (255, 255, 255))
-            res = hub.recognize(page_img)
-            assert len(res.lines) == 3
-            # Line 0 (0.58) rescued -> 0.94
-            assert res.lines[0].text == "高精度补救后正文行"
-            assert res.lines[0].confidence == pytest.approx(0.94)
-            assert res.lines[0].words[0].text == "高精度补救后正文行"
-            # Line 1 (0.96) & Line 2 (0.30) untouched
-            assert res.lines[1].text == "高置信正常正文行"
-            assert res.lines[1].confidence == pytest.approx(0.96)
-            assert res.lines[2].text == "极低置信跳过"
-            assert res.lines[2].confidence == pytest.approx(0.30)
-            rescue_calls = stats_ok["rescue_calls"]
-            assert isinstance(rescue_calls, list) and len(rescue_calls) == 1
-            assert "model=accurate&preprocess=false&sort=false" in rescue_calls[0]["query"]
-            # Crop size = (360-40+8, 76-40+8) = (328, 44)
-            assert rescue_calls[0]["sizes"] == [(328, 44)]
-        finally:
-            hub.close()
-    finally:
-        srv_ok.shutdown()
-        srv_ok.server_close()
-
-    # 2. Rescue 429/error silently preserves original fast result without backoff stall
-    srv_429, _ = _start_v15_batch_mock_server(batch_status=200, rescue_status=429)
-    url_429 = f"127.0.0.1:{srv_429.server_address[1]}"
-    try:
-        hub_429 = OCRHubBackend(url_429, model="fast", backoff_schedule=(5.0, 5.0))
-        try:
-            t0 = time.perf_counter()
-            res_429 = hub_429.recognize(Image.new("RGB", (800, 1000), (255, 255, 255)))
-            assert (time.perf_counter() - t0) < 2.0
-            assert res_429.lines[0].text == "低置信识别待补救"
-            assert res_429.lines[0].confidence == pytest.approx(0.58)
-        finally:
-            hub_429.close()
-    finally:
-        srv_429.shutdown()
-        srv_429.server_close()
-
-    # 3. Ultra-long strip 1200x4800 keeps full resolution (no 3840 downscale); 2400x7200 caps short side to 1800;
-    #    normal 4800x3200 still caps at max_image_dimension=3840
-    srv_ul, stats_ul = _start_v15_batch_mock_server(batch_status=200, rescue_status=0)
-    url_ul = f"127.0.0.1:{srv_ul.server_address[1]}"
-    try:
-        hub_ul = OCRHubBackend(url_ul, model="fast")
-        hub_ul.adaptive_accurate_rescue = False
-        try:
-            r_1200 = hub_ul.recognize(Image.new("RGB", (1200, 4800), (255, 255, 255)))
-            assert r_1200.warnings == []
-            assert (r_1200.image_width, r_1200.image_height) == (1200, 4800)
-
-            r_2400 = hub_ul.recognize(Image.new("RGB", (2400, 7200), (255, 255, 255)))
-            assert (r_2400.image_width, r_2400.image_height) == (2400, 7200)
-            assert any("短边上限" in w for w in r_2400.warnings)
-
-            r_norm = hub_ul.recognize(Image.new("RGB", (4800, 3200), (255, 255, 255)))
-            assert (r_norm.image_width, r_norm.image_height) == (4800, 3200)
-
-            single_calls = stats_ul["single_calls"]
-            assert single_calls[0]["size"] == (1200, 4800)
-            assert single_calls[1]["size"] == (1800, 5400)
-            assert single_calls[2]["size"] == (3840, 2560)
-        finally:
-            hub_ul.close()
-    finally:
-        srv_ul.shutdown()
-        srv_ul.server_close()
 
 
 def test_v15_recognize_zoned_page_single_batch_blank_skip_and_coord_restore() -> None:
@@ -3926,58 +2104,6 @@ def test_v15_prefetch_scheduler_out_of_order_batches_and_cancel() -> None:
     assert len(yielded_before_cancel) <= 2
     assert len(prepared_indices) < 40
 
-
-def test_v15_batch_item_index_alignment_and_nested_unwrap() -> None:
-    """Verify real ``{"items":[{"index":...,"ok":...,"result":{"lines":...}}]}`` unwrapping & index sorting."""
-    from inkflow_pdf.engine.ocr.ocr_hub import (
-        _extract_batch_results,
-        _extract_rescued_text_and_score,
-        _index_batch_items,
-        _unwrap_batch_item_payload,
-    )
-
-    real_payload = {
-        "items": [
-            {
-                "index": 1,
-                "filename": "page_1.jpg",
-                "ok": False,
-                "result": None,
-                "error": "图像解码失败",
-            },
-            {
-                "index": 0,
-                "filename": "page_0.jpg",
-                "ok": True,
-                "result": {
-                    "text": "第一页 识别 文本",
-                    "lines": [
-                        {
-                            "text": "第一页 识别 文本",
-                            "score": 0.96,
-                            "box": [[10, 20], [200, 20], [200, 50], [10, 50]],
-                        }
-                    ],
-                    "meta": {"width": 400, "height": 600},
-                },
-                "error": None,
-            },
-        ],
-        "elapsed_ms": 223.9,
-    }
-    raw_items = _extract_batch_results(real_payload)
-    assert raw_items is not None
-    aligned = _index_batch_items(raw_items, 2)
-    p0, err0 = _unwrap_batch_item_payload(aligned[0])
-    assert err0 == "" and p0 is not None
-    assert p0["lines"][0]["text"] == "第一页 识别 文本"
-    txt0, sc0 = _extract_rescued_text_and_score(aligned[0])
-    assert txt0 == "第一页识别文本"
-    assert sc0 == pytest.approx(0.96)
-
-    p1, err1 = _unwrap_batch_item_payload(aligned[1])
-    assert p1 is None and err1 == "图像解码失败"
-    assert _extract_rescued_text_and_score(aligned[1]) == ("", 0.0)
 
 
 def test_v15_narrow_band_blank_detector_preserves_single_digit_page_number() -> None:
@@ -4274,7 +2400,7 @@ def test_vision_ocr_mock_coordinates_reading_order_and_utf16_nsrange(
 
 
 def test_get_default_ocr_backend_platform_routing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify get_default_ocr_backend routes darwin -> VisionOCRBackend, win32 -> WinRTOCRBackend."""
+    """Verify get_default_ocr_backend prefers NeuralOCRBackend, and get_system_ocr_backend routes darwin/win32."""
     import inkflow_pdf.engine.ocr as ocr_pkg
     from inkflow_pdf.engine.ocr import OCRBackend
     from inkflow_pdf.engine.ocr import vision_ocr as vision_mod
@@ -4282,10 +2408,13 @@ def test_get_default_ocr_backend_platform_routing(monkeypatch: pytest.MonkeyPatc
 
     ocr_pkg.reset_default_ocr_backend()
     try:
-        class _StubVision(OCRBackend):
-            def __init__(self) -> None:
-                pass
+        b_default = ocr_pkg.get_default_ocr_backend()
+        assert b_default.name == "neural_accurate"
 
+        # When neural models are unavailable, falls back to Vision on darwin and WinRT on win32
+        monkeypatch.setattr(ocr_pkg, "_get_cached_neural_backend", lambda tier="accurate": None)
+
+        class _StubVision(OCRBackend):
             @property
             def name(self) -> str:
                 return "vision"
@@ -4302,23 +2431,16 @@ def test_get_default_ocr_backend_platform_routing(monkeypatch: pytest.MonkeyPatc
             def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
                 return OCRPageResult()
 
+        ocr_pkg.reset_default_ocr_backend()
         monkeypatch.setattr(ocr_pkg.sys, "platform", "darwin")
         monkeypatch.setattr(vision_mod, "VisionOCRBackend", _StubVision)
-        b_mac = ocr_pkg.get_default_ocr_backend()
-        assert b_mac.name == "vision"
+        assert ocr_pkg.get_default_ocr_backend().name == "vision"
 
         ocr_pkg.reset_default_ocr_backend()
         monkeypatch.setattr(ocr_pkg.sys, "platform", "linux")
-        b_lin = ocr_pkg.get_default_ocr_backend()
-        assert isinstance(b_lin, NullOCRBackend)
-
-        ocr_pkg.reset_default_ocr_backend()
-        monkeypatch.setattr(ocr_pkg.sys, "platform", "win32")
+        assert isinstance(ocr_pkg.get_default_ocr_backend(), NullOCRBackend)
 
         class _StubWinRT(OCRBackend):
-            def __init__(self) -> None:
-                pass
-
             @property
             def name(self) -> str:
                 return "winrt"
@@ -4335,43 +2457,12 @@ def test_get_default_ocr_backend_platform_routing(monkeypatch: pytest.MonkeyPatc
             def recognize(self, image, lang_hint: str = "zh-Hans") -> OCRPageResult:
                 return OCRPageResult()
 
+        ocr_pkg.reset_default_ocr_backend()
+        monkeypatch.setattr(ocr_pkg.sys, "platform", "win32")
         monkeypatch.setattr(winrt_mod, "WinRTOCRBackend", _StubWinRT)
-        b_win = ocr_pkg.get_default_ocr_backend()
-        assert b_win.name == "winrt"
+        assert ocr_pkg.get_default_ocr_backend().name == "winrt"
     finally:
         ocr_pkg.reset_default_ocr_backend()
-
-
-def test_ocr_hub_macos_ssl_cert_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify _build_https_ssl_context loads /etc/ssl/cert.pem on darwin when cafile is missing."""
-    import ssl
-    import types
-
-    from inkflow_pdf.engine.ocr import ocr_hub
-
-    loaded_cafiles: list[str] = []
-
-    class _FakeSSLContext:
-        def load_verify_locations(self, cafile: str | None = None, **kwargs) -> None:
-            if cafile:
-                loaded_cafiles.append(cafile)
-
-    monkeypatch.setattr(ocr_hub.sys, "platform", "darwin")
-    monkeypatch.setattr(ocr_hub.ssl, "create_default_context", lambda: _FakeSSLContext())
-    monkeypatch.setattr(
-        ocr_hub.ssl,
-        "get_default_verify_paths",
-        lambda: types.SimpleNamespace(cafile=None),
-    )
-    monkeypatch.setattr(
-        ocr_hub.os.path,
-        "exists",
-        lambda p: str(p) == "/etc/ssl/cert.pem",
-    )
-
-    ctx = ocr_hub._build_https_ssl_context()
-    assert isinstance(ctx, _FakeSSLContext)
-    assert loaded_cafiles == ["/etc/ssl/cert.pem"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Vision OCR live test")
@@ -4444,6 +2535,7 @@ def test_load_pil_font_skips_blank_ttc_and_falls_back_to_china_s(
     im_fb = Image.new("L", (120, 48), 255)
     ImageDraw.ImageDraw(im_fb).text((4, 8), "中文测试", fill=0, font=fb_font)
     assert im_fb.getextrema()[0] < 200
+
 
 
 

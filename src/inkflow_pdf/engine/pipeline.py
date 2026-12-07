@@ -55,13 +55,8 @@ from inkflow_pdf.core.models import (
 from inkflow_pdf.core.page_range import PageRangeError, parse_page_range_zero_based
 from inkflow_pdf.engine.flowing_converter import FlowingCancelledError, convert_flowing
 from inkflow_pdf.engine.ir import ConvertStats, SanitizeReport
+from inkflow_pdf.engine.ocr import get_default_ocr_backend, resolve_ocr_backend
 from inkflow_pdf.engine.ocr.base import NullOCRBackend, OCRBackend
-from inkflow_pdf.engine.ocr.ocr_hub import (
-    AutoFallbackOCRBackend,
-    OCRHubBackend,
-    resolve_ocr_backend,
-)
-from inkflow_pdf.engine.ocr.winrt_ocr import get_default_ocr_backend
 from inkflow_pdf.engine.preflight import analyze_pdf, build_preflight_warnings
 from inkflow_pdf.engine.preprocessor import ConversionCancelledError, preprocess_pdf
 
@@ -571,8 +566,6 @@ def run_conversion(
             err_code = ErrorCode.ERR_CONVERSION_FAILED
         return _fail(err_code, f"{error_message_zh(err_code)}: {exc}")
     finally:
-        if isinstance(ocr_backend, (OCRHubBackend, AutoFallbackOCRBackend)):
-            ocr_backend.close()
         if tmp_path is not None:
             safe_remove(tmp_path)
 

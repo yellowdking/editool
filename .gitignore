@@ -38,3 +38,7 @@ Thumbs.db
 !tests/**/expected/*.docx
 EdiTool_Data/
 portable.flag
+
+# Build-time fetched offline neural OCR weights (bundled into PyInstaller packages)
+src/inkflow_pdf/engine/ocr/models/*.onnx
+src/inkflow_pdf/engine/ocr/models/*.part

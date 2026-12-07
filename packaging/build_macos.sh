@@ -10,7 +10,7 @@ ICON_SCRIPT="${REPO_ROOT}/packaging/icon_gen.py"
 ENTITLEMENTS_FILE="${REPO_ROOT}/packaging/entitlements.plist"
 DIST_DIR="${REPO_ROOT}/dist"
 BUILD_STAGE_DIR="${REPO_ROOT}/build/dmg_stage"
-MAX_DMG_BYTES=$((75 * 1024 * 1024))
+MAX_DMG_BYTES=$((2048 * 1024 * 1024))
 
 DMG_ARCH=""
 PYTHON_BIN="${PYTHON_BIN:-python3}"
@@ -100,8 +100,14 @@ while IFS= read -r -d '' bin_file; do
   fi
 done < <(find "$APP_BUNDLE/Contents" -type f ! -type l -print0)
 
-# 3. Verify no forbidden multi-arch Mach-O or bloated binaries leaked into .app
-bad_libs="$(find "$APP_BUNDLE" \( -name "*opencv*" -o -name "*cv2*" -o -name "*_rust*" -o -name "*_cffi_backend*" \) -print -quit)"
+# 3. Verify bundled offline ONNX models exist and no forbidden binaries leaked into .app
+for req_onnx in cls.onnx det_fast.onnx rec_fast.onnx det_accurate.onnx rec_accurate.onnx; do
+  if [[ -z "$(find "$APP_BUNDLE" -name "$req_onnx" -print -quit)" ]]; then
+    echo "[build_macos] Missing bundled offline OCR model inside $APP_BUNDLE: $req_onnx" >&2
+    exit 1
+  fi
+done
+bad_libs="$(find "$APP_BUNDLE" \( -name "*opencv_videoio_ffmpeg*" -o -name "*_rust*" -o -name "*_cffi_backend*" \) -print -quit)"
 if [[ -n "$bad_libs" ]]; then
   echo "[build_macos] Forbidden bloated libraries found inside $APP_BUNDLE: $bad_libs" >&2
   exit 1
@@ -186,10 +192,11 @@ fi
 
 SMOKE_DATA_DIR="$(mktemp -d)"
 trap 'rm -rf "$SMOKE_DATA_DIR" "$BUILD_STAGE_DIR"' EXIT
+"$APP_EXEC" --check-engine
 QT_QPA_PLATFORM=offscreen EDITOOL_DATA_DIR="$SMOKE_DATA_DIR" INKFLOW_DATA_DIR="$SMOKE_DATA_DIR" \
   "$APP_EXEC" --smoke-test
 
-# 6. Create compressed DMG (UDZO zlib-level=9) and enforce <= 75 MiB gate
+# 6. Create compressed DMG (UDZO zlib-level=9)
 DMG_NAME="EdiTool-macos-${DMG_ARCH}.dmg"
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
 rm -rf "$BUILD_STAGE_DIR"
@@ -227,7 +234,7 @@ DMG_BYTES="$(stat -f%z "$DMG_PATH")"
 DMG_MIB="$(awk -v b="$DMG_BYTES" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')"
 echo "[build_macos] Built ${DMG_NAME}: ${DMG_MIB} MiB (${DMG_BYTES} bytes)"
 if [[ "$DMG_BYTES" -gt "$MAX_DMG_BYTES" ]]; then
-  echo "[build_macos] ERROR: ${DMG_NAME} exceeds 75 MiB limit (${DMG_BYTES} > ${MAX_DMG_BYTES})" >&2
+  echo "[build_macos] ERROR: ${DMG_NAME} exceeds sanity limit (${DMG_BYTES} > ${MAX_DMG_BYTES})" >&2
   exit 1
 fi
 

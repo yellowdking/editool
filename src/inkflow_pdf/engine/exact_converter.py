@@ -69,12 +69,8 @@ from inkflow_pdf.engine.ir import (
     WORD_MAX_PAGE_TWIPS,
     WORD_MIN_PAGE_TWIPS,
 )
+from inkflow_pdf.engine.ocr import resolve_ocr_backend
 from inkflow_pdf.engine.ocr.base import OCRBackend, OCRPageResult
-from inkflow_pdf.engine.ocr.ocr_hub import (
-    AutoFallbackOCRBackend,
-    OCRHubBackend,
-    resolve_ocr_backend,
-)
 from inkflow_pdf.engine.ocr.scheduler import (
     OCRPagePrefetchScheduler,
     ZonedOCRTaskOutput,
@@ -1964,8 +1960,6 @@ def convert_exact(
         ]
         if eff_ocr is None and ocr_pnos:
             eff_ocr = resolve_ocr_backend(options, cancel_event=cancel_event)
-            if isinstance(eff_ocr, (OCRHubBackend, AutoFallbackOCRBackend)):
-                owned_ocr = eff_ocr
 
         geom_list = pre.meta.page_geometries or []
         hf_spec = pre.meta.header_footer

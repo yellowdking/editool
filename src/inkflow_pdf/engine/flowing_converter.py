@@ -91,15 +91,11 @@ from inkflow_pdf.engine.ocr.base import (
     OCRBackend,
     OCRPageResult,
 )
+from inkflow_pdf.engine.ocr import resolve_ocr_backend
 from inkflow_pdf.engine.ocr.layout_rebuilder import (
     deskew_image,
     rebuild_ocr_page,
     rotate_rgb_cw,
-)
-from inkflow_pdf.engine.ocr.ocr_hub import (
-    AutoFallbackOCRBackend,
-    OCRHubBackend,
-    resolve_ocr_backend,
 )
 from inkflow_pdf.engine.ocr.scheduler import (
     OCRPagePrefetchScheduler,
@@ -3500,8 +3496,6 @@ def convert_flowing(
         )
         if eff_ocr is None and ocr_candidate_count > 0:
             eff_ocr = resolve_ocr_backend(options, cancel_event=cancel_event)
-            if isinstance(eff_ocr, (OCRHubBackend, AutoFallbackOCRBackend)):
-                owned_ocr = eff_ocr
         # Use lightweight text-only PageIR buffering when body_only=True or multi-page OCR book
         # (pure native docs with body_only=False keep the zero-overhead direct streaming path for T12 RSS)
         use_book_buffer = body_only or (ocr_candidate_count >= 2)

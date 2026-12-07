@@ -1,23 +1,21 @@
-<#
+﻿<#
 .SYNOPSIS
-    Build the Windows --onefile release distribution of EdiTool v2.0.
+    Build the Windows --onefile release distribution of EdiTool v3.0.
 .DESCRIPTION
-    1. Generates packaging\assets\app.ico (7-size crisp brand icon) and build\version_info.txt
+    1. Ensures bundled offline ONNX models, packaging\assets\app.ico, and build\version_info.txt exist
     2. Invokes PyInstaller --clean --noconfirm packaging\inkflow.spec -> dist\EdiTool.exe
-    3. Audits Windows PE VSVersionInfo (2.0.0 / EdiTool) and PyInstaller CArchive/PYZ TOC
-       (verifies pdfium.dll + WinRT + Qt plugins present; cryptography/_rust, _cffi_backend,
-       cv2, pdf2docx, fontTools, opencv_videoio_ffmpeg* strictly absent)
+    3. Audits Windows PE VSVersionInfo (3.0.0 / EdiTool) and PyInstaller CArchive/PYZ TOC
+       (verifies pdfium.dll + bundled ONNX OCR models + WinRT + Qt plugins present)
     4. Runs dist\EdiTool.exe --check-engine and verifies zero %TEMP%\_MEI* leak
     5. Produces Release 3-asset suite in dist\:
        - dist\EdiTool-windows-x64.exe
        - dist\EdiTool-windows-x64.zip (EdiTool.exe + 便携模式说明.txt)
        - dist\SHA256SUMS.txt (UTF-8 without BOM, lowercase hex)
-    6. Hard-asserts single-file EXE & ZIP size <= 100 MiB (target ~67 MiB)
 #>
 [CmdletBinding()]
 param(
     [string]$PyInstallerPath = "",
-    [int]$MaxExeMB = 100
+    [int]$MaxExeMB = 2048
 )
 
 Set-StrictMode -Version Latest
@@ -134,13 +132,15 @@ if "pdfium.dll" not in basenames:
     raise SystemExit("pdfium.dll missing from CArchive TOC!")
 if not any("winrt" in n and Path(n).suffix.lower() in (".pyd", ".dll") for n in toc_lower):
     raise SystemExit("WinRT binary extensions (.pyd/.dll) missing from CArchive TOC!")
+for req_onnx in ("cls.onnx", "det_fast.onnx", "rec_fast.onnx", "det_accurate.onnx", "rec_accurate.onnx"):
+    if req_onnx not in basenames:
+        raise SystemExit(f"Required offline OCR model {req_onnx} missing from CArchive TOC!")
 for req_qt in ("qwindows.dll", "qoffscreen.dll", "qmodernwindowsstyle.dll", "qtbase_zh_cn.qm"):
     if req_qt not in basenames:
         raise SystemExit(f"Required Qt asset {req_qt} missing from CArchive TOC!")
 
 forbidden_patterns = (
     "opencv_videoio_ffmpeg*",
-    "cv2.*",
     "_rust.*",
     "_cffi_backend*",
     "qt6webengine*.dll",
@@ -149,7 +149,6 @@ forbidden_patterns = (
     "qt6multimedia*.dll",
     "qt6sql*.dll",
     "qt6svg*.dll",
-    "onnxruntime*.dll",
     "_imagingft*",
     "_imagingtk*",
     "_imagingcms*",
@@ -159,7 +158,7 @@ violations = []
 for name in toc_names:
     norm = name.replace("\\", "/").lower()
     base = Path(name).name.lower()
-    if norm.startswith(("cv2/", "pdf2docx/", "fonttools/", "cryptography/", "cffi/")) or ".dist-info/" in norm:
+    if norm.startswith(("pdf2docx/", "fonttools/", "cryptography/", "cffi/")) or ".dist-info/" in norm:
         violations.append(name)
         continue
     for pat in forbidden_patterns:
@@ -172,14 +171,14 @@ for pyz_name in pyz_candidates:
     pyz_reader = pkg.open_embedded_archive(pyz_name)
     if isinstance(pyz_reader, ZlibArchiveReader):
         for mod_name in pyz_reader.toc.keys():
-            if mod_name in ("cv2", "cryptography", "cffi") or mod_name.startswith(
-                ("cv2.", "pdf2docx", "fontTools", "cryptography.", "cffi.")
+            if mod_name in ("cryptography", "cffi") or mod_name.startswith(
+                ("pdf2docx", "fontTools", "cryptography.", "cffi.")
             ):
                 violations.append(f"PYZ:{mod_name}")
 
 if violations:
     raise SystemExit("Forbidden bloated modules/binaries in CArchive:\n" + "\n".join(violations))
-print(f"[EdiTool Build] Verified CArchive/PYZ TOC : {len(toc_names)} entries, zero cryptography/cffi/cv2/pdf2docx/fontTools bloat")
+print(f"[EdiTool Build] Verified CArchive/PYZ TOC : {len(toc_names)} entries, 5 ONNX models bundled, zero cryptography/cffi/pdf2docx/fontTools bloat")
 '@ | & $PythonExe - $RawExePath
 if ($LASTEXITCODE -ne 0) {
     throw "PE / CArchive verification failed!"
@@ -196,11 +195,11 @@ import sys
 exe = sys.argv[1]
 proc = subprocess.Popen([exe, "--check-engine"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 try:
-    out, err = proc.communicate(timeout=30)
+    out, err = proc.communicate(timeout=60)
 except subprocess.TimeoutExpired:
     proc.kill()
     proc.communicate()
-    raise SystemExit(f"Frozen engine import self-check timed out after 30s: {exe} --check-engine")
+    raise SystemExit(f"Frozen engine import self-check timed out after 60s: {exe} --check-engine")
 if proc.returncode != 0:
     raise SystemExit(f"Frozen engine import self-check failed (exit code {proc.returncode}): {out} {err}")
 '@ | & $PythonExe - $RawExePath
@@ -243,7 +242,7 @@ EdiTool — PDF 转 Word (Windows x64 免安装版)
 3. 命令行（CLI）
    - .\EdiTool.exe --version
    - .\EdiTool.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
-   - .\EdiTool.exe convert "扫描书.pdf" --ocr-engine auto --ocr-hub-url 127.0.0.1:18620 --body-only
+   - .\EdiTool.exe convert "扫描书.pdf" --preset scan --ocr-model accurate --body-only
 "@
 [System.IO.File]::WriteAllText($PortableNotePath, ($PortableNoteText -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 

@@ -76,8 +76,20 @@ def _restore_crop_result(
     """Translate crop-local ``OCRLine`` and ``OCRWord`` bboxes back to full-page pixels."""
     ox = float(offset_x)
     oy = float(offset_y)
-    max_w = float(max(0, full_w))
-    max_h = float(max(0, full_h))
+    if (
+        offset_x == 0
+        and offset_y == 0
+        and res.orientation_deg in (90, 270)
+        and res.image_width == full_h
+        and res.image_height == full_w
+    ):
+        target_w = full_h
+        target_h = full_w
+    else:
+        target_w = full_w
+        target_h = full_h
+    max_w = float(max(0, target_w))
+    max_h = float(max(0, target_h))
     restored_lines: list[OCRLine] = []
 
     for line in res.lines:
@@ -113,8 +125,8 @@ def _restore_crop_result(
 
     return OCRPageResult(
         lines=restored_lines,
-        image_width=full_w,
-        image_height=full_h,
+        image_width=target_w,
+        image_height=target_h,
         language=res.language,
         angle_deg=res.angle_deg,
         backend_name=res.backend_name or backend_name,
@@ -364,14 +376,19 @@ class OCRPagePrefetchScheduler:
         *,
         cancel_event: threading.Event | None = None,
         max_prepare_workers: int = 2,
-        max_inflight_batches: int = 2,
+        max_inflight_batches: int | None = None,
         batch_page_size: int = 4,
     ) -> None:
         self._ocr = ocr
         self._task_factories = list(task_factories)
         self._cancel_event = cancel_event
         self._max_prepare_workers = max(1, int(max_prepare_workers))
-        self._max_inflight_batches = max(1, int(max_inflight_batches))
+        if max_inflight_batches is None:
+            ocr_name = str(getattr(ocr, "name", "") or "").lower()
+            default_inflight = 1 if ocr_name.startswith("neural") else 2
+            self._max_inflight_batches = default_inflight
+        else:
+            self._max_inflight_batches = max(1, int(max_inflight_batches))
         self._batch_page_size = max(1, int(batch_page_size))
 
     def _is_cancelled(self) -> bool:
