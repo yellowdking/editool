@@ -19,8 +19,6 @@ jobs:
   build-windows:
     name: Test, Build & Verify Windows (x64)
     runs-on: windows-latest
-    permissions:
-      contents: read
     outputs:
       should_release: ${{ steps.release_check.outputs.should_release }}
       release_tag: ${{ steps.release_check.outputs.release_tag }}
@@ -28,170 +26,66 @@ jobs:
       QT_QPA_PLATFORM: "offscreen"
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: "pip"
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
-
-      - name: Verify tag matches pyproject.toml version (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
-          if ("v$ver" -ne $tag) {
-            Write-Error "Tag '$tag' does not match pyproject.toml version 'v$ver'."
-            exit 1
-          }
-          Write-Host "Verified tag $tag matches pyproject.toml version $ver."
-
-      - name: Create virtual environment & install locked dependencies
+      - name: Install dependencies
         shell: pwsh
         run: |
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\pip.exe install --prefer-binary -r requirements.txt -r requirements-dev.txt
           .\.venv\Scripts\pip.exe install --no-deps -e .
-
-      - name: Log Windows runner environment (Python, CJK fonts, WinRT OCR)
+      - uses: actions/cache@v4
+        with:
+          path: src/inkflow_pdf/engine/ocr/models/*.onnx
+          key: editool-ocr-onnx-${{ hashFiles('packaging/fetch_ocr_models.py') }}
+      - name: Fetch offline OCR ONNX models
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "artifacts" -Force | Out-Null
-          @'
-          import os, sys
-          from pathlib import Path
-          from inkflow_pdf.engine.ocr import WinRTOCRBackend
-          fdir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-          fonts = ["msyh.ttc", "msyhbd.ttc", "simsun.ttc", "simhei.ttf", "simfang.ttf", "simkai.ttf", "simsunb.ttf", "SimsunExtG.ttf", "mingliub.ttc", "segoeui.ttf"]
-          found = [f for f in fonts if (fdir / f).is_file()]
-          b = WinRTOCRBackend()
-          try:
-              avail, langs = b.is_available(), b.available_languages()
-          finally:
-              b.close()
-          print(f"::notice title=RunnerEnv-Windows::Python={sys.version.split()[0]} | Fonts={len(found)}/{len(fonts)} | WinRTOCR={avail}({','.join(langs) or 'none'})")
-          '@ | .\.venv\Scripts\python.exe -
-
-      - name: Run unit tests
-        shell: pwsh
-        run: .\.venv\Scripts\pytest.exe tests/unit -v --junitxml=artifacts/unit-junit.xml
-
-      - name: Generate offline benchmark fixtures
-        shell: pwsh
-        run: .\.venv\Scripts\python.exe -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
-
-      - name: Run offline benchmark verification suite
-        shell: pwsh
-        run: .\.venv\Scripts\pytest.exe tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
-
-      - name: Run GUI smoke test & 12-scene dual-theme capture
+          .\.venv\Scripts\python.exe packaging\fetch_ocr_models.py
+      - name: Run unit, benchmark & GUI smoke tests
         shell: pwsh
         run: |
+          .\.venv\Scripts\pytest.exe tests/unit -v --junitxml=artifacts/unit-junit.xml
+          .\.venv\Scripts\python.exe -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
+          .\.venv\Scripts\pytest.exe tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
           .\.venv\Scripts\python.exe -m inkflow_pdf --smoke-test
           .\.venv\Scripts\python.exe -m inkflow_pdf --capture-dir artifacts\captures
-
-      - name: Build Windows single-file EXE & portable ZIP (<= 100 MiB)
+      - name: Build & verify Windows single-file package
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
-          foreach ($asset in @("dist\EdiTool-windows-x64.exe", "dist\EdiTool-windows-x64.zip", "dist\SHA256SUMS.txt")) {
-            if (-not (Test-Path -LiteralPath $asset)) {
-              Write-Error "Expected release asset not found: $asset"
-              exit 1
-            }
-          }
-          Get-Content "dist\SHA256SUMS.txt"
-
-      - name: Run E2E GUI & single-file packaging verification
-        shell: pwsh
-        run: .\.venv\Scripts\pytest.exe tests/e2e -v --junitxml=artifacts/e2e-junit.xml
-
-      - name: Publish pytest failure annotations
+          .\.venv\Scripts\pytest.exe tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+      - name: Annotate failures
         if: failure()
         shell: pwsh
-        run: |
-          @'
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-          def _esc(v: str) -> str:
-              return v.replace("%", "%25").replace("\r", " ").replace("\n", " | ")
-          for f in sorted(Path("artifacts").glob("*-junit.xml")):
-              s = f.stem.removesuffix("-junit")
-              try:
-                  root = ET.parse(f).getroot()
-              except Exception as e:
-                  print(f"::warning title={s}-junit::{e}")
-                  continue
-              for tc in root.iter("testcase"):
-                  tid = f"{tc.attrib.get('classname','').split('.')[-1]}.{tc.attrib.get('name','unknown')}".lstrip(".")
-                  for tag in ("failure", "error"):
-                      n = tc.find(tag)
-                      if n is not None:
-                          txt = " ".join(f"{n.attrib.get('message','')} {n.text or ''}".split())
-                          print(f"::error title={s}:{_esc(tid)}::{_esc(txt)[:400]}")
-          '@ | .\.venv\Scripts\python.exe -
-
-      - name: Upload Windows single-file release assets
-        uses: actions/upload-artifact@v4
+        run: .\.venv\Scripts\python.exe packaging\report_junit_failures.py
+      - uses: actions/upload-artifact@v4
         with:
           name: editool-windows-x64
           path: |
             dist/EdiTool-windows-x64.exe
             dist/EdiTool-windows-x64.zip
           if-no-files-found: error
-
-      - name: Upload 12-scene dual-theme visual captures (Windows)
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: editool-visual-captures-windows
           path: artifacts/captures/*.png
           if-no-files-found: error
-
       - name: Check version tag for automatic release
         id: release_check
         shell: pwsh
-        run: |
-          $ref = "${{ github.ref }}"
-          $refName = "${{ github.ref_name }}"
-
-          if ($ref.StartsWith("refs/tags/v")) {
-            Write-Host "Triggered by tag push: $refName"
-            "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "release_tag=$refName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } elseif ($ref -eq "refs/heads/main") {
-            $ver = (.\.venv\Scripts\python.exe -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
-            if ([string]::IsNullOrWhiteSpace($ver)) {
-              Write-Error "Failed to read project version from pyproject.toml"
-              exit 1
-            }
-            $tag = "v$ver"
-            git fetch --tags --quiet
-            $existing = (git tag -l $tag)
-            if ([string]::IsNullOrWhiteSpace($existing)) {
-              Write-Host "Tag $tag does not exist yet; will publish Release $tag."
-              "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-              "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            } else {
-              Write-Host "Tag $tag already exists; skipping automatic release."
-              "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-              "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            }
-          } else {
-            Write-Host "Not a main push or v* tag ($ref); skipping release."
-            "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "release_tag=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          }
+        run: .\.venv\Scripts\python.exe packaging\ci_release_check.py
 
   build-macos:
     name: Test, Build & Verify macOS (${{ matrix.arch }})
@@ -208,22 +102,16 @@ jobs:
             runner: macos-15-intel
             expected_machine: x86_64
             asset: EdiTool-macos-x64.dmg
-    permissions:
-      contents: read
     env:
       QT_QPA_PLATFORM: "offscreen"
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
       MACOSX_DEPLOYMENT_TARGET: "14.0"
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: "pip"
@@ -231,140 +119,50 @@ jobs:
             pyproject.toml
             requirements.txt
             requirements-dev.txt
-
-      - name: Verify host machine architecture
+      - name: Install dependencies
         run: |
-          python3 -c "import platform; m = platform.machine(); assert m == '${{ matrix.expected_machine }}', f'Expected ${{ matrix.expected_machine }}, got {m}'"
-
-      - name: Create virtual environment & install dependencies
-        run: |
+          python3 -c "import platform; assert platform.machine() == '${{ matrix.expected_machine }}'"
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/pip install --prefer-binary -e ".[dev]"
-
-      - name: Log macOS runner environment (Python, CJK fonts, Vision OCR)
+      - uses: actions/cache@v4
+        with:
+          path: src/inkflow_pdf/engine/ocr/models/*.onnx
+          key: editool-ocr-onnx-${{ hashFiles('packaging/fetch_ocr_models.py') }}
+      - name: Fetch offline OCR ONNX models
         run: |
           mkdir -p artifacts
-          .venv/bin/python - <<'PY'
-          import platform, sys
-          from inkflow_pdf.engine.cjk_fonts import find_system_font
-          from inkflow_pdf.engine.ocr import get_default_ocr_backend
-          sans = find_system_font("sans")
-          b = get_default_ocr_backend()
-          avail = b.is_available()
-          langs = b.available_languages() if hasattr(b, "available_languages") else []
-          if hasattr(b, "close"):
-              b.close()
-          print(f"::notice title=RunnerEnv-macOS-${{ matrix.arch }}::Python={sys.version.split()[0]} | Machine={platform.machine()} | Sans={sans} | VisionOCR={avail}({','.join(langs) or 'none'})")
-          PY
-
-      - name: Run unit tests
-        run: .venv/bin/pytest tests/unit -v --junitxml=artifacts/unit-junit.xml
-
-      - name: Generate offline benchmark fixtures
-        run: .venv/bin/python -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
-
-      - name: Run offline benchmark verification suite
-        run: .venv/bin/pytest tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
-
-      - name: Run GUI smoke test & 12-scene dual-theme capture
+          .venv/bin/python packaging/fetch_ocr_models.py
+      - name: Run unit, benchmark & GUI smoke tests
         run: |
+          .venv/bin/pytest tests/unit -v --junitxml=artifacts/unit-junit.xml
+          .venv/bin/python -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
+          .venv/bin/pytest tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
           .venv/bin/python -m inkflow_pdf --smoke-test
           .venv/bin/python -m inkflow_pdf --capture-dir artifacts/captures
-
-      - name: Import Apple Developer ID certificate (optional)
+      - name: Build, sign & verify macOS DMG
         env:
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
-            echo "No Developer ID certificate configured; build_macos.sh will use \$0 Ad-hoc signing."
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/editool-signing.keychain-db"
-          KEYCHAIN_PASS="editool-ci-keychain"
-          CERT_PATH="$RUNNER_TEMP/dev_id.p12"
-          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          rm -f "$CERT_PATH"
-
-      - name: Build & sign macOS .app and .dmg (<= 75 MiB)
-        env:
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -eo pipefail
-          mkdir -p artifacts
           chmod +x packaging/build_macos.sh
-          bash packaging/build_macos.sh \
-            --arch "${{ matrix.arch }}" \
-            --python ".venv/bin/python" \
-            --pyinstaller ".venv/bin/pyinstaller" 2>&1 | tee artifacts/build-macos.log
-          ASSET_PATH="dist/${{ matrix.asset }}"
-          test -f "$ASSET_PATH"
-          DMG_BYTES="$(stat -f%z "$ASSET_PATH")"
-          DMG_SHA256="$(shasum -a 256 "$ASSET_PATH" | awk '{print $1}')"
-          echo "::notice title=Package-macOS-${{ matrix.arch }}::dmg=${DMG_BYTES} sha256=${DMG_SHA256}"
-
-      - name: Clean up temporary signing keychain
-        if: always()
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/editool-signing.keychain-db"
-          if [[ -f "$KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
-          fi
-
-      - name: Run E2E GUI & macOS packaging verification
-        run: .venv/bin/pytest tests/e2e -v --junitxml=artifacts/e2e-junit.xml
-
-      - name: Publish pytest failure annotations
+          bash packaging/build_macos.sh --arch "${{ matrix.arch }}" --python ".venv/bin/python" --pyinstaller ".venv/bin/pyinstaller" 2>&1 | tee artifacts/build-macos.log
+          test -f "dist/${{ matrix.asset }}"
+          .venv/bin/pytest tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+      - name: Annotate failures
         if: failure()
-        run: |
-          .venv/bin/python - <<'PY'
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-          def _esc(v: str) -> str:
-              return v.replace("%", "%25").replace("\r", " ").replace("\n", " | ")
-          art = Path("artifacts")
-          for f in sorted(art.glob("*-junit.xml")):
-              s = f.stem.removesuffix("-junit")
-              try:
-                  root = ET.parse(f).getroot()
-              except Exception as e:
-                  print(f"::warning title={s}-junit::{e}")
-                  continue
-              for tc in root.iter("testcase"):
-                  tid = f"{tc.attrib.get('classname','').split('.')[-1]}.{tc.attrib.get('name','unknown')}".lstrip(".")
-                  for tag in ("failure", "error"):
-                      n = tc.find(tag)
-                      if n is not None:
-                          txt = " ".join(f"{n.attrib.get('message','')} {n.text or ''}".split())
-                          print(f"::error title={s}:{_esc(tid)}::{_esc(txt)[:400]}")
-          bl = art / "build-macos.log"
-          if bl.is_file():
-              tail = "\n".join(bl.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
-              if tail:
-                  print(f"::error title=build-macos-${{ matrix.arch }}::{_esc(tail)[:900]}")
-          PY
-
-      - name: Upload macOS release asset
-        uses: actions/upload-artifact@v4
+        run: .venv/bin/python packaging/report_junit_failures.py "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
         with:
           name: editool-macos-${{ matrix.arch }}
-          path: |
-            dist/${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
-
-      - name: Upload 12-scene dual-theme visual captures (macOS ${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: editool-visual-captures-macos-${{ matrix.arch }}
           path: artifacts/captures/*.png
@@ -377,37 +175,25 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
-      - name: Download Windows release assets
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
           name: editool-windows-x64
           path: dist
-
-      - name: Download macOS arm64 release asset
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: editool-macos-arm64
           path: dist
-
-      - name: Download macOS x64 release asset
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: editool-macos-x64
           path: dist
-
       - name: Generate unified SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum \
-            EdiTool-windows-x64.exe \
-            EdiTool-windows-x64.zip \
-            EdiTool-macos-arm64.dmg \
-            EdiTool-macos-x64.dmg \
-            > SHA256SUMS.txt
+          sha256sum EdiTool-windows-x64.exe EdiTool-windows-x64.zip EdiTool-macos-arm64.dmg EdiTool-macos-x64.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -423,10 +209,10 @@ jobs:
             - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V2.0.1 更新内容
-            - 页码栏「全部 N 页」支持点击选页预览与一键恢复全部页
-            - 新增「退出预览」按钮与 Esc 快捷返回转换配置
-            - 修复含角标的扫描 PDF 自动识别区域偶发偏移问题
+            ### V3.0.0 更新内容
+            - 内置纯本地离线高精度与快速双档位识别模型，移除全部云端服务依赖，无需联网即可使用
+            - 解除安装包体积限制，完整内置离线模型
+            - 精简设置项与命令行参数，自动迁移旧版配置
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |
@@ -435,28 +221,9 @@ jobs:
             dist/EdiTool-macos-arm64.dmg
             dist/EdiTool-macos-x64.dmg
             dist/SHA256SUMS.txt
-
-      - name: Clean up temporary stage/* branches
+      - name: Remove superseded pre-v3.0.0 releases and tags
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          python3 - <<'PY'
-          import json, os, urllib.error, urllib.parse, urllib.request
-          repo, token = os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"]
-          hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-          try:
-              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/git/matching-refs/heads/stage/", headers=hdrs), timeout=20) as r:
-                  refs = json.loads(r.read().decode("utf-8"))
-          except Exception:
-              refs = []
-          for item in (refs if isinstance(refs, list) else []):
-              ref = str(item.get("ref", "")) if isinstance(item, dict) else ""
-              if ref.startswith("refs/heads/stage/"):
-                  url = f"https://api.github.com/repos/{repo}/git/refs/{urllib.parse.quote(ref.removeprefix('refs/'), safe='/')}"
-                  try:
-                      urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, method="DELETE"), timeout=20)
-                      print("Deleted:", ref)
-                  except Exception as e:
-                      print("Skip:", ref, e)
-          PY
+          KEEP_TAG: ${{ needs.build-windows.outputs.release_tag }}
+        run: python3 packaging/prune_old_releases.py
