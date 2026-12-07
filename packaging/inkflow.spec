@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 import runpy
 import sys as _sys
+import tomllib
 from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
@@ -25,9 +26,11 @@ from PyInstaller.utils.hooks import (
 
 IS_WIN = _sys.platform == "win32"
 IS_MACOS = _sys.platform == "darwin"
-APP_VERSION = "3.0.0"
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
+APP_VERSION = str(
+    tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+).strip()
 SRC_DIR = REPO_ROOT / "src"
 ENTRY_SCRIPT = SRC_DIR / "inkflow_pdf" / "main.py"
 RTHOOK_CRYPTO = REPO_ROOT / "packaging" / "rthook_stub_crypto.py"

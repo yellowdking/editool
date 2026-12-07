@@ -2247,3 +2247,4 @@ def test_font_table_bidirectional_alt_name_and_find_system_font(
     assert mac_extb[0].name == "Songti.ttc"
     assert mac_extb[1] == 2  # Songti SC Regular with Ext-B glyph!
 
+

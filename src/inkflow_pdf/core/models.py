@@ -78,12 +78,27 @@ class OCRProvider(str, Enum):
 
 VALID_OCR_MODELS: tuple[str, ...] = ("accurate", "fast")
 DEFAULT_OCR_MODEL: str = "accurate"
+_CUSTOM_OCR_MODELS: set[str] = set()
+
+
+def register_custom_ocr_model_key(name: str) -> None:
+    """Allow an extension module to register a valid custom ``ocr_model`` identifier."""
+    key = str(name or "").strip().lower()
+    if key:
+        _CUSTOM_OCR_MODELS.add(key)
+
+
+def unregister_custom_ocr_model_key(name: str) -> None:
+    key = str(name or "").strip().lower()
+    _CUSTOM_OCR_MODELS.discard(key)
 
 
 def normalize_ocr_model(value: Any) -> str:
-    """Normalize local neural OCR model tier to ``'accurate'`` (default) or ``'fast'``."""
+    """Normalize local OCR model tier to ``'accurate'``/``'fast'`` or a registered custom OCR provider key."""
     s = str(value or "").strip().lower()
-    return "fast" if s == "fast" else DEFAULT_OCR_MODEL
+    if s in VALID_OCR_MODELS or s in _CUSTOM_OCR_MODELS:
+        return s
+    return DEFAULT_OCR_MODEL
 
 
 class HeaderFooterMode(str, Enum):

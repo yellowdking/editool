@@ -1,6 +1,6 @@
 # EdiTool
 
-面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v3.0.0`）。
+面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v3.1.0`）。
 
 ---
 
@@ -110,6 +110,31 @@ macOS 下可直接调用 `/Applications/EdiTool.app/Contents/MacOS/EdiTool`（�
 | `-q, --quiet` | 静默模式 |
 
 退出码：`0` 全部成功 / `1` 部分或全部失败 / `2` 参数错误。
+
+---
+
+## 模块化目录结构与扩展指引
+
+代码按单一职责拆分为独立子模块（原有顶层入口文件均保留向后兼容门面），定位修复或新增功能时可直接定位对应目录：
+
+| 目录 / 模块 | 职责范围 |
+|---|---|
+| `src/inkflow_pdf/engine/registry.py` | 插件化扩展注册中心（新增转换模式 `register_converter`、离线识别后端 `register_ocr_provider`、文档后处理钩子 `register_postprocessor`） |
+| `src/inkflow_pdf/engine/preprocess/` | PDF 预处理：`watermarks.py`（去水印）、`cleaning.py`（裁切框与几何归一化）、`zones.py`（识别区域计算与自动建议）、`bands.py`（页眉页脚提取） |
+| `src/inkflow_pdf/engine/flowing/` | 流式转换：`layout_xycut.py`（分栏与行合并）、`native_parser.py`（段落标题解析）、`media.py`（图片提取）、`ocr_adapter.py`（扫描页适配）、`docx_writer.py`（Word 写入） |
+| `src/inkflow_pdf/engine/exact/` | 精准版面：`primitives.py`（坐标换算）、`shapes_media.py`（文本框与锚定图片）、`tables_text.py`（定版表格与样式）、`ocr_bands.py`（分区识别） |
+| `src/inkflow_pdf/engine/tables/` | 表格识别：`cells_geometry.py`（网格与列宽约束）、`lattice_three_line.py`（有框线表与三线表）、`stream_shaded.py`（无框线与底纹表）、`merger.py`（跨页续表合并） |
+| `src/inkflow_pdf/engine/ocr/` | 离线识别：`neural_runtime.py`（本地模型会话）、`neural_ops.py`（检测框与解码）、`neural_backend.py`（方向纠正与高低档联动）、`skew_grid.py` / `toc_margins.py` / `rebuilder.py`（版面重建） |
+| `src/inkflow_pdf/engine/typography/` | 中文字体排印：`aliases.py`（字体映射）、`docx_runs.py`（伪空格清理与生僻字拆分）、`system_fonts.py`（系统字体检索） |
+| `src/inkflow_pdf/engine/book/` | 书籍专注正文：`pre_ocr.py`（识别前封面/空白过滤）、`classifier.py`（页面角色分类）、`refiner.py`（跨页断句合并与注释标记） |
+| `src/inkflow_pdf/engine/ooxml/` | Word 合规净化：`headers_bookmarks.py`（书签与页眉页脚）、`links_forms.py`（目录超链接与表单批注）、`opc_repair.py`（OOXML 结构修复） |
+| `src/inkflow_pdf/ui/themes/` | 主题样式：`tokens.py`（浅色/深色色板与字体）、`stylesheet.py`（QSS 样式表）、`manager.py`（主题状态管理） |
+| `src/inkflow_pdf/ui/queue/` | 队列组件：`model.py`（队列数据）、`delegate.py`（卡片绘制）、`view.py`（交互列表）、`quick_bar.py`（快捷页码与密码栏） |
+| `src/inkflow_pdf/ui/preview/` | 预览与分区：`thumbs.py`（缩略图栏）、`zone_canvas.py`（正文/页眉/页脚拖拽画布）、`zone_report_mixin.py`（分区控制与预检报告）、`panel.py`（预览主面板） |
+| `src/inkflow_pdf/ui/workbench/` | 工作台页面：`page.py`（主界面布局）、`actions_mixin.py`（队列动作与拖拽导入）、`capture_mixin.py`（自动化场景快照） |
+| `src/inkflow_pdf/ui/shell/` | 主窗口外壳：`window.py`（导航栏与单实例唤醒）、`theme_mixin.py`（平滑主题过渡）、`worker_mixin.py`（后台子进程调度）、`dialogs_overlay.py`（弹窗与遮罩） |
+
+打包配置 `packaging/inkflow.spec` 已启用 `collect_submodules("inkflow_pdf")` 且不限制安装包体积，后续在 `src/inkflow_pdf/` 下新增任何子模块均会自动纳入 Windows 与 macOS 安装包。
 
 ---
 

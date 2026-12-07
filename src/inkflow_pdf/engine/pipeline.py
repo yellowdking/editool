@@ -59,6 +59,7 @@ from inkflow_pdf.engine.ocr import get_default_ocr_backend, resolve_ocr_backend
 from inkflow_pdf.engine.ocr.base import NullOCRBackend, OCRBackend
 from inkflow_pdf.engine.preflight import analyze_pdf, build_preflight_warnings
 from inkflow_pdf.engine.preprocessor import ConversionCancelledError, preprocess_pdf
+from inkflow_pdf.engine.registry import get_converter, run_postprocessors
 
 logger = logging.getLogger(__name__)
 
@@ -382,36 +383,29 @@ def run_conversion(
 
         _emit_progress(0, total_selected, 22.0, opts.mode.value, f"开始转换（共 {total_selected} 页）…")
 
-        if opts.mode == ConvertMode.EXACT:
-            try:
-                from inkflow_pdf.engine.exact_converter import convert_exact  # type: ignore[import-not-found]
-            except ImportError as imp_exc:
-                return _fail(
-                    ErrorCode.ERR_CONVERSION_FAILED,
-                    f"精准版面引擎尚未就绪（engine.exact_converter 不可用）: {imp_exc}",
-                    total_pages=total_selected,
-                )
-            doc, stats = convert_exact(
+        try:
+            converter_fn = get_converter(opts.mode)
+            doc, stats = converter_fn(
                 pre,
                 opts,
                 ocr_backend,
                 on_progress=_sub_progress,
                 cancel_event=cancel_event,
             )
-        else:
-            doc, stats = convert_flowing(
-                pre,
-                opts,
-                ocr_backend,
-                on_progress=_sub_progress,
-                cancel_event=cancel_event,
+        except ImportError as imp_exc:
+            return _fail(
+                ErrorCode.ERR_CONVERSION_FAILED,
+                f"版面转换模块尚未就绪（mode={opts.mode.value}）: {imp_exc}",
+                total_pages=total_selected,
             )
 
         if _is_cancelled():
             return _cancelled(total_pages=total_selected)
 
-        # Free in-memory normalized PDF buffer before CJK/OOXML ZIP serialization
+        # Free in-memory normalized PDF buffer before post-processors & OOXML serialization
         pre.pdf_bytes = b""
+
+        post_warnings = run_postprocessors(doc, pre.meta, opts)
 
         # ------------------------------------------------------------------
         # Stage 6: CJK Typography & OOXML Layer-1 Sanitization (85% -> 96%)
@@ -477,6 +471,7 @@ def run_conversion(
         all_warnings.extend(pf_warnings)
         all_warnings.extend(pre.meta.warnings)
         all_warnings.extend(stats.warnings)
+        all_warnings.extend(post_warnings)
         all_warnings.extend(cjk_warnings)
         if sanitize_report:
             all_warnings.extend(sanitize_report.warnings)

@@ -127,6 +127,16 @@ def resolve_ocr_backend(
     ) or "accurate"
     model_val = str(raw_model).strip().lower()
 
+    # Check modular OCR provider registry for custom registered backends first
+    from inkflow_pdf.engine.registry import get_ocr_provider_factory
+
+    for candidate_key in (prov_val, model_val):
+        custom_ocr_factory = get_ocr_provider_factory(candidate_key)
+        if custom_ocr_factory is not None:
+            custom_backend = custom_ocr_factory(options)
+            if custom_backend is not None and custom_backend.is_available():
+                return custom_backend
+
     if prov_val in ("local", "system", "winrt", "vision") or model_val in ("local", "system"):
         return get_system_ocr_backend()
 
