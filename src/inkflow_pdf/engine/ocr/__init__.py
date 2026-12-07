@@ -114,6 +114,9 @@ def resolve_ocr_backend(
 ) -> OCRBackend:
     """Resolve the active local offline OCR backend for ``ConvertOptions``."""
     _ = cancel_event
+    if callable(fallback_factory) and fallback_factory is not get_default_ocr_backend:
+        return fallback_factory()
+
     raw_provider = getattr(options, "ocr_provider", "neural") if options is not None else "neural"
     prov_val = str(getattr(raw_provider, "value", raw_provider) or "neural").strip().lower()
 
@@ -125,8 +128,6 @@ def resolve_ocr_backend(
     model_val = str(raw_model).strip().lower()
 
     if prov_val in ("local", "system", "winrt", "vision") or model_val in ("local", "system"):
-        if callable(fallback_factory):
-            return fallback_factory()
         return get_system_ocr_backend()
 
     tier = "fast" if model_val == "fast" else "accurate"
