@@ -106,20 +106,8 @@ jobs:
         run: .\.venv\Scripts\python.exe packaging\ci_release_check.py
 
   build-macos:
-    name: Test, Build & Verify macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-            expected_machine: arm64
-            asset: EdiTool-macos-arm64.dmg
-          - arch: x64
-            runner: macos-15-intel
-            expected_machine: x86_64
-            asset: EdiTool-macos-x64.dmg
+    name: Test, Build & Verify macOS (arm64)
+    runs-on: macos-15
     env:
       QT_QPA_PLATFORM: "offscreen"
       PYTHONUTF8: "1"
@@ -142,7 +130,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python3 -c "import platform; assert platform.machine() == '${{ matrix.expected_machine }}'"
+          python3 -c "import platform; assert platform.machine() == 'arm64'"
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/pip install --prefer-binary -e ".[dev]"
@@ -176,23 +164,23 @@ jobs:
         run: |
           set -eo pipefail
           chmod +x packaging/build_macos.sh
-          bash packaging/build_macos.sh --arch "${{ matrix.arch }}" --python ".venv/bin/python" --pyinstaller ".venv/bin/pyinstaller" 2>&1 | tee artifacts/build-macos.log
-          test -f "dist/${{ matrix.asset }}"
+          bash packaging/build_macos.sh --arch "arm64" --python ".venv/bin/python" --pyinstaller ".venv/bin/pyinstaller" 2>&1 | tee artifacts/build-macos.log
+          test -f "dist/EdiTool-macos-arm64.dmg"
           .venv/bin/pytest tests/e2e -v --junitxml=artifacts/e2e-junit.xml
 
       - name: Annotate failures
         if: failure()
-        run: .venv/bin/python packaging/report_junit_failures.py "${{ matrix.arch }}"
+        run: .venv/bin/python packaging/report_junit_failures.py "arm64"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: editool-macos-${{ matrix.arch }}
-          path: dist/${{ matrix.asset }}
+          name: editool-macos-arm64
+          path: dist/EdiTool-macos-arm64.dmg
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
-          name: editool-visual-captures-macos-${{ matrix.arch }}
+          name: editool-visual-captures-macos-arm64
           path: artifacts/captures/*.png
           if-no-files-found: error
 
@@ -217,15 +205,10 @@ jobs:
           name: editool-macos-arm64
           path: dist
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: editool-macos-x64
-          path: dist
-
       - name: Generate unified SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum EdiTool-windows-x64.exe EdiTool-windows-x64.zip EdiTool-macos-arm64.dmg EdiTool-macos-x64.dmg > SHA256SUMS.txt
+          sha256sum EdiTool-windows-x64.exe EdiTool-windows-x64.zip EdiTool-macos-arm64.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -237,22 +220,20 @@ jobs:
           generate_release_notes: true
           body: |
             ### 下载说明
-            - **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M1–M4) 安装镜像，拖入「应用程序」即可使用。
-            - **`EdiTool-macos-x64.dmg`**：macOS 14.0+ (Intel) 安装镜像，拖入「应用程序」即可使用。
+            - **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M 系列) 安装镜像，拖入「应用程序」即可使用。
             - **`EdiTool-windows-x64.exe`**：Windows 10/11 (64-bit) 单文件免安装程序，下载后直接运行。
             - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V3.2.0 更新内容
-            - 智能识别并剥离 OCR 页面中的页眉、页脚与页码，避免混入正文并保护页底注释
-            - 优化 Word 原生页眉页脚显示样式、奇偶交替页眉、左右对齐制表位、细分隔线与起始动态页码
+            ### V3.2.1 更新内容
+            - 精简 macOS 构建目标，专注支持 Apple Silicon（M 系列 `arm64`）与 Windows `x64`
+            - 延续 V3.2.0 OCR 页眉页脚智能识别剥离与 Word 原生页眉页脚排版优化
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |
             dist/EdiTool-windows-x64.exe
             dist/EdiTool-windows-x64.zip
             dist/EdiTool-macos-arm64.dmg
-            dist/EdiTool-macos-x64.dmg
             dist/SHA256SUMS.txt
 
       - name: Clean up temporary staging branches
