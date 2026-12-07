@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'release-line' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
   contents: read
@@ -57,15 +57,22 @@ jobs:
         shell: pwsh
         run: |
           .\.venv\Scripts\pytest.exe tests/unit -v --junitxml=artifacts/unit-junit.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m tests.benchmark.generate_suite --out tests/benchmark/fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\pytest.exe tests/benchmark -v --junitxml=artifacts/benchmark-junit.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m inkflow_pdf --smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m inkflow_pdf --capture-dir artifacts\captures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build & verify Windows single-file package
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\pytest.exe tests/e2e -v --junitxml=artifacts/e2e-junit.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Annotate failures
         if: failure()
         shell: pwsh
