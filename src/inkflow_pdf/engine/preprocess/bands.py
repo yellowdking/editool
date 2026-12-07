@@ -459,6 +459,8 @@ def _text_similarity_jaccard(a: str, b: str) -> float:
 
 def _synthesize_single_band(
     records: Sequence[ExtractedBandRecord],
+    *,
+    default_start_base: int | None = None,
 ) -> dict[str, Any]:
     """Merge extracted records for one band (header or footer) into odd/even templates & page num."""
     non_empty = [r for r in records if (r.text or "").strip()]
@@ -494,9 +496,12 @@ def _synthesize_single_band(
             if len(set(vals)) >= 2 and inc_pairs >= max(1, (len(vals) - 1) // 2):
                 is_inc_seq = True
         elif len(non_empty) == 1 and len(parsed_seq) == 1:
-            # Single-page PDF with standalone page number token
-            raw_slot = getattr(non_empty[0], slot_name, "")
-            if _ZONE_STANDALONE_NUM_RE.match(raw_slot.strip()):
+            # Single-page PDF with standalone or clear non-year composite page number token
+            _, p_kind, p_val, _ = parsed_seq[0]
+            raw_slot = getattr(non_empty[0], slot_name, "").strip()
+            if _ZONE_STANDALONE_NUM_RE.match(raw_slot):
+                is_inc_seq = True
+            elif p_kind == "roman" or (1 <= p_val <= 1500 and not (1900 <= p_val <= 2099)):
                 is_inc_seq = True
 
         if is_inc_seq:
@@ -520,7 +525,11 @@ def _synthesize_single_band(
                 templated[rec.page_index] = (cur_full, cur_l, cur_r, cur_a)
             break
 
-    start_base = pn_start if pn_start is not None else 1
+    start_base = (
+        pn_start
+        if pn_start is not None
+        else (default_start_base if default_start_base is not None else 1)
+    )
     odd_items: list[tuple[str, str, str, str]] = []
     even_items: list[tuple[str, str, str, str]] = []
     for rec in non_empty:
@@ -583,15 +592,22 @@ def synthesize_header_footer_spec(
     spec = HeaderFooterSpec()
     hdr_info = _synthesize_single_band(header_records) if has_header_policy else {"has_content": False}
     ftr_info = _synthesize_single_band(footer_records) if has_footer_policy else {"has_content": False}
+    shared_pn_start = hdr_info.get("page_num_start") or ftr_info.get("page_num_start")
+    if shared_pn_start is not None:
+        if has_header_policy and hdr_info.get("has_content") and hdr_info.get("page_num_start") is None:
+            hdr_info = _synthesize_single_band(header_records, default_start_base=int(shared_pn_start))
+        if has_footer_policy and ftr_info.get("has_content") and ftr_info.get("page_num_start") is None:
+            ftr_info = _synthesize_single_band(footer_records, default_start_base=int(shared_pn_start))
 
     if hdr_info.get("has_content"):
         o_txt, o_l, o_r, o_align = hdr_info["odd"]
-        e_txt, e_l, e_r, _ = hdr_info["even"]
+        e_txt, e_l, e_r, e_align = hdr_info["even"]
         spec.has_header = True
         spec.header_text = o_txt
         spec.header_left = o_l
         spec.header_right = o_r
         spec.header_alignment = o_align
+        spec.even_header_alignment = e_align
         spec.has_header_rule = bool(hdr_info.get("has_rule", False))
         if hdr_info.get("odd_even_different"):
             spec.odd_even_different = True
@@ -608,12 +624,14 @@ def synthesize_header_footer_spec(
 
     if ftr_info.get("has_content"):
         o_txt, o_l, o_r, o_align = ftr_info["odd"]
-        e_txt, e_l, e_r, _ = ftr_info["even"]
+        e_txt, e_l, e_r, e_align = ftr_info["even"]
         spec.has_footer = True
         spec.footer_text = o_txt
         spec.footer_left = o_l
         spec.footer_right = o_r
         spec.footer_alignment = o_align
+        spec.even_footer_alignment = e_align
+        spec.has_footer_rule = bool(ftr_info.get("has_rule", False))
         if ftr_info.get("odd_even_different"):
             spec.odd_even_different = True
             spec.even_footer_text = e_txt

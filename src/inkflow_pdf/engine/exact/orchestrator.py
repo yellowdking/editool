@@ -166,6 +166,7 @@ def convert_exact(
         zones_enabled = bool(zones_cfg and zones_cfg.enabled)
         exact_hdr_entries: list[dict[str, Any]] = []
         exact_ftr_entries: list[dict[str, Any]] = []
+        auto_exact_hf_pages: list[dict[str, Any]] = []
 
         use_scheduler = (
             len(ocr_pnos) >= 2 and eff_ocr is not None and eff_ocr.is_available()
@@ -454,8 +455,37 @@ def convert_exact(
 
                                 fb_w = work_img.width if work_img is not None else 1
                                 fb_h = work_img.height if work_img is not None else 1
+                                body_ocr_res = ocr_res
+                                auto_hdr_rec = None
+                                auto_ftr_rec = None
+                                auto_hdr_cand_info = None
+                                auto_ftr_cand_info = None
+                                if (
+                                    not zones_enabled
+                                    and r_hdr is None
+                                    and r_ftr is None
+                                    and options.hf_mode != HeaderFooterMode.KEEP_BODY
+                                ):
+                                    from inkflow_pdf.engine.ocr.smart_hf import split_exact_ocr_smart_hf
+
+                                    (
+                                        body_ocr_res,
+                                        auto_hdr_rec,
+                                        auto_ftr_rec,
+                                        auto_hdr_cand_info,
+                                        auto_ftr_cand_info,
+                                    ) = split_exact_ocr_smart_hf(
+                                        ocr_res,
+                                        eff_w_pt,
+                                        eff_h_pt,
+                                        img_rgb=work_img,
+                                        page_index=page_idx,
+                                        source_page_index=src_page_idx,
+                                        geom=geom,
+                                    )
+
                                 ocr_blocks = _ocr_result_to_exact_blocks(
-                                    ocr_res,
+                                    body_ocr_res,
                                     eff_w_pt,
                                     eff_h_pt,
                                     fb_w,
@@ -463,6 +493,11 @@ def convert_exact(
                                     canonical_fn=_canonical_body_font_size,
                                     snap_fn=_snap_body_font_size,
                                 )
+
+                                hdr_cand_lines = auto_hdr_cand_info[1] if auto_hdr_cand_info is not None else set()
+                                ftr_cand_lines = auto_ftr_cand_info[1] if auto_ftr_cand_info is not None else set()
+                                hdr_cand_runs: list[etree._Element] = []
+                                ftr_cand_runs: list[etree._Element] = []
 
                                 ocr_obstacles = [b["bbox"] for b in ocr_blocks]
                                 for b_i, blk in enumerate(
@@ -488,6 +523,29 @@ def convert_exact(
                                     run_el = OxmlElement("w:r")
                                     run_el.append(tb)
                                     anchor_p.append(run_el)
+                                    blk_li = blk.get("_line_idx")
+                                    if blk_li in hdr_cand_lines:
+                                        hdr_cand_runs.append(run_el)
+                                    if blk_li in ftr_cand_lines:
+                                        ftr_cand_runs.append(run_el)
+
+                                if (
+                                    not zones_enabled
+                                    and r_hdr is None
+                                    and r_ftr is None
+                                    and options.hf_mode != HeaderFooterMode.KEEP_BODY
+                                ):
+                                    auto_exact_hf_pages.append(
+                                        {
+                                            "page_index": page_idx,
+                                            "hdr_rec": auto_hdr_rec,
+                                            "ftr_rec": auto_ftr_rec,
+                                            "hdr_cand": auto_hdr_cand_info[0] if auto_hdr_cand_info else None,
+                                            "hdr_runs": hdr_cand_runs,
+                                            "ftr_cand": auto_ftr_cand_info[0] if auto_ftr_cand_info else None,
+                                            "ftr_runs": ftr_cand_runs,
+                                        }
+                                    )
 
                                 eff_rect = pymupdf.Rect(0.0, 0.0, eff_w_pt, eff_h_pt)
                                 if r_hdr is not None:
@@ -1167,6 +1225,10 @@ def convert_exact(
                 _emit_band_inplace_boxes(exact_hdr_entries, 251659000)
             if ftr_active and not ftr_use_native:
                 _emit_band_inplace_boxes(exact_ftr_entries, 251659100)
+        elif auto_exact_hf_pages:
+            from inkflow_pdf.engine.ocr.smart_hf import finalize_exact_smart_hf
+
+            finalize_exact_smart_hf(auto_exact_hf_pages, pre.meta, options)
 
     finally:
         if sched_iter is not None and hasattr(sched_iter, "close"):

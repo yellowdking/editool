@@ -222,8 +222,8 @@ def _ocr_result_to_exact_blocks(
     sx = eff_w_pt / float(img_w)
     sy = eff_h_pt / float(img_h)
 
-    raw_items: list[tuple[BBox, str, float]] = []
-    for line in ocr_res.lines:
+    raw_items: list[tuple[int, BBox, str, float]] = []
+    for li, line in enumerate(ocr_res.lines):
         txt = clean_cjk_fake_spaces(_clean_xml_text(line.text.strip()))
         if not txt:
             continue
@@ -233,20 +233,21 @@ def _ocr_result_to_exact_blocks(
         ly1 = min(eff_h_pt, line.bbox[3] * sy)
         h_pt = max(6.0, ly1 - ly0)
         est_fs = max(6.0, min(48.0, round(h_pt * 0.78, 1)))
-        raw_items.append(((lx0, ly0, lx1, ly1), txt, est_fs))
+        raw_items.append((li, (lx0, ly0, lx1, ly1), txt, est_fs))
 
     if not raw_items:
         return []
-    med_fs = statistics.median(it[2] for it in raw_items)
+    med_fs = statistics.median(it[3] for it in raw_items)
     canon_fs = canonical_fn(med_fs)
 
     blocks: list[dict[str, Any]] = []
-    for lbbox, txt, est_fs in raw_items:
+    for li, lbbox, txt, est_fs in raw_items:
         smoothed_fs = snap_fn(est_fs, med_fs, canon_fs)
         blocks.append(
             {
                 "bbox": lbbox,
                 "lines": [[{"text": txt, "size_pt": smoothed_fs}]],
+                "_line_idx": li,
             }
         )
     return blocks

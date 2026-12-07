@@ -90,6 +90,9 @@ class HeaderFooterSpec:
     different_first_page: bool = False
     page_num_start: int | None = None
     has_header_rule: bool = False
+    has_footer_rule: bool = False
+    even_header_alignment: str = "center"
+    even_footer_alignment: str = "center"
 
 
 @dataclass

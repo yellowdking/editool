@@ -43,6 +43,7 @@ from .toc_margins import (
     _merge_line_texts,
     _strip_outer_margin_numbers,
 )
+from .smart_hf import extract_smart_hf_from_rows
 
 def rebuild_ocr_page(
     ocr_result: OCRPageResult,
@@ -51,6 +52,8 @@ def rebuild_ocr_page(
     *,
     gray_arr: np.ndarray | None = None,
     known_skew_angle: float | None = None,
+    auto_hf: bool = False,
+    source_page_index: int | None = None,
 ) -> PageIR:
     """Convert raw OCRPageResult (+ optional RGB/grayscale page image) into a structured PageIR."""
     warnings = list(ocr_result.warnings)
@@ -226,6 +229,26 @@ def rebuild_ocr_page(
             para_blocks = toc_blocks
 
     # Standard body/heading paragraph reconstruction (when not a TOC page)
+    auto_hdr_rec = None
+    auto_ftr_rec = None
+    auto_hdr_cand = None
+    auto_ftr_cand = None
+    if auto_hf and merged_rows and not detected_toc:
+        (
+            merged_rows,
+            auto_hdr_rec,
+            auto_ftr_rec,
+            auto_hdr_cand,
+            auto_ftr_cand,
+        ) = extract_smart_hf_from_rows(
+            merged_rows,
+            page_geom,
+            gray_arr=logo_gray,
+            img_w_px=img_w,
+            page_index=page_geom.page_index,
+            source_page_index=source_page_index,
+        )
+
     if merged_rows and not detected_toc:
         merged_rows = _strip_outer_margin_numbers(merged_rows, page_geom)
 
@@ -247,8 +270,9 @@ def rebuild_ocr_page(
             )
 
         # Group visual lines into paragraphs
+        last_row_idx = len(merged_rows) - 1
         groups: list[list[dict[str, Any]]] = [[merged_rows[0]]]
-        for row in merged_rows[1:]:
+        for r_idx, row in enumerate(merged_rows[1:], start=1):
             prev_group = groups[-1]
             prev = prev_group[-1]
             v_gap = row["bbox"][1] - prev["bbox"][3]
@@ -267,9 +291,14 @@ def rebuild_ocr_page(
             blocked_by_table = any(
                 prev["bbox"][3] <= tb.bbox[1] <= row["bbox"][1] for tb in table_blocks
             )
+            isolated_cand_edge = (
+                (r_idx == 1 and auto_hdr_cand is not None)
+                or (r_idx == last_row_idx and auto_ftr_cand is not None)
+            )
 
             can_merge = (
-                not blocked_by_table
+                not isolated_cand_edge
+                and not blocked_by_table
                 and same_size
                 and same_align
                 and row["align"] == "left"
@@ -350,4 +379,18 @@ def rebuild_ocr_page(
         if "book_role" in page_dc_fields:
             page_ir_kwargs["book_role"] = "toc"
 
-    return PageIR(**page_ir_kwargs)
+    out_ir = PageIR(**page_ir_kwargs)
+    if auto_hf:
+        setattr(out_ir, "_auto_hf_checked", True)
+        if auto_hdr_rec is not None:
+            out_ir.header_text = auto_hdr_rec.text
+            out_ir.has_page_header = bool(auto_hdr_rec.text.strip())
+            setattr(out_ir, "_auto_hdr_rec", auto_hdr_rec)
+        if auto_ftr_rec is not None:
+            out_ir.footer_text = auto_ftr_rec.text
+            setattr(out_ir, "_auto_ftr_rec", auto_ftr_rec)
+        if auto_hdr_cand is not None:
+            setattr(out_ir, "_auto_hdr_cand", auto_hdr_cand)
+        if auto_ftr_cand is not None:
+            setattr(out_ir, "_auto_ftr_cand", auto_ftr_cand)
+    return out_ir

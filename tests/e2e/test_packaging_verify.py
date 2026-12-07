@@ -54,8 +54,8 @@ RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "3.1.0"
-EXPECTED_VERSION_QUAD = (3, 1, 0, 0)
+EXPECTED_VERSION = "3.2.0"
+EXPECTED_VERSION_QUAD = (3, 2, 0, 0)
 MAX_RELEASE_ASSET_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
 MAX_MACOS_DMG_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
 MIN_RELEASE_ASSET_BYTES = 80 * 1024 * 1024  # bundled neural OCR models lower bound
@@ -469,7 +469,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "3.1.0.0" in utf16_text
+    assert "3.2.0.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE

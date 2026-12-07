@@ -857,25 +857,44 @@ def convert_flowing(
             section_initialized = False
             first_page_geom: PageGeometry | None = None
             stream_hf_stubs: list[PageIR] = []
+            stream_auto_hf_stubs: list[PageIR] = []
 
             def _record_stream_hf(page_ir: PageIR) -> None:
                 zones_cfg = getattr(options, "zones", None)
-                if not (zones_cfg and zones_cfg.enabled):
+                if zones_cfg and zones_cfg.enabled:
+                    if (
+                        zones_cfg.header_policy == ZoneExtractPolicy.SEPARATE
+                        or zones_cfg.footer_policy == ZoneExtractPolicy.SEPARATE
+                    ):
+                        stub = PageIR(
+                            page_index=page_ir.page_index,
+                            geometry=page_ir.geometry,
+                            has_page_header=getattr(page_ir, "has_page_header", True),
+                        )
+                        if hasattr(page_ir, "_zone_hdr_rec"):
+                            setattr(stub, "_zone_hdr_rec", getattr(page_ir, "_zone_hdr_rec"))
+                        if hasattr(page_ir, "_zone_ftr_rec"):
+                            setattr(stub, "_zone_ftr_rec", getattr(page_ir, "_zone_ftr_rec"))
+                        stream_hf_stubs.append(stub)
                     return
-                if (
-                    zones_cfg.header_policy == ZoneExtractPolicy.SEPARATE
-                    or zones_cfg.footer_policy == ZoneExtractPolicy.SEPARATE
+
+                if page_ir.source_kind == "ocr" and (
+                    hasattr(page_ir, "_auto_hdr_rec") or hasattr(page_ir, "_auto_ftr_rec")
                 ):
-                    stub = PageIR(
+                    auto_stub = PageIR(
                         page_index=page_ir.page_index,
                         geometry=page_ir.geometry,
+                        source_kind="ocr",
+                        page_role=getattr(page_ir, "page_role", "body"),
+                        book_role=getattr(page_ir, "book_role", "body"),
                         has_page_header=getattr(page_ir, "has_page_header", True),
                     )
-                    if hasattr(page_ir, "_zone_hdr_rec"):
-                        setattr(stub, "_zone_hdr_rec", getattr(page_ir, "_zone_hdr_rec"))
-                    if hasattr(page_ir, "_zone_ftr_rec"):
-                        setattr(stub, "_zone_ftr_rec", getattr(page_ir, "_zone_ftr_rec"))
-                    stream_hf_stubs.append(stub)
+                    setattr(auto_stub, "_auto_hf_checked", True)
+                    if hasattr(page_ir, "_auto_hdr_rec"):
+                        setattr(auto_stub, "_auto_hdr_rec", getattr(page_ir, "_auto_hdr_rec"))
+                    if hasattr(page_ir, "_auto_ftr_rec"):
+                        setattr(auto_stub, "_auto_ftr_rec", getattr(page_ir, "_auto_ftr_rec"))
+                    stream_auto_hf_stubs.append(auto_stub)
 
             def _commit_streaming_page(page_ir: PageIR, pno_i: int) -> None:
                 nonlocal prev_geom, prev_emitted, section_initialized
@@ -1032,6 +1051,11 @@ def convert_flowing(
             if stream_hf_stubs:
                 _sync_zones_hf_meta(stream_hf_stubs)
                 stream_hf_stubs.clear()
+            elif stream_auto_hf_stubs:
+                from inkflow_pdf.engine.ocr.smart_hf import refine_multi_page_ocr_hf
+
+                refine_multi_page_ocr_hf(stream_auto_hf_stubs, pre.meta, options)
+                stream_auto_hf_stubs.clear()
 
         # Ensure non-empty body so Word always opens cleanly even on all-blank PDFs
         if not prev_emitted and len(doc.paragraphs) == 0 and len(doc.tables) == 0:

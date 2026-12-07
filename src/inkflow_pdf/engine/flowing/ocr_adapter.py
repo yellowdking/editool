@@ -253,11 +253,22 @@ def _finalize_ocr_output_to_ir(
         eff_rgb = rotate_rgb_cw(deskewed_rgb, orient_deg)
         eff_geom = _rotate_page_geometry_cw(geom, orient_deg)
 
+    zones_cfg = getattr(options, "zones", None)
+    zones_enabled = bool(zones_cfg is not None and getattr(zones_cfg, "enabled", False))
+    use_auto_hf = (
+        not zones_enabled
+        and r_hdr is None
+        and r_ftr is None
+        and options.hf_mode != HeaderFooterMode.KEEP_BODY
+    )
+
     page_ir = rebuild_ocr_page(
         body_result,
         eff_geom,
         img_rgb=eff_rgb,
         known_skew_angle=skew_angle,
+        auto_hf=use_auto_hf,
+        source_page_index=role_page_index,
     )
     if abs(skew_angle) >= 0.5:
         page_ir.skew_angle_deg = skew_angle
