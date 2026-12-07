@@ -18,6 +18,7 @@
   - 预览区支持可视化拖拽调整正文、页眉、页脚识别范围，可应用至单页或全部页面。
 - **纯本地离线高精度 OCR**
   - 内置高精度与快速双档位本地离线识别模型，零云端依赖、无需联网即可开箱使用，支持扫描页四向（0°/90°/180°/270°）自动纠正，也可按需切换系统原生识别。
+  - 自动识别并剥离扫描页中的页眉、页脚与页码（保留页底注释），转换为原生 Word 页眉页脚与动态页码。
 - **浅色 / 深色 / 跟随系统主题**
   - 支持侧边栏或快捷键一键切换，窗口边框与界面内容同步平滑过渡。
 
@@ -124,7 +125,7 @@ macOS 下可直接调用 `/Applications/EdiTool.app/Contents/MacOS/EdiTool`（�
 | `src/inkflow_pdf/engine/flowing/` | 流式转换：`layout_xycut.py`（分栏与行合并）、`native_parser.py`（段落标题解析）、`media.py`（图片提取）、`ocr_adapter.py`（扫描页适配）、`docx_writer.py`（Word 写入） |
 | `src/inkflow_pdf/engine/exact/` | 精准版面：`primitives.py`（坐标换算）、`shapes_media.py`（文本框与锚定图片）、`tables_text.py`（定版表格与样式）、`ocr_bands.py`（分区识别） |
 | `src/inkflow_pdf/engine/tables/` | 表格识别：`cells_geometry.py`（网格与列宽约束）、`lattice_three_line.py`（有框线表与三线表）、`stream_shaded.py`（无框线与底纹表）、`merger.py`（跨页续表合并） |
-| `src/inkflow_pdf/engine/ocr/` | 离线识别：`neural_runtime.py`（本地模型会话）、`neural_ops.py`（检测框与解码）、`neural_backend.py`（方向纠正与高低档联动）、`skew_grid.py` / `toc_margins.py` / `rebuilder.py`（版面重建） |
+| `src/inkflow_pdf/engine/ocr/` | 离线识别：`neural_runtime.py`（本地模型会话）、`neural_ops.py`（检测框与解码）、`neural_backend.py`（方向纠正与高低档联动）、`smart_hf_rules.py` / `smart_hf.py`（智能页眉页脚识别剥离）、`skew_grid.py` / `toc_margins.py` / `rebuilder.py`（版面重建） |
 | `src/inkflow_pdf/engine/typography/` | 中文字体排印：`aliases.py`（字体映射）、`docx_runs.py`（伪空格清理与生僻字拆分）、`system_fonts.py`（系统字体检索） |
 | `src/inkflow_pdf/engine/book/` | 书籍专注正文：`pre_ocr.py`（识别前封面/空白过滤）、`classifier.py`（页面角色分类）、`refiner.py`（跨页断句合并与注释标记） |
 | `src/inkflow_pdf/engine/ooxml/` | Word 合规净化：`headers_bookmarks.py`（书签与页眉页脚）、`links_forms.py`（目录超链接与表单批注）、`opc_repair.py`（OOXML 结构修复） |
