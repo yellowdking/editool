@@ -73,6 +73,7 @@ MODULAR_SUBPACKAGES: tuple[str, ...] = (
     "inkflow_pdf.engine.ocr.skew_grid",
     "inkflow_pdf.engine.ocr.toc_margins",
     "inkflow_pdf.engine.ocr.rebuilder",
+    "inkflow_pdf.engine.ocr.smart_hf_rules",
     "inkflow_pdf.engine.ocr.smart_hf",
     "inkflow_pdf.engine.ocr.neural_runtime",
     "inkflow_pdf.engine.ocr.neural_ops",
