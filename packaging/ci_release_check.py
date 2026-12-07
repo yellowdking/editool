@@ -38,7 +38,7 @@ def main() -> int:
     with out_path.open("a", encoding="utf-8") as fh:
         fh.write(f"should_release={should_release}\n")
         fh.write(f"release_tag={release_tag}\n")
-    print(f"[ci_release_check] should_release={should_release} release_tag={release_tag}")
+    print(f"[ci_release_check] should_release={should_release} release_tag={release_tag}", flush=True)
     return 0
 
 
