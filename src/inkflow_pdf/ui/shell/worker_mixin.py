@@ -350,7 +350,7 @@ class MainWindowWorkerMixin:
         self._cancelled_items.clear()
         self._is_converting = True
 
-        concurrency = max(1, min(2, int(self.worker_manager.max_workers)))
+        concurrency = max(1, min(4, int(self.worker_manager.max_workers)))
 
         def _run_batch() -> None:
             ok_count = 0

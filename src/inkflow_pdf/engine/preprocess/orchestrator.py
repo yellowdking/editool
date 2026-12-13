@@ -101,7 +101,8 @@ def preprocess_pdf(
     norm_doc: pymupdf.Document | None = None
 
     try:
-        if src_doc.needs_pass:
+        was_encrypted = bool(src_doc.needs_pass)
+        if was_encrypted:
             if src_doc.authenticate(password or "") == 0:
                 raise PermissionError("PDF 密码错误或未提供打开密码")
 
@@ -149,7 +150,8 @@ def preprocess_pdf(
         # Step 2: Build working in-memory subset PDF WITHOUT per-page insert_pdf() duplication.
         # src_doc is already an in-memory buffer copy; selecting in-place preserves all shared
         # font, CMap, and image xrefs across all pages (critical for 100+ page RSS budgets).
-        if sel_pages != list(range(total_pages)):
+        is_subset = sel_pages != list(range(total_pages))
+        if is_subset:
             src_doc.select(sel_pages)
         subset_doc = src_doc
 
@@ -176,8 +178,11 @@ def preprocess_pdf(
         # Step 5: Header & footer detection and surgical stripping (upright coords)
         # Skip 40% blind heuristic stripping when custom RecognitionZones are active;
         # downstream converters perform exact spatial cropping and R_hdr/R_ftr synthesis.
+        hf_stripped = False
         if not (options.zones and options.zones.enabled):
-            _detect_and_strip_headers_footers(norm_doc, meta, options.hf_mode, cancel_event)
+            hf_stripped = bool(
+                _detect_and_strip_headers_footers(norm_doc, meta, options.hf_mode, cancel_event)
+            )
 
         # Step 6: Dense vector meltdown (>3000 paths -> 200 DPI PNG)
         _meltdown_dense_vectors(
@@ -185,13 +190,22 @@ def preprocess_pdf(
         )
 
         _check_cancel(cancel_event)
-        # garbage=4 deduplicates identical objects AND binary font/image streams;
-        # explicitly clear encryption so downstream pdfplumber/pdf2docx open seamlessly.
-        out_bytes = norm_doc.tobytes(
-            garbage=4,
-            deflate=True,
-            encryption=pymupdf.PDF_ENCRYPT_NONE,
+        doc_modified = (
+            was_encrypted
+            or is_subset
+            or meta.watermark_removed_count > 0
+            or (norm_doc is not subset_doc)
+            or hf_stripped
+            or len(meta.rasterized_regions) > 0
         )
+        if doc_modified:
+            out_bytes = norm_doc.tobytes(
+                garbage=2 if norm_doc is not subset_doc else 1,
+                deflate=False,
+                encryption=pymupdf.PDF_ENCRYPT_NONE,
+            )
+        else:
+            out_bytes = raw_bytes
 
         return PreprocessedDoc(
             pdf_bytes=out_bytes,

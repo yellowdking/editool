@@ -456,7 +456,7 @@ def _encode_smart_image(
     if use_jpeg:
         rgb_im.save(buf, format="JPEG", quality=85, optimize=True)
     else:
-        rgb_im.save(buf, format="PNG", optimize=True)
+        rgb_im.save(buf, format="PNG", compress_level=4)
     return buf.getvalue(), new_w, new_h
 
 

@@ -12,6 +12,11 @@ import statistics
 
 from typing import Any
 
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - optional pure-Pillow fallback
+    cv2 = None  # type: ignore[assignment]
+
 import numpy as np
 
 from PIL import Image
@@ -96,9 +101,11 @@ def _ensure_rgb_ndarray(img_rgb: Any) -> np.ndarray | None:
 
 
 def _rgb_to_gray_ndarray(arr: np.ndarray) -> np.ndarray:
-    """Convert an RGB uint8 ndarray to 2D grayscale uint8 ndarray via Pillow."""
+    """Convert an RGB uint8 ndarray to 2D grayscale uint8 ndarray."""
     if arr.ndim == 2:
         return arr.astype(np.uint8)
+    if cv2 is not None:
+        return cv2.cvtColor(np.ascontiguousarray(arr, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
     return np.asarray(Image.fromarray(arr, mode="RGB").convert("L"), dtype=np.uint8)
 
 
@@ -147,13 +154,24 @@ def estimate_skew_angle(
 
     # Downscale to max 900px for fast projection scoring (<10ms)
     scale = min(1.0, 900.0 / float(max(h, w)))
-    gray_im = Image.fromarray(arr, mode="RGB").convert("L")
-    if scale < 1.0:
-        gray_im = gray_im.resize(
-            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-            resample=Image.Resampling.BILINEAR,
-        )
-    gray = np.asarray(gray_im, dtype=np.uint8)
+    if cv2 is not None:
+        gray_full = cv2.cvtColor(np.ascontiguousarray(arr, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+        if scale < 1.0:
+            gray = cv2.resize(
+                gray_full,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            gray = gray_full
+    else:
+        gray_im = Image.fromarray(arr, mode="RGB").convert("L")
+        if scale < 1.0:
+            gray_im = gray_im.resize(
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                resample=Image.Resampling.BILINEAR,
+            )
+        gray = np.asarray(gray_im, dtype=np.uint8)
 
     if int(gray.max()) - int(gray.min()) < 12:
         return 0.0
@@ -176,13 +194,37 @@ def estimate_skew_angle(
     if col_energy > max(row_energy * 2.2, 1.0):
         return 0.0
 
-    pil_bin = Image.fromarray(binary, mode="L")
-
-    def _score_angle(angle_deg: float) -> float:
-        if abs(angle_deg) < 1e-6:
-            rot = binary
+    # 2-level pyramid: coarse search on <=450px, fine search on <=900px
+    fh, fw = binary.shape[:2]
+    coarse_scale = min(1.0, 450.0 / float(max(fh, fw)))
+    if coarse_scale < 1.0:
+        cw, ch = max(1, int(round(fw * coarse_scale))), max(1, int(round(fh * coarse_scale)))
+        if cv2 is not None:
+            coarse_bin = cv2.resize(binary, (cw, ch), interpolation=cv2.INTER_NEAREST)
         else:
-            rot_im = pil_bin.rotate(
+            coarse_bin = np.asarray(
+                Image.fromarray(binary, mode="L").resize((cw, ch), resample=Image.Resampling.NEAREST),
+                dtype=np.uint8,
+            )
+    else:
+        coarse_bin = binary
+
+    def _score_angle_img(bin_img: np.ndarray, angle_deg: float) -> float:
+        if abs(angle_deg) < 1e-6:
+            rot = bin_img
+        elif cv2 is not None:
+            bh, bw = bin_img.shape[:2]
+            mat = cv2.getRotationMatrix2D((bw * 0.5, bh * 0.5), angle_deg, 1.0)
+            rot = cv2.warpAffine(
+                bin_img,
+                mat,
+                (bw, bh),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+        else:
+            rot_im = Image.fromarray(bin_img, mode="L").rotate(
                 angle_deg,
                 resample=Image.Resampling.NEAREST,
                 expand=False,
@@ -190,32 +232,30 @@ def estimate_skew_angle(
             )
             rot = np.asarray(rot_im, dtype=np.uint8)
         row_sums = np.sum(rot, axis=1, dtype=np.float64)
-        # Sharp text rows maximize squared differences of horizontal projection
         diff = np.diff(row_sums)
         return float(np.dot(diff, diff))
 
-    # Coarse search: -max..+max step 1.0 deg
-    base_score = _score_angle(0.0)
+    # Coarse search: -max..+max step 1.0 deg on coarse pyramid
     best_angle = 0.0
-    best_score = base_score
-
+    coarse_best_score = _score_angle_img(coarse_bin, 0.0)
     limit = int(math.ceil(max_angle_deg))
     for deg in range(-limit, limit + 1):
         if deg == 0:
             continue
-        sc = _score_angle(float(deg))
-        if sc > best_score:
-            best_score = sc
+        sc = _score_angle_img(coarse_bin, float(deg))
+        if sc > coarse_best_score:
+            coarse_best_score = sc
             best_angle = float(deg)
 
-    # Fine search around best_angle: +-1.0 deg step 0.25 deg
-    fine_best_angle = best_angle
-    fine_best_score = best_score
+    # Fine search around best_angle: +-1.0 deg step 0.25 deg on full <=900px binary
+    base_score = _score_angle_img(binary, 0.0)
+    fine_best_angle = 0.0
+    fine_best_score = base_score
     for step in range(-4, 5):
         cand = best_angle + step * 0.25
         if abs(cand) > max_angle_deg:
             continue
-        sc = _score_angle(cand)
+        sc = _score_angle_img(binary, cand)
         if sc > fine_best_score:
             fine_best_score = sc
             fine_best_angle = cand
@@ -246,6 +286,18 @@ def deskew_image(
     if abs(angle) < min_angle_deg or abs(angle) > max_angle_deg:
         return arr, 0.0
 
+    if cv2 is not None:
+        ah, aw = arr.shape[:2]
+        mat = cv2.getRotationMatrix2D((aw * 0.5, ah * 0.5), angle, 1.0)
+        rotated = cv2.warpAffine(
+            arr,
+            mat,
+            (aw, ah),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        return rotated, angle
     rotated_im = Image.fromarray(arr, mode="RGB").rotate(
         angle,
         resample=Image.Resampling.BICUBIC,

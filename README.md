@@ -1,13 +1,13 @@
 # EdiTool
 
-面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v3.2.1`）。
+面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v4.0.0`）。
 
 ---
 
 ## 主要功能
 
 - **跨平台即开即用**
-  - **Windows 10 / 11 (64-bit)**：单文件免安装版 `.exe` 及便携包 `.zip`；可在「设置 -> 数据与关于」开启便携模式或同级新建 `portable.flag`，配置与历史记录自动保存在同级 `EdiTool_Data\`。
+  - **Windows 10 / 11 (64-bit)**：标准安装程序 `.exe`，支持免管理员目录安装、PDF 右键菜单集成及可选加入用户 `PATH`。
   - **macOS 14.0+ (Apple Silicon M 系列 `arm64`)**：独立 `.dmg` 安装镜像，拖入「应用程序」即可运行。
 - **双模式版面转换**
   - **流式文档（`flowing`）**：重排段落、标题层级、多栏阅读顺序、列表、超链接与目录书签，便于二次编辑。
@@ -28,13 +28,12 @@
 
 前往 [GitHub Releases](https://github.com/yellowdking/editool/releases/latest) 下载对应系统安装包：
 
-1. **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M 系列) 安装镜像。
-2. **`EdiTool-windows-x64.exe`**：Windows 10/11 (64-bit) 单文件免安装版，双击即用。
-3. **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
-4. **`SHA256SUMS.txt`**：SHA-256 校验值清单：
+1. **`EdiTool-windows-x64-setup.exe`**：Windows 10/11 (64-bit) 标准安装程序。
+2. **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M 系列) 安装镜像。
+3. **`SHA256SUMS.txt`**：SHA-256 校验值清单：
    ```powershell
    # Windows PowerShell
-   Get-FileHash .\EdiTool-windows-x64.exe -Algorithm SHA256
+   Get-FileHash .\EdiTool-windows-x64-setup.exe -Algorithm SHA256
    ```
    ```bash
    # macOS 终端
@@ -44,7 +43,7 @@
 > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「系统设置 -> 隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
 
 默认数据目录：
-- **Windows**：`%LOCALAPPDATA%\EdiTool\`（便携模式为 `<EXE同级>\EdiTool_Data\`）
+- **Windows**：`%LOCALAPPDATA%\EdiTool\`
 - **macOS**：`~/Library/Application Support/EdiTool/`
 
 ```text
@@ -81,13 +80,13 @@ EdiTool 数据目录/
 
 ```powershell
 # 查看版本
-.\EdiTool-windows-x64.exe --version
+EdiTool.exe --version
 
 # 常规转换
-.\EdiTool-windows-x64.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
+EdiTool.exe convert "报告.pdf" -o "D:\Output" --mode flowing --preset general
 
 # 本地离线高精度识别扫描书籍并开启专注正文
-.\EdiTool-windows-x64.exe convert "扫描书.pdf" --preset scan --ocr-model accurate --body-only --keep-toc-in-body
+EdiTool.exe convert "扫描书.pdf" --preset scan --ocr-model accurate --body-only --keep-toc-in-body
 ```
 
 macOS 下可直接调用 `/Applications/EdiTool.app/Contents/MacOS/EdiTool`（参数一致）。

@@ -1,23 +1,20 @@
-"""E2E verification for the cross-platform PyInstaller v2.0 release suite of EdiTool.
+"""E2E verification for the cross-platform PyInstaller v4.0 release suite of EdiTool.
 
 Gates enforced:
-- ``dist/EdiTool-windows-x64.exe``, ``dist/EdiTool-windows-x64.zip``, and
-  ``dist/SHA256SUMS.txt`` exist, match lowercase SHA-256 (UTF-8 without BOM),
-  are strictly ``<= 100 MiB``, and ``EdiTool-windows-x64.exe`` is slimmed ``< 73 MiB``.
-- ``EdiTool-windows-x64.exe`` embeds valid Windows PE ``VSVersionInfo`` (``2.0.0`` /
-  ``2.0.0.0`` / ``EdiTool``) and ``RT_GROUP_ICON`` multi-size icon resources.
-- PyInstaller ``CArchive`` + embedded ``PYZ`` TOC contains ``pdfium.dll``, ``winrt``
-  OCR binaries, Chinese CMaps, and required Qt plugins while strictly excluding
-  ``cryptography`` / ``_rust.pyd`` / ``_cffi_backend``, pure JP/KR CMaps, ``qjpeg.dll``,
-  ``cv2``, ``pdf2docx``, ``fontTools``, ``opencv_videoio_ffmpeg*.dll``, and banned Qt/ONNX bloat.
-- Copied into a clean isolated temp folder outside the repo with scrubbed environment
-  (zero ``.venv`` pollution) and isolated ``TEMP``/``TMP``:
-  1) ``EdiTool.exe --version`` -> ``EdiTool 2.0.0``, exit 0, zero ``_MEI*`` leak.
-  2) ``EdiTool.exe --smoke-test`` -> exit 0, zero crash/zombies, zero install-dir
-     pollution, zero ``%TEMP%\\_MEI*`` leak.
-  3) ``EdiTool.exe convert <T01_cn_report.pdf> -o <tmp_out> --mode <flowing|exact>`` ->
-     exit 0, valid Layer-1 OPC ``.docx`` with original Chinese text, zero ``.tmp``
-     leftovers, zero zombies, and **zero ``%TEMP%\\_MEI*`` leak**.
+- Windows: ``dist/EdiTool-windows-x64-setup.exe`` and ``dist/SHA256SUMS.txt`` exist,
+  match lowercase SHA-256 (UTF-8 without BOM), and sit within expected size bounds.
+- ``dist/EdiTool/EdiTool.exe`` embeds valid Windows PE ``VSVersionInfo`` (``4.0.0`` /
+  ``4.0.0.0`` / ``EdiTool``) and ``RT_GROUP_ICON`` resources; ``_internal/`` contains
+  ``pdfium.dll``, ``openvino`` CPU runtime, ``winrt``, 5 bundled ONNX models, Chinese CMaps,
+  and required Qt plugins while strictly excluding GPU/NPU plugins, ``cryptography``,
+  ``cffi``, ``pdf2docx``, ``fontTools``, and banned Qt/OpenCV bloat.
+- Real Inno Setup silent install into an isolated temp folder:
+  1) ``EdiTool.exe --version`` -> ``EdiTool 4.0.0``, exit 0, fast startup (< 2.5s), zero ``_MEI*``.
+  2) ``EdiTool.exe --check-engine`` -> exit 0, zero ``_MEI*``.
+  3) ``EdiTool.exe --smoke-test`` -> exit 0, zero crash/zombies, zero install-dir pollution.
+  4) ``EdiTool.exe convert <T01_cn_report.pdf> -o <tmp_out> --mode <flowing|exact>`` ->
+     exit 0, valid Layer-1 OPC ``.docx`` with original Chinese text, zero ``.tmp``, zero zombies.
+  5) ``unins000.exe /VERYSILENT`` -> removes installed executable cleanly.
 """
 
 from __future__ import annotations
@@ -37,7 +34,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import zipfile
 
 from docx import Document
 import pytest
@@ -49,15 +45,16 @@ from tests.e2e.test_gui_smoke_and_capture import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DIST_DIR = PROJECT_ROOT / "dist"
-RELEASE_EXE = DIST_DIR / "EdiTool-windows-x64.exe"
-RELEASE_ZIP = DIST_DIR / "EdiTool-windows-x64.zip"
+RELEASE_INSTALLER = DIST_DIR / "EdiTool-windows-x64-setup.exe"
+WINDOWS_ONEDIR = DIST_DIR / "EdiTool"
+WINDOWS_EXE = WINDOWS_ONEDIR / "EdiTool.exe"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "3.2.1"
-EXPECTED_VERSION_QUAD = (3, 2, 1, 0)
-MAX_RELEASE_ASSET_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
-MAX_MACOS_DMG_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound (unrestricted size)
+EXPECTED_VERSION = "4.0.0"
+EXPECTED_VERSION_QUAD = (4, 0, 0, 0)
+MAX_RELEASE_ASSET_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound
+MAX_MACOS_DMG_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound
 MIN_RELEASE_ASSET_BYTES = 80 * 1024 * 1024  # bundled neural OCR models lower bound
 REQUIRED_ONNX_MODELS: tuple[str, ...] = (
     "cls.onnx",
@@ -68,8 +65,10 @@ REQUIRED_ONNX_MODELS: tuple[str, ...] = (
 )
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-FORBIDDEN_CARCHIVE_PATTERNS: tuple[str, ...] = (
+FORBIDDEN_BUNDLE_PATTERNS: tuple[str, ...] = (
     "opencv_videoio_ffmpeg*",
+    "openvino_intel_gpu*",
+    "openvino_intel_npu*",
     "_rust.*",
     "_cffi_backend*",
     "qt6webengine*.dll",
@@ -90,13 +89,13 @@ FORBIDDEN_CARCHIVE_PATTERNS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
-def _scrubbed_onefile_env(
+def _scrubbed_env(
     app_data_dir: Path,
     isolated_temp_dir: Path,
     *,
     headless: bool = False,
 ) -> dict[str, str]:
-    """Create a clean Windows environment with zero .venv / PYTHONPATH contamination
+    """Create a clean environment with zero .venv / PYTHONPATH contamination
     and dedicated TEMP/TMP directory for deterministic _MEI* leak auditing."""
     isolated_temp_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -346,71 +345,43 @@ def _extract_source_pdf_cjk_chars(pdf_path: Path) -> str:
     return "".join(CJK_RE.findall(raw))
 
 
-@pytest.fixture(scope="module")
-def isolated_onefile_exe(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    """Copy single-file EdiTool-windows-x64.exe into an isolated clean temp directory."""
-    if not RELEASE_EXE.is_file():
-        pytest.fail(
-            f"Single-file release executable not found: {RELEASE_EXE}. "
-            "Run packaging/build.ps1 first."
-        )
-    isolated_dir = tmp_path_factory.mktemp("editool_onefile_isolated")
-    exe_path = isolated_dir / "EdiTool.exe"
-    shutil.copy2(RELEASE_EXE, exe_path)
-    return isolated_dir, exe_path
-
-
 # ---------------------------------------------------------------------------
-# E2E Single-File Packaging Verification Tests
+# E2E Windows Onedir & Inno Setup Installer Verification Tests
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
-def test_release_three_assets_exist_within_100mib_and_sha256_verified() -> None:
-    """Verify .exe, .zip, and SHA256SUMS.txt exist, <= 100 MiB, and pass checksums."""
-    assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
-    assert RELEASE_ZIP.is_file(), f"Missing portable ZIP: {RELEASE_ZIP}"
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows installer package check")
+def test_windows_installer_and_sha256_verified() -> None:
+    """Verify EdiTool-windows-x64-setup.exe and SHA256SUMS.txt exist, fit size bounds, and match SHA-256."""
+    assert RELEASE_INSTALLER.is_file(), f"Missing Windows installer: {RELEASE_INSTALLER}"
     assert SHA256_FILE.is_file(), f"Missing SHA256SUMS.txt: {SHA256_FILE}"
 
-    for asset in (RELEASE_EXE, RELEASE_ZIP):
-        sz = asset.stat().st_size
-        mib = sz / (1024.0 * 1024.0)
-        assert sz >= MIN_RELEASE_ASSET_BYTES, (
-            f"Release asset suspiciously small ({mib:.2f} MiB): {asset}"
-        )
-        assert sz <= MAX_RELEASE_ASSET_BYTES, (
-            f"Release asset exceeded sanity bound: {mib:.2f} MiB "
-            f"({sz:,} bytes > {MAX_RELEASE_ASSET_BYTES:,} bytes)"
-        )
+    sz = RELEASE_INSTALLER.stat().st_size
+    mib = sz / (1024.0 * 1024.0)
+    assert sz >= MIN_RELEASE_ASSET_BYTES, (
+        f"Windows installer suspiciously small ({mib:.2f} MiB): {RELEASE_INSTALLER}"
+    )
+    assert sz <= MAX_RELEASE_ASSET_BYTES, (
+        f"Windows installer exceeded sanity bound: {mib:.2f} MiB "
+        f"({sz:,} bytes > {MAX_RELEASE_ASSET_BYTES:,} bytes)"
+    )
 
     sha_raw = SHA256_FILE.read_bytes()
     assert not sha_raw.startswith(b"\xef\xbb\xbf"), "SHA256SUMS.txt must NOT contain UTF-8 BOM"
     sha_lines = sha_raw.decode("utf-8").strip().splitlines()
 
-    exe_hash = hashlib.sha256(RELEASE_EXE.read_bytes()).hexdigest().lower()
-    zip_hash = hashlib.sha256(RELEASE_ZIP.read_bytes()).hexdigest().lower()
-    assert any(exe_hash in ln and "EdiTool-windows-x64.exe" in ln for ln in sha_lines), (
-        f"SHA256SUMS.txt missing exact hash for EdiTool-windows-x64.exe ({exe_hash}):\n{sha_lines}"
-    )
-    assert any(zip_hash in ln and "EdiTool-windows-x64.zip" in ln for ln in sha_lines), (
-        f"SHA256SUMS.txt missing exact hash for EdiTool-windows-x64.zip ({zip_hash}):\n{sha_lines}"
+    setup_hash = hashlib.sha256(RELEASE_INSTALLER.read_bytes()).hexdigest().lower()
+    assert any(setup_hash in ln and "EdiTool-windows-x64-setup.exe" in ln for ln in sha_lines), (
+        f"SHA256SUMS.txt missing exact hash for EdiTool-windows-x64-setup.exe ({setup_hash}):\n{sha_lines}"
     )
 
-    with zipfile.ZipFile(RELEASE_ZIP, "r") as zf:
-        assert zf.testzip() is None
-        names = {info.filename for info in zf.infolist() if not info.is_dir()}
-        assert "EdiTool.exe" in names, f"EdiTool.exe missing from {RELEASE_ZIP}: {names}"
-        assert "便携模式说明.txt" in names, f"便携模式说明.txt missing from {RELEASE_ZIP}: {names}"
-        note_text = zf.read("便携模式说明.txt").decode("utf-8")
-        assert "portable.flag" in note_text and "EdiTool_Data" in note_text
-        zipped_exe_hash = hashlib.sha256(zf.read("EdiTool.exe")).hexdigest().lower()
-        assert zipped_exe_hash == exe_hash
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows onedir PE & bundle check")
+def test_windows_onedir_pe_version_info_icon_and_contents() -> None:
+    """Verify onedir EdiTool.exe PE VSVersionInfo, RT_GROUP_ICON, and _internal/ compliance."""
+    from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PE resource check")
-def test_single_file_pe_version_info_and_embedded_icon() -> None:
-    """Verify PE VSVersionInfo contains 2.0.0 / 2.0.0.0 / EdiTool and RT_GROUP_ICON is embedded."""
-    assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
+    assert WINDOWS_EXE.is_file(), f"Missing onedir EXE: {WINDOWS_EXE}"
 
     class _VS_FIXEDFILEINFO(ctypes.Structure):
         _fields_ = [
@@ -448,10 +419,10 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     ver_dll.VerQueryValueW.restype = wintypes.BOOL
 
     dummy = wintypes.DWORD(0)
-    vsize = ver_dll.GetFileVersionInfoSizeW(str(RELEASE_EXE), ctypes.byref(dummy))
-    assert vsize > 0, f"No PE VSVersionInfo found on {RELEASE_EXE}"
+    vsize = ver_dll.GetFileVersionInfoSizeW(str(WINDOWS_EXE), ctypes.byref(dummy))
+    assert vsize > 0, f"No PE VSVersionInfo found on {WINDOWS_EXE}"
     buf = ctypes.create_string_buffer(vsize)
-    assert ver_dll.GetFileVersionInfoW(str(RELEASE_EXE), 0, vsize, buf)
+    assert ver_dll.GetFileVersionInfoW(str(WINDOWS_EXE), 0, vsize, buf)
 
     ptr = ctypes.c_void_p()
     ulen = wintypes.UINT(0)
@@ -469,7 +440,7 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     utf16_text = buf.raw.decode("utf-16le", errors="ignore")
     assert "EdiTool" in utf16_text
     assert EXPECTED_VERSION in utf16_text
-    assert "3.2.1.0" in utf16_text
+    assert f"{EXPECTED_VERSION}.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
@@ -496,8 +467,8 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
     ]
     kernel32.EnumResourceNamesW.restype = wintypes.BOOL
 
-    h_mod = kernel32.LoadLibraryExW(str(RELEASE_EXE), None, LOAD_LIBRARY_AS_DATAFILE)
-    assert h_mod, "LoadLibraryExW failed on EdiTool-windows-x64.exe"
+    h_mod = kernel32.LoadLibraryExW(str(WINDOWS_EXE), None, LOAD_LIBRARY_AS_DATAFILE)
+    assert h_mod, f"LoadLibraryExW failed on {WINDOWS_EXE}"
     icon_groups: list[int] = []
 
     @ENUMRESNAMEPROCW
@@ -509,50 +480,45 @@ def test_single_file_pe_version_info_and_embedded_icon() -> None:
         kernel32.EnumResourceNamesW(h_mod, ctypes.c_void_p(RT_GROUP_ICON), _on_res, 0)
     finally:
         kernel32.FreeLibrary(h_mod)
-    assert len(icon_groups) >= 1, "No RT_GROUP_ICON resource embedded in EdiTool-windows-x64.exe"
+    assert len(icon_groups) >= 1, f"No RT_GROUP_ICON resource embedded in {WINDOWS_EXE}"
 
+    # Inspect onedir _internal tree & PYZ TOC
+    all_files = [p for p in WINDOWS_ONEDIR.rglob("*") if p.is_file()]
+    rel_lower = [p.relative_to(WINDOWS_ONEDIR).as_posix().lower() for p in all_files]
+    basenames_lower = [p.name.lower() for p in all_files]
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
-def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> None:
-    """Inspect PyInstaller CArchive + embedded PYZ TOC in <50ms."""
-    from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
-
-    assert RELEASE_EXE.is_file(), f"Missing single-file EXE: {RELEASE_EXE}"
-    pkg = CArchiveReader(str(RELEASE_EXE))
-    toc_names = list(pkg.toc.keys())
-    toc_lower = [n.replace("\\", "/").lower() for n in toc_names]
-    basenames_lower = [Path(n).name.lower() for n in toc_names]
-
-    assert "pdfium.dll" in basenames_lower, "pdfium.dll missing from CArchive!"
+    assert "pdfium.dll" in basenames_lower, "pdfium.dll missing from onedir bundle!"
     winrt_bins = [
-        n for n in toc_lower if "winrt" in n and Path(n).suffix.lower() in (".pyd", ".dll")
+        n for n in rel_lower if "winrt" in n and Path(n).suffix.lower() in (".pyd", ".dll")
     ]
-    assert winrt_bins, "WinRT OCR binary extensions (.pyd/.dll) missing from CArchive!"
-
+    assert winrt_bins, "WinRT OCR binary extensions (.pyd/.dll) missing from onedir bundle!"
+    for req_ov in ("openvino.dll", "openvino_intel_cpu_plugin.dll", "openvino_onnx_frontend.dll"):
+        assert req_ov in basenames_lower, f"Required OpenVINO CPU runtime {req_ov} missing from onedir!"
     for req_onnx in REQUIRED_ONNX_MODELS:
-        assert req_onnx in basenames_lower, (
-            f"Required bundled offline OCR model {req_onnx} missing from CArchive!"
-        )
+        assert req_onnx in basenames_lower, f"Required OCR model {req_onnx} missing from onedir!"
     for req_qt in ("qwindows.dll", "qoffscreen.dll", "qmodernwindowsstyle.dll", "qtbase_zh_cn.qm", "qico.dll"):
-        assert req_qt in basenames_lower, f"Required Qt asset {req_qt} missing from CArchive!"
-    assert any("unigb" in n for n in basenames_lower), "Chinese CMap (UniGB) missing from CArchive!"
+        assert req_qt in basenames_lower, f"Required Qt asset {req_qt} missing from onedir!"
+    assert any("unigb" in n for n in basenames_lower), "Chinese CMap (UniGB) missing from onedir!"
 
     violations: list[str] = []
-    for member in toc_names:
-        norm = member.replace("\\", "/").lower()
-        base = Path(member).name.lower()
-        if norm.startswith(("pdf2docx/", "fonttools/", "cryptography/", "cffi/")) or ".dist-info/" in norm:
-            violations.append(member)
+    for rel in rel_lower:
+        base = Path(rel).name
+        if any(seg in rel for seg in ("/pdf2docx/", "/fonttools/", "/cryptography/", "/cffi/", ".dist-info/")):
+            violations.append(rel)
             continue
-        if "/pdfminer/cmap/" in norm and base.startswith(("unijis", "uniks", "to-unicode-adobe-japan", "to-unicode-adobe-korea")):
-            violations.append(member)
+        if rel.endswith(".lib") and "openvino" in rel:
+            violations.append(rel)
             continue
-        for pat in FORBIDDEN_CARCHIVE_PATTERNS:
+        if "/pdfminer/cmap/" in rel and base.startswith(("unijis", "uniks", "to-unicode-adobe-japan", "to-unicode-adobe-korea")):
+            violations.append(rel)
+            continue
+        for pat in FORBIDDEN_BUNDLE_PATTERNS:
             if fnmatch.fnmatch(base, pat):
-                violations.append(member)
+                violations.append(rel)
                 break
 
-    for pyz_name in [n for n in toc_names if n.lower().endswith(".pyz") or n == "PYZ.pyz"]:
+    pkg = CArchiveReader(str(WINDOWS_EXE))
+    for pyz_name in [n for n in pkg.toc.keys() if n.lower().endswith(".pyz") or n == "PYZ.pyz"]:
         pyz_reader = pkg.open_embedded_archive(pyz_name)
         if isinstance(pyz_reader, ZlibArchiveReader):
             for mod_name in pyz_reader.toc.keys():
@@ -561,166 +527,181 @@ def test_single_file_carchive_includes_required_and_excludes_cv2_pdf2docx() -> N
                 ):
                     violations.append(f"PYZ:{mod_name}")
 
-    assert not violations, f"Forbidden bloat found in single-file CArchive/PYZ: {violations}"
+    assert not violations, f"Forbidden bloat found in Windows onedir bundle: {violations}"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
-def test_isolated_onefile_version_and_smoke_test_zero_mei_leak(
-    isolated_onefile_exe: tuple[Path, Path],
-    tmp_path: Path,
-) -> None:
-    """Run isolated EdiTool.exe --version and --smoke-test and verify zero %TEMP%\\_MEI* leak."""
-    exe_dir, exe_path = isolated_onefile_exe
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows installer E2E check")
+def test_windows_silent_install_run_convert_and_uninstall(tmp_path: Path) -> None:
+    """Silently install EdiTool-windows-x64-setup.exe, verify fast cold start (--version),
+    --check-engine, --smoke-test, flowing/exact convert T01, zero _MEI* leak, and clean uninstall."""
+    assert RELEASE_INSTALLER.is_file(), f"Missing Windows installer: {RELEASE_INSTALLER}"
 
-    # 1. --version check
-    ver_appdata = tmp_path / "ver_appdata"
-    ver_temp = tmp_path / "ver_temp"
-    ver_appdata.mkdir(parents=True, exist_ok=True)
-    sys_mei_before = _snapshot_system_mei_dirs()
-
-    ver_proc = subprocess.run(
-        [str(exe_path), "--version"],
-        cwd=str(tmp_path),
-        env=_scrubbed_onefile_env(ver_appdata, ver_temp, headless=False),
+    install_dir = tmp_path / "installed_editool"
+    inst_proc = subprocess.run(
+        [
+            str(RELEASE_INSTALLER),
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CURRENTUSER",
+            f"/DIR={install_dir}",
+            "/TASKS=",
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=25.0,
+        timeout=120.0,
     )
-    assert ver_proc.returncode == 0, f"--version failed: {ver_proc.stderr}"
-    assert f"EdiTool {EXPECTED_VERSION}" in ver_proc.stdout, (
-        f"Unexpected --version stdout: {ver_proc.stdout!r}"
+    assert inst_proc.returncode == 0, (
+        f"Silent install failed (code={inst_proc.returncode}):\n"
+        f"STDOUT:\n{inst_proc.stdout}\nSTDERR:\n{inst_proc.stderr}"
     )
-    _assert_zero_mei_leak(ver_temp, sys_mei_before, "--version")
 
-    # 2. --smoke-test check
-    app_data = tmp_path / "onefile_smoke_appdata"
-    smoke_temp = tmp_path / "onefile_smoke_temp"
-    app_data.mkdir(parents=True, exist_ok=True)
-    env = _scrubbed_onefile_env(app_data, smoke_temp, headless=True)
-    sys_mei_before = _snapshot_system_mei_dirs()
+    exe_path = install_dir / "EdiTool.exe"
+    uninstaller_path = install_dir / "unins000.exe"
+    assert exe_path.is_file(), f"Installed EdiTool.exe missing: {exe_path}"
+    assert (install_dir / "_internal").is_dir(), f"Installed _internal missing in {install_dir}"
+    assert uninstaller_path.is_file(), f"Uninstaller missing: {uninstaller_path}"
 
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        [str(exe_path), "--smoke-test"],
-        cwd=str(tmp_path),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    pid = int(proc.pid)
     try:
+        # 1. --version cold start (< 2.5s) & zero _MEI*
+        ver_appdata = tmp_path / "ver_appdata"
+        ver_temp = tmp_path / "ver_temp"
+        ver_appdata.mkdir(parents=True, exist_ok=True)
+        sys_mei_before = _snapshot_system_mei_dirs()
+
+        t_ver0 = time.perf_counter()
+        ver_proc = subprocess.run(
+            [str(exe_path), "--version"],
+            cwd=str(tmp_path),
+            env=_scrubbed_env(ver_appdata, ver_temp, headless=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+        )
+        ver_elapsed = time.perf_counter() - t_ver0
+        assert ver_proc.returncode == 0, f"--version failed: {ver_proc.stderr}"
+        assert f"EdiTool {EXPECTED_VERSION}" in ver_proc.stdout, (
+            f"Unexpected --version stdout: {ver_proc.stdout!r}"
+        )
+        assert ver_elapsed < 2.5, f"Onedir cold start --version too slow: {ver_elapsed:.2f}s"
+        _assert_zero_mei_leak(ver_temp, sys_mei_before, "--version")
+
+        # 2. --check-engine
+        chk_proc = subprocess.run(
+            [str(exe_path), "--check-engine"],
+            cwd=str(tmp_path),
+            env=_scrubbed_env(ver_appdata, ver_temp, headless=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+        )
+        assert chk_proc.returncode == 0, f"--check-engine failed: {chk_proc.stderr}"
+        _assert_zero_mei_leak(ver_temp, sys_mei_before, "--check-engine")
+
+        # 3. --smoke-test
+        smoke_appdata = tmp_path / "smoke_appdata"
+        smoke_temp = tmp_path / "smoke_temp"
+        smoke_appdata.mkdir(parents=True, exist_ok=True)
+        sys_mei_before = _snapshot_system_mei_dirs()
+
+        proc = subprocess.Popen(
+            [str(exe_path), "--smoke-test"],
+            cwd=str(tmp_path),
+            env=_scrubbed_env(smoke_appdata, smoke_temp, headless=True),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        pid = int(proc.pid)
         stdout, stderr = proc.communicate(timeout=30.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate(timeout=5.0)
-        pytest.fail(
-            f"Single-file EdiTool.exe --smoke-test timed out.\n"
+        assert proc.returncode == 0, (
+            f"Installed EdiTool.exe --smoke-test failed (code={proc.returncode})\n"
             f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
-    elapsed = time.perf_counter() - t0
+        assert "Traceback (most recent call last)" not in stderr, f"Traceback:\n{stderr}"
+        crash_log = smoke_appdata / "crash.log"
+        assert not (crash_log.exists() and crash_log.read_text(encoding="utf-8", errors="replace").strip())
+        survivors = wait_for_no_children(pid)
+        assert not survivors, f"Zombie children survived --smoke-test: {survivors}"
+        _assert_zero_mei_leak(smoke_temp, sys_mei_before, "--smoke-test")
+        for forbidden_runtime_file in ("config.json", "history.db", "crash.log", "worker.log"):
+            assert not (install_dir / forbidden_runtime_file).exists(), (
+                f"Installed app polluted its own directory with {forbidden_runtime_file}"
+            )
 
-    assert proc.returncode == 0, (
-        f"Single-file EdiTool.exe --smoke-test failed (code={proc.returncode}, {elapsed:.2f}s)\n"
-        f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-    )
-    assert "Traceback (most recent call last)" not in stderr, (
-        f"Uncaught traceback in single-file --smoke-test:\n{stderr}"
-    )
-    crash_log = app_data / "crash.log"
-    assert not (crash_log.exists() and crash_log.read_text(encoding="utf-8", errors="replace").strip()), (
-        f"Single-file --smoke-test wrote crash.log: {crash_log}"
-    )
+        # 4. convert T01 (flowing & exact)
+        t01_pdf, anchors = _resolve_t01_pdf(tmp_path)
+        assert t01_pdf.is_file(), f"T01 test PDF not found: {t01_pdf}"
 
-    survivors = wait_for_no_children(pid)
-    assert not survivors, f"Zombie children survived single-file --smoke-test: {survivors}"
-    _assert_zero_mei_leak(smoke_temp, sys_mei_before, "--smoke-test")
+        for mode in ("flowing", "exact"):
+            out_dir = tmp_path / f"inst_out_{mode}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            report_json = tmp_path / f"inst_report_{mode}.json"
+            app_data = tmp_path / f"inst_cli_appdata_{mode}"
+            conv_temp = tmp_path / f"inst_cli_temp_{mode}"
+            app_data.mkdir(parents=True, exist_ok=True)
+            sys_mei_before = _snapshot_system_mei_dirs()
 
-    for forbidden_runtime_file in ("config.json", "history.db", "crash.log", "worker.log"):
-        assert not (exe_dir / forbidden_runtime_file).exists(), (
-            f"Single-file app polluted its own directory with {forbidden_runtime_file}"
-        )
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows single-file package check")
-@pytest.mark.parametrize("mode", ["flowing", "exact"])
-def test_isolated_onefile_cli_convert_t01_chinese_docx_zero_mei_leak(
-    isolated_onefile_exe: tuple[Path, Path],
-    tmp_path: Path,
-    mode: str,
-) -> None:
-    """Run isolated single-file EdiTool.exe convert (--mode flowing/exact) and verify
-    both output .docx OPC/CJK fidelity AND zero %TEMP%\\_MEI* residue after worker reuse."""
-    _exe_dir, exe_path = isolated_onefile_exe
-
-    t01_pdf, anchors = _resolve_t01_pdf(tmp_path)
-    assert t01_pdf.is_file(), f"T01 test PDF not found: {t01_pdf}"
-
-    out_dir = tmp_path / f"onefile_out_{mode}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    report_json = tmp_path / f"onefile_report_{mode}.json"
-    app_data = tmp_path / f"onefile_cli_appdata_{mode}"
-    conv_temp = tmp_path / f"onefile_cli_temp_{mode}"
-    app_data.mkdir(parents=True, exist_ok=True)
-
-    env = _scrubbed_onefile_env(app_data, conv_temp, headless=False)
-    sys_mei_before = _snapshot_system_mei_dirs()
-
-    cmd = [
-        str(exe_path),
-        "convert",
-        str(t01_pdf),
-        "-o",
-        str(out_dir),
-        "--mode",
-        mode,
-        "--json-report",
-        str(report_json),
-    ]
-
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(tmp_path),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    pid = int(proc.pid)
-    try:
-        stdout, stderr = proc.communicate(timeout=90.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate(timeout=5.0)
-        pytest.fail(
-            f"Single-file EdiTool.exe convert ({mode}) timed out.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-        )
-
-    assert proc.returncode == 0, (
-        f"Single-file EdiTool.exe convert ({mode}) failed (code={proc.returncode})\n"
-        f"CMD: {cmd}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-    )
-    assert "Traceback (most recent call last)" not in stderr, (
-        f"Uncaught traceback in single-file convert ({mode}):\n{stderr}"
-    )
-
-    survivors = wait_for_no_children(pid)
-    assert not survivors, f"Zombie children survived single-file convert ({mode}): {survivors}"
-    _assert_zero_mei_leak(conv_temp, sys_mei_before, f"convert --mode {mode}")
-
-    _verify_converted_docx_output(
-        out_dir=out_dir,
-        report_json=report_json,
-        t01_pdf=t01_pdf,
-        anchors=anchors,
-        mode=mode,
-    )
+            c_proc = subprocess.Popen(
+                [
+                    str(exe_path),
+                    "convert",
+                    str(t01_pdf),
+                    "-o",
+                    str(out_dir),
+                    "--mode",
+                    mode,
+                    "--json-report",
+                    str(report_json),
+                ],
+                cwd=str(tmp_path),
+                env=_scrubbed_env(app_data, conv_temp, headless=False),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            c_pid = int(c_proc.pid)
+            c_out, c_err = c_proc.communicate(timeout=90.0)
+            assert c_proc.returncode == 0, (
+                f"Installed convert ({mode}) failed (code={c_proc.returncode})\n"
+                f"STDOUT:\n{c_out}\nSTDERR:\n{c_err}"
+            )
+            assert "Traceback (most recent call last)" not in c_err, f"Traceback:\n{c_err}"
+            c_surv = wait_for_no_children(c_pid)
+            assert not c_surv, f"Zombie children survived convert ({mode}): {c_surv}"
+            _assert_zero_mei_leak(conv_temp, sys_mei_before, f"convert --mode {mode}")
+            _verify_converted_docx_output(
+                out_dir=out_dir,
+                report_json=report_json,
+                t01_pdf=t01_pdf,
+                anchors=anchors,
+                mode=mode,
+            )
+    finally:
+        if uninstaller_path.is_file():
+            uninst_proc = subprocess.run(
+                [str(uninstaller_path), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60.0,
+            )
+            assert uninst_proc.returncode == 0, f"Silent uninstall failed: {uninst_proc.stderr}"
+            deadline = time.monotonic() + 5.0
+            while exe_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert not exe_path.exists(), f"EdiTool.exe remained after uninstall: {exe_path}"
 
 
 def _verify_converted_docx_output(
@@ -883,7 +864,7 @@ def test_macos_isolated_app_version_and_smoke_test(
     ver_proc = subprocess.run(
         [str(exec_path), "--version"],
         cwd=str(tmp_path),
-        env=_scrubbed_onefile_env(ver_appdata, ver_temp, headless=False),
+        env=_scrubbed_env(ver_appdata, ver_temp, headless=False),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -901,7 +882,7 @@ def test_macos_isolated_app_version_and_smoke_test(
     proc = subprocess.Popen(
         [str(exec_path), "--smoke-test"],
         cwd=str(tmp_path),
-        env=_scrubbed_onefile_env(smoke_appdata, smoke_temp, headless=True),
+        env=_scrubbed_env(smoke_appdata, smoke_temp, headless=True),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -952,7 +933,7 @@ def test_macos_isolated_app_cli_convert_t01_chinese_docx(
             str(report_json),
         ],
         cwd=str(tmp_path),
-        env=_scrubbed_onefile_env(app_data, conv_temp, headless=False),
+        env=_scrubbed_env(app_data, conv_temp, headless=False),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

@@ -1,14 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller cross-platform specification for EdiTool v3.0 (Windows --onefile & macOS .app).
+"""PyInstaller cross-platform specification for EdiTool v4.0 (Windows --onedir & macOS .app).
 
 Guarantees:
-- Windows: Single-file executable ``dist/EdiTool.exe`` (``exclude_binaries=False``, ``console=False``,
-  ``disable_windowed_traceback=True``, ``upx=False``) with embedded 7-size ``.ico``,
-  Windows PE ``VSVersionInfo``, and bundled offline neural OCR ONNX models.
-- macOS: Signed ``dist/EdiTool.app`` bundle (``arm64`` / ``x64``, ``LSMinimumSystemVersion=14.0``,
+- Windows: One-directory distribution ``dist/EdiTool/EdiTool.exe`` + ``_internal/``
+  (``exclude_binaries=True``, ``console=False``, ``disable_windowed_traceback=True``,
+  ``upx=False``) with embedded 7-size ``.ico``, Windows PE ``VSVersionInfo``, and
+  bundled offline neural OCR ONNX models.
+- macOS: Signed ``dist/EdiTool.app`` bundle (``arm64``, ``LSMinimumSystemVersion=14.0``,
   ``.icns``, ``CFBundleDocumentTypes`` for ``.pdf``) with bundled offline neural OCR ONNX models.
 - Explicitly collects ``pypdfium2_raw``, bundled PP-OCRv6 + PP-LCNet ``.onnx`` weights,
-  ``cv2``, ``shapely``, ``onnxruntime`` (or ``openvino`` on Python 3.15+), platform OCR bindings
+  ``cv2``, ``shapely``, ``openvino`` (Windows) / ``onnxruntime`` (macOS), platform OCR bindings
   (Windows ``winrt`` / macOS ``Vision``), ``python-docx`` template, and Chinese/Unicode CMaps.
 """
 
@@ -106,21 +107,10 @@ hidden_imports += [
 ]
 
 _HAS_ORT = False
-try:
-    import onnxruntime as _ort_pkg  # noqa: F401
+_HAS_OV = False
 
-    _HAS_ORT = True
-    collected_binaries += collect_dynamic_libs("onnxruntime")
-    collected_datas += collect_data_files("onnxruntime")
-    hidden_imports += [
-        m
-        for m in collect_submodules("onnxruntime")
-        if not m.startswith(("onnxruntime.tools", "onnxruntime.transformers", "onnxruntime.quantization"))
-    ]
-except ImportError:
-    pass
 
-if not _HAS_ORT:
+def _collect_openvino_cpu() -> bool:
     try:
         import openvino as _ov_pkg
 
@@ -135,9 +125,11 @@ if not _HAS_ORT:
             if not _ov_lib.is_file():
                 continue
             _lname = _ov_lib.name.lower()
-            if _lname in _ov_keep_dlls or _lname.startswith("tbb") or _lname.endswith(".xml"):
+            if _lname.endswith(".dll") and (_lname in _ov_keep_dlls or _lname.startswith("tbb")):
                 collected_binaries.append((str(_ov_lib), "openvino/libs"))
-        hidden_imports += [
+            elif _lname.endswith(".xml"):
+                collected_datas.append((str(_ov_lib), "openvino/libs"))
+        hidden_imports.extend(
             m
             for m in collect_submodules("openvino")
             if not m.startswith(
@@ -149,9 +141,39 @@ if not _HAS_ORT:
                     "openvino.frontend.jax",
                 )
             )
-        ]
-    except ImportError as exc:
-        raise RuntimeError("Neither onnxruntime nor openvino is installed for neural OCR!") from exc
+        )
+        return True
+    except ImportError:
+        return False
+
+
+def _collect_onnxruntime() -> bool:
+    try:
+        import onnxruntime as _ort_pkg  # noqa: F401
+
+        collected_binaries.extend(collect_dynamic_libs("onnxruntime"))
+        collected_datas.extend(collect_data_files("onnxruntime"))
+        hidden_imports.extend(
+            m
+            for m in collect_submodules("onnxruntime")
+            if not m.startswith(("onnxruntime.tools", "onnxruntime.transformers", "onnxruntime.quantization"))
+        )
+        return True
+    except ImportError:
+        return False
+
+
+if IS_WIN:
+    _HAS_OV = _collect_openvino_cpu()
+    if not _HAS_OV:
+        _HAS_ORT = _collect_onnxruntime()
+else:
+    _HAS_ORT = _collect_onnxruntime()
+    if not _HAS_ORT:
+        _HAS_OV = _collect_openvino_cpu()
+
+if not _HAS_OV and not _HAS_ORT:
+    raise RuntimeError("Neither openvino nor onnxruntime is installed for neural OCR!")
 
 # 4. Platform-specific system OCR runtime (secondary local option)
 if IS_WIN:
@@ -394,7 +416,9 @@ EXCLUDED_MODULES = [
     "PySide6.QtLabsStyleKit",
     "PySide6.QtLottie",
 ]
-if _HAS_ORT:
+if _HAS_OV and not _HAS_ORT:
+    EXCLUDED_MODULES.append("onnxruntime")
+elif _HAS_ORT and not _HAS_OV:
     EXCLUDED_MODULES.append("openvino")
 if not IS_MACOS:
     EXCLUDED_MODULES.extend(
@@ -409,11 +433,18 @@ STRIP_BINARY_TOKENS = (
     "opencv_videoio_ffmpeg",
     "openvino_intel_npu",
     "openvino_intel_gpu",
+    "openvino_auto",
+    "openvino_hetero",
+    "openvino_ir_frontend",
     "openvino_pytorch_frontend",
     "openvino_tensorflow",
     "openvino_paddle_frontend",
     "openvino_jax_frontend",
     "openvino_gguf_frontend",
+    "py_jax_frontend",
+    "py_paddle_frontend",
+    "py_pytorch_frontend",
+    "py_tensorflow_frontend",
     "_rust.",
     "_cffi_backend",
     "_imagingft",
@@ -503,6 +534,9 @@ def _should_strip(dest_name: str, src_path: str) -> bool:
     src_base = Path(src_path).name.lower() if src_path else ""
 
     if ("/lxml/" in norm_dest) and base.startswith("objectify."):
+        return True
+
+    if "/openvino/" in norm_dest and (base.endswith(".lib") or base == "cache.json"):
         return True
 
     if norm_dest.startswith("/shiboken6/") and base.startswith(("vcruntime140", "msvcp140")):
@@ -606,6 +640,12 @@ if IS_WIN:
     assert "qwindows.dll" in _bin_names and "qoffscreen.dll" in _bin_names, (
         "Build error: Required Qt platform plugins (qwindows.dll / qoffscreen.dll) missing!"
     )
+    if _HAS_OV:
+        for _ov_req in ("openvino.dll", "openvino_intel_cpu_plugin.dll", "openvino_onnx_frontend.dll"):
+            assert _ov_req in _bin_names, f"Build error: Required OpenVINO DLL {_ov_req} missing!"
+        assert not any(
+            "openvino_intel_gpu" in n or "openvino_intel_npu" in n for n in _bin_names
+        ), "Build error: OpenVINO GPU/NPU plugin leaked into Windows bundle!"
 elif IS_MACOS:
     assert "libqcocoa.dylib" in _bin_names and "libqoffscreen.dylib" in _bin_names, (
         "Build error: Required Qt platform plugins (libqcocoa.dylib / libqoffscreen.dylib) missing!"
@@ -686,17 +726,13 @@ else:
     exe = EXE(
         pyz,
         a.scripts,
-        a.binaries,
-        a.datas,
         [],
-        exclude_binaries=False,
+        exclude_binaries=True,
         name="EdiTool",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
         upx=False,
-        upx_exclude=[],
-        runtime_tmpdir=None,
         console=False,
         disable_windowed_traceback=True,
         argv_emulation=False,
@@ -705,4 +741,13 @@ else:
         entitlements_file=None,
         icon=str(ICON_PATH),
         version=str(VERSION_INFO_PATH),
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="EdiTool",
     )

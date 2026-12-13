@@ -16,6 +16,10 @@ from __future__ import annotations
 from collections import deque
 from typing import Any, Sequence
 
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - optional pure-Pillow fallback
+    cv2 = None  # type: ignore[assignment]
 import numpy as np
 from PIL import Image
 
@@ -64,7 +68,9 @@ def _to_gray_ndarray(img_or_arr: Any) -> np.ndarray | None:
     if arr.ndim == 2:
         return np.clip(arr, 0, 255).astype(np.uint8)
     if arr.ndim == 3 and arr.shape[2] >= 3:
-        rgb = np.clip(arr[:, :, :3], 0, 255).astype(np.uint8)
+        rgb = np.ascontiguousarray(np.clip(arr[:, :, :3], 0, 255), dtype=np.uint8)
+        if cv2 is not None:
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         return np.asarray(Image.fromarray(rgb, mode="RGB").convert("L"), dtype=np.uint8)
     return None
 

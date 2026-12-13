@@ -1,9 +1,8 @@
 """Versioned JSON configuration persistence for EdiTool.
 
-Stores user preferences under ``%LOCALAPPDATA%\\EdiTool\\config.json`` (or
-``EdiTool_Data\\config.json`` when ``portable.flag`` is active) with atomic
+Stores user preferences under ``%LOCALAPPDATA%\\EdiTool\\config.json`` with atomic
 writes, resilient fallback on corruption, and test-injectable path override.
-Enforces conservative concurrency (default ``max_workers=1``, upper bound ``2``).
+Enforces bounded concurrency (default ``max_workers=1``, upper bound ``4``).
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ from inkflow_pdf.core.models import (
 
 CONFIG_SCHEMA_VERSION = 1
 MIN_WORKERS = 1
-MAX_WORKERS = 2
+MAX_WORKERS = 4
 VALID_THEMES = ("system", "light", "dark")
 VALID_AFTER_CONVERT_ACTIONS = ("none", "open_word_single", "open_dir")
 

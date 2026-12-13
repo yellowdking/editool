@@ -4,8 +4,7 @@ Key guarantees:
 - User data lives strictly under the platform app-data directory
   (``%LOCALAPPDATA%\\EdiTool\\`` on Windows,
   ``~/Library/Application Support/EdiTool/`` on macOS, overridable via
-  ``EDITOOL_DATA_DIR`` or ``INKFLOW_DATA_DIR`` for tests), supporting
-  portable read-only installs.
+  ``EDITOOL_DATA_DIR`` or ``INKFLOW_DATA_DIR`` for tests).
 - Atomic output writes go through sibling ``~inkflow_<uuid>.tmp`` files with
   3-retry backoff ``os.replace`` and friendly ``ERR_FILE_LOCKED`` / ``ERR_DISK_FULL``
   exceptions (including macOS Office lock-file & ``libSystem`` handle checks).
@@ -39,8 +38,6 @@ from typing import Iterator, Sequence
 from inkflow_pdf.core.models import ConflictPolicy, ErrorCode
 
 APP_DIR_NAME = "EdiTool"
-PORTABLE_FLAG_NAME = "portable.flag"
-PORTABLE_DATA_DIR_NAME = "EdiTool_Data"
 IPC_INBOX_DIR_NAME = "ipc_inbox"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\EdiTool_SingleInstance_Mutex"
 _INVALID_WIN_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -69,7 +66,7 @@ class DiskFullError(OSError):
 
 
 # ---------------------------------------------------------------------------
-# Executable root, portable.flag mode, user data directory & IPC inbox
+# Executable root, user data directory & IPC inbox
 # ---------------------------------------------------------------------------
 
 
@@ -84,25 +81,6 @@ def get_exe_dir() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def get_portable_base_dir() -> Path:
-    """Return the directory where ``portable.flag`` and ``EdiTool_Data`` live.
-
-    On frozen macOS ``*.app/Contents/MacOS/<bin>`` bundles, resolves to the
-    sibling directory containing the ``.app`` bundle (``exe_path.parents[3]``).
-    Otherwise delegates to :func:`get_exe_dir`.
-    """
-    if sys.platform == "darwin" and getattr(sys, "frozen", False):
-        exe_path = Path(sys.executable).resolve()
-        if (
-            len(exe_path.parents) >= 4
-            and exe_path.parent.name == "MacOS"
-            and exe_path.parents[1].name == "Contents"
-            and exe_path.parents[2].name.endswith(".app")
-        ):
-            return exe_path.parents[3]
-    return get_exe_dir()
-
-
 def _get_standard_local_data_dir() -> Path:
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
@@ -114,202 +92,22 @@ def _get_standard_local_data_dir() -> Path:
     return Path.home() / ".local" / "share" / APP_DIR_NAME
 
 
-def _is_restricted_darwin_portable_path(base_dir: Path) -> bool:
-    """Return True if ``base_dir`` is inside a restricted/read-only macOS location."""
-    user_apps = Path.home() / "Applications"
-    candidates = [base_dir]
-    try:
-        candidates.append(base_dir.resolve())
-    except OSError:
-        pass
-    user_apps_candidates = [user_apps]
-    try:
-        user_apps_candidates.append(user_apps.resolve())
-    except OSError:
-        pass
-
-    for cand in candidates:
-        posix = cand.as_posix()
-        if "AppTranslocation" in cand.parts or "/AppTranslocation/" in posix:
-            return True
-        if posix == "/Volumes" or posix.startswith("/Volumes/"):
-            return True
-        if posix == "/Applications" or posix.startswith("/Applications/"):
-            return True
-        for uapp in user_apps_candidates:
-            u_posix = uapp.as_posix().rstrip("/")
-            if (
-                cand == uapp
-                or uapp in cand.parents
-                or posix == u_posix
-                or posix.startswith(f"{u_posix}/")
-            ):
-                return True
-    return False
-
-
-def _probe_dir_writable(directory: Path) -> bool:
-    """Verify actual write permission inside ``directory`` via atomic temp file probe."""
-    try:
-        if not directory.is_dir():
-            return False
-        probe = directory / f"{_TEMP_PREFIX}wprobe_{uuid.uuid4().hex[:8]}{_TEMP_SUFFIX}"
-        with open(probe, "wb") as fh:
-            fh.write(b"1")
-        safe_remove(probe, retries=2, delay=0.02)
-        return True
-    except OSError:
-        return False
-
-
-def can_enable_portable_mode() -> bool:
-    """Return True if ``get_portable_base_dir()`` permits ``portable.flag`` & ``EdiTool_Data``."""
-    try:
-        base_dir = get_portable_base_dir()
-        if sys.platform == "darwin" and _is_restricted_darwin_portable_path(base_dir):
-            return False
-        if not _probe_dir_writable(base_dir):
-            return False
-        flag_path = base_dir / PORTABLE_FLAG_NAME
-        if flag_path.exists() and not flag_path.is_file():
-            return False
-        portable_dir = base_dir / PORTABLE_DATA_DIR_NAME
-        if portable_dir.exists():
-            return portable_dir.is_dir() and _probe_dir_writable(portable_dir)
-        return True
-    except OSError:
-        return False
-
-
-def is_portable_mode() -> bool:
-    """Return True when ``portable.flag`` exists beside the app and ``EdiTool_Data`` is writable."""
-    try:
-        base_dir = get_portable_base_dir()
-        flag_path = base_dir / PORTABLE_FLAG_NAME
-        if not flag_path.is_file():
-            return False
-        portable_dir = base_dir / PORTABLE_DATA_DIR_NAME
-        portable_dir.mkdir(parents=True, exist_ok=True)
-        return _probe_dir_writable(portable_dir)
-    except OSError:
-        return False
-
-
 def get_app_data_dir(override: str | Path | None = None) -> Path:
     """Return (and ensure) user data directory with strict priority:
 
     1. ``override`` explicit argument
     2. ``EDITOOL_DATA_DIR`` / ``INKFLOW_DATA_DIR`` environment variable (test isolation)
-    3. ``get_portable_base_dir() / "EdiTool_Data"`` when ``portable.flag`` exists and is writable
-    4. Standard platform local data directory (``%LOCALAPPDATA%\\EdiTool`` or
+    3. Standard platform local data directory (``%LOCALAPPDATA%\\EdiTool`` or
        ``~/Library/Application Support/EdiTool``)
     """
     if override is not None:
         base = Path(override)
     elif env_dir := (os.environ.get("EDITOOL_DATA_DIR") or os.environ.get("INKFLOW_DATA_DIR")):
         base = Path(env_dir)
-    elif is_portable_mode():
-        base = get_portable_base_dir() / PORTABLE_DATA_DIR_NAME
     else:
         base = _get_standard_local_data_dir()
     base.mkdir(parents=True, exist_ok=True)
     return base
-
-
-def set_portable_mode(
-    enabled: bool,
-    *,
-    current_config_path: str | Path | None = None,
-) -> tuple[bool, Path, str]:
-    """Enable or disable ``portable.flag`` mode with write-permission check and config migration.
-
-    Returns ``(ok, effective_data_dir, message_zh)``.
-    """
-    base_dir = get_portable_base_dir()
-    flag_path = base_dir / PORTABLE_FLAG_NAME
-    portable_dir = base_dir / PORTABLE_DATA_DIR_NAME
-
-    if enabled:
-        prev_dir = get_app_data_dir()
-        src_cfg = (
-            Path(current_config_path)
-            if current_config_path is not None
-            else (prev_dir / "config.json")
-        )
-        if not can_enable_portable_mode():
-            return (
-                False,
-                prev_dir,
-                "当前程序所在目录不可写（如位于只读磁盘或系统受保护目录），无法开启随身便携模式。",
-            )
-        try:
-            portable_dir.mkdir(parents=True, exist_ok=True)
-            if not _probe_dir_writable(portable_dir):
-                return (
-                    False,
-                    prev_dir,
-                    "便携数据目录 EdiTool_Data 不可写，已保持标准本地模式。",
-                )
-            tmp_flag = base_dir / f"{_TEMP_PREFIX}pflag_{uuid.uuid4().hex[:8]}{_TEMP_SUFFIX}"
-            try:
-                tmp_flag.write_text(
-                    "EdiTool portable mode enabled. Remove this file to use the standard local data directory.\n",
-                    encoding="utf-8",
-                )
-                os.replace(tmp_flag, flag_path)
-            except OSError:
-                safe_remove(tmp_flag)
-                raise
-
-            dst_cfg = portable_dir / "config.json"
-            if src_cfg.is_file() and not dst_cfg.exists():
-                try:
-                    if src_cfg.resolve() != dst_cfg.resolve():
-                        shutil.copy2(src_cfg, dst_cfg)
-                except OSError:
-                    pass
-            return (
-                True,
-                portable_dir,
-                f"已开启随身便携模式，配置与数据目录：{portable_dir}",
-            )
-        except OSError as exc:
-            safe_remove(flag_path)
-            return (
-                False,
-                prev_dir,
-                f"无法在当前目录开启便携模式（权限不足）：{exc}",
-            )
-
-    # Disable portable mode -> remove portable.flag and migrate config if target lacks one
-    portable_cfg = portable_dir / "config.json"
-    src_cfg = (
-        Path(current_config_path)
-        if (current_config_path is not None and Path(current_config_path).is_file())
-        else portable_cfg
-    )
-    if flag_path.exists():
-        if not safe_remove(flag_path) and flag_path.exists():
-            return (
-                False,
-                get_app_data_dir(),
-                "当前目录只读，无法移除 portable.flag 标识文件。",
-            )
-
-    target_dir = get_app_data_dir()
-    dst_cfg = target_dir / "config.json"
-    if src_cfg.is_file() and not dst_cfg.exists():
-        try:
-            if src_cfg.resolve() != dst_cfg.resolve():
-                dst_cfg.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_cfg, dst_cfg)
-        except OSError:
-            pass
-    return (
-        True,
-        target_dir,
-        f"已切回标准本地模式，数据目录：{target_dir}",
-    )
 
 
 def get_ipc_inbox_dir(app_data_dir: str | Path | None = None) -> Path:
@@ -1080,13 +878,10 @@ __all__ = [
     "DiskFullError",
     "FileLockedError",
     "IPC_INBOX_DIR_NAME",
-    "PORTABLE_DATA_DIR_NAME",
-    "PORTABLE_FLAG_NAME",
     "RollingFileWriter",
     "SINGLE_INSTANCE_MUTEX_NAME",
     "SingleInstanceLock",
     "atomic_replace",
-    "can_enable_portable_mode",
     "cleanup_stale_temps",
     "drain_ipc_inbox",
     "enqueue_ipc_paths",
@@ -1095,10 +890,8 @@ __all__ = [
     "get_exe_dir",
     "get_ipc_inbox_dir",
     "get_log_path",
-    "get_portable_base_dir",
     "get_process_peak_rss_mb",
     "get_process_rss_mb",
-    "is_portable_mode",
     "make_temp_output_path",
     "needs_ascii_staging",
     "normalize_long_path",
@@ -1106,6 +899,5 @@ __all__ = [
     "resolve_output_path",
     "safe_remove",
     "sanitize_filename_stem",
-    "set_portable_mode",
     "staged_ascii_pdf",
 ]

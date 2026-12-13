@@ -294,17 +294,17 @@ def test_config_persistence_clamping_and_corruption(tmp_path: Path) -> None:
 
     updated = mgr.update(
         theme="dark",
-        max_workers=99,  # must clamp to 2
+        max_workers=99,  # must clamp to 4
         default_output_dir=str(tmp_path / "exports"),
         use_source_dir=False,
         conflict_policy=ConflictPolicy.OVERWRITE.value,
     )
-    assert updated.max_workers == 2
+    assert updated.max_workers == 4
     assert updated.theme == "dark"
     assert cfg_file.exists()
 
     reloaded = ConfigManager(cfg_file).load()
-    assert reloaded.max_workers == 2
+    assert reloaded.max_workers == 4
     assert reloaded.theme == "dark"
     assert reloaded.conflict_policy == ConflictPolicy.OVERWRITE
     assert reloaded.to_convert_options().output_dir == str(tmp_path / "exports")
@@ -1194,12 +1194,12 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     icon_gen = _load_pkg_script("icon_gen")
     version_info = _load_pkg_script("version_info")
 
-    assert inkflow_pdf.__version__ == "3.2.1"
+    assert inkflow_pdf.__version__ == "4.0.0"
     assert inkflow_pdf.__app_name__ == "EdiTool"
     assert inkflow_pdf.__app_dir_name__ == "EdiTool"
 
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "3.2.1"
+    assert pyproj["project"]["version"] == "4.0.0"
     assert "Windows & macOS" in pyproj["project"]["description"]
     deps = [d.lower() for d in pyproj["project"]["dependencies"]]
     assert any(d.startswith("numpy>=2.0") for d in deps)
@@ -1229,10 +1229,10 @@ def test_v110_version_brand_and_lean_dependency_manifests(tmp_path: Path) -> Non
     assert tuple(icon_gen.inspect_ico_sizes(ico_out)) == icon_gen.ICO_SIZES == (16, 24, 32, 48, 64, 128, 256)
 
     ver_out, ver_str = version_info.generate_version_info(tmp_path / "version_info.txt")
-    assert ver_str == "3.2.1"
-    assert version_info.parse_version_quad(ver_str) == (3, 2, 1, 0)
+    assert ver_str == "4.0.0"
+    assert version_info.parse_version_quad(ver_str) == (4, 0, 0, 0)
     ver_content = ver_out.read_text(encoding="utf-8")
-    assert "3.2.1.0" in ver_content
+    assert "4.0.0.0" in ver_content
     assert "EdiTool.exe" in ver_content
     assert "EdiTool" in ver_content
 
@@ -1710,7 +1710,7 @@ def test_v120_cli_body_only_flags_and_json_report(tmp_path: Path) -> None:
     assert captured[0].body_only is True
     assert captured[0].body_only_keep_toc is True
     data1 = json.loads(report_body.read_text(encoding="utf-8"))
-    assert data1["version"] == "3.2.1"
+    assert data1["version"] == "4.0.0"
     assert data1["summary"]["skipped_non_body_pages"] == 14
     assert data1["results"][0]["skipped_non_body_pages"] == 14
 
@@ -2092,10 +2092,10 @@ def test_v150_recognition_zones_ipc_roundtrip_and_contracts() -> None:
 # ===========================================================================
 
 
-def test_v160_darwin_app_data_dir_and_app_portable_guards(
+def test_v400_standard_app_data_dir_and_darwin_support(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify macOS Application Support dir, .app portable base dir, and restricted path guards."""
+    """Verify macOS Application Support dir, Windows LOCALAPPDATA dir, and frozen exe dir."""
     from inkflow_pdf.core import fs_utils
 
     monkeypatch.delenv("EDITOOL_DATA_DIR", raising=False)
@@ -2106,14 +2106,11 @@ def test_v160_darwin_app_data_dir_and_app_portable_guards(
     fake_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
-    # Non-portable -> ~/Library/Application Support/EdiTool
-    monkeypatch.setattr(fs_utils, "is_portable_mode", lambda: False)
     app_data = fs_utils.get_app_data_dir()
     assert app_data == fake_home / "Library" / "Application Support" / "EdiTool"
     assert app_data.is_dir()
 
-    # Frozen .app bundle -> get_exe_dir() keeps MacOS dir, get_portable_base_dir() returns .app sibling
-    bundle_parent = tmp_path / "PortableApps"
+    bundle_parent = tmp_path / "InstalledApps"
     bin_path = bundle_parent / "EdiTool.app" / "Contents" / "MacOS" / "EdiTool"
     bin_path.parent.mkdir(parents=True)
     bin_path.write_bytes(b"")
@@ -2121,18 +2118,6 @@ def test_v160_darwin_app_data_dir_and_app_portable_guards(
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(bin_path))
     assert fs_utils.get_exe_dir() == bin_path.parent.resolve()
-    assert fs_utils.get_portable_base_dir() == bundle_parent.resolve()
-    assert fs_utils.can_enable_portable_mode() is True
-
-    # Restricted macOS locations must return False
-    for bad_dir in (
-        Path("/private/var/folders/xx/AppTranslocation/1234/d"),
-        Path("/Volumes/EdiTool"),
-        Path("/Applications"),
-        fake_home / "Applications",
-    ):
-        monkeypatch.setattr(fs_utils, "get_portable_base_dir", lambda d=bad_dir: d)
-        assert fs_utils.can_enable_portable_mode() is False, f"Should reject {bad_dir}"
 
 
 def test_v160_single_instance_lock_custom_name_hash_and_non_inheritable(

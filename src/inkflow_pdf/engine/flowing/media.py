@@ -121,7 +121,7 @@ def _pil_to_safe_rgb_bytes(
         if use_jpeg:
             work.save(bio, format="JPEG", quality=85, optimize=True, subsampling=0)
             return bio.getvalue(), "image/jpeg", w, h
-        work.save(bio, format="PNG", optimize=True)
+        work.save(bio, format="PNG", compress_level=4)
         return bio.getvalue(), "image/png", w, h
     finally:
         if work is not img:

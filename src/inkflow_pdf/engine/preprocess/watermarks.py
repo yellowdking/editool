@@ -877,25 +877,27 @@ def _remove_watermarks_three_layer(
         page_wm_bboxes = wm_bboxes_by_page.get(pno, [])
         page_wm_texts = wm_texts_by_page.get(pno, set()) | global_wm_texts
         ext_alphas = _parse_extgstate_alphas(doc, page.xref)
+        has_low_alpha_gs = any(a <= _WM_ALPHA_THRESHOLD for a in ext_alphas.values())
         page_transform = page.transformation_matrix
 
-        # Process each content stream of the page individually (safe, preserves /Resources)
-        try:
-            content_xrefs = page.get_contents() or []
-            for cxref in content_xrefs:
-                raw_stream = doc.xref_stream(cxref) or b""
-                new_stream, cnt = _strip_watermark_ops_from_stream(
-                    raw_stream,
-                    ext_alphas,
-                    page_transform,
-                    page_wm_bboxes,
-                    page_wm_texts,
-                )
-                if cnt > 0:
-                    doc.update_stream(cxref, new_stream)
-                    total_removed += cnt
-        except Exception as exc:
-            logger.debug("Layer 3 stream strip warning on p%d: %s", pno, exc)
+        if page_wm_bboxes or page_wm_texts or has_low_alpha_gs:
+            # Process each content stream of the page individually (safe, preserves /Resources)
+            try:
+                content_xrefs = page.get_contents() or []
+                for cxref in content_xrefs:
+                    raw_stream = doc.xref_stream(cxref) or b""
+                    new_stream, cnt = _strip_watermark_ops_from_stream(
+                        raw_stream,
+                        ext_alphas,
+                        page_transform,
+                        page_wm_bboxes,
+                        page_wm_texts,
+                    )
+                    if cnt > 0:
+                        doc.update_stream(cxref, new_stream)
+                        total_removed += cnt
+            except Exception as exc:
+                logger.debug("Layer 3 stream strip warning on p%d: %s", pno, exc)
 
         # Also lexically strip non-pure Form XObjects that might contain mixed body + watermark
         for xref, _ in page_xobjs:
@@ -905,10 +907,13 @@ def _remove_watermarks_three_layer(
                 xobj_str = doc.xref_object(xref, compressed=False)
                 if "/Subtype /Form" not in xobj_str and "/Subtype/Form" not in xobj_str:
                     continue
+                x_alphas = _parse_extgstate_alphas(doc, xref) or ext_alphas
+                x_has_low_alpha = any(a <= _WM_ALPHA_THRESHOLD for a in x_alphas.values())
+                if not (page_wm_bboxes or page_wm_texts or x_has_low_alpha):
+                    continue
                 xstream = doc.xref_stream(xref) or b""
                 if b"BT" not in xstream:
                     continue
-                x_alphas = _parse_extgstate_alphas(doc, xref) or ext_alphas
                 new_xstream, cnt = _strip_watermark_ops_from_stream(
                     xstream,
                     x_alphas,

@@ -74,8 +74,8 @@ from inkflow_pdf.ipc.protocol import (
 
 DEFAULT_CANCEL_GRACE_SEC = 1.5
 DEFAULT_KILL_WAIT_SEC = 0.5
-DEFAULT_RECYCLE_MAX_PAGES = 80
-DEFAULT_RECYCLE_MAX_RSS_MB = 450.0
+DEFAULT_RECYCLE_MAX_PAGES = 200
+DEFAULT_RECYCLE_MAX_RSS_MB = 2048.0
 DEFAULT_RECYCLE_MAX_FILES = 20
 DEFAULT_READY_TIMEOUT_SEC = 15.0
 
@@ -337,7 +337,7 @@ class WorkerManager:
         recycle_max_files: int = DEFAULT_RECYCLE_MAX_FILES,
         ready_timeout_sec: float = DEFAULT_READY_TIMEOUT_SEC,
     ) -> None:
-        self.max_workers = max(1, min(2, int(max_workers)))
+        self.max_workers = max(1, min(4, int(max_workers)))
         self._worker_cmd = list(worker_cmd) if worker_cmd is not None else None
         self._worker_env = dict(worker_env) if worker_env is not None else None
         self._cancel_grace_sec = float(cancel_grace_sec)

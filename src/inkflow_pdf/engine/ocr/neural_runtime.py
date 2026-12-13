@@ -29,7 +29,7 @@ _CLS_FILENAME = "cls.onnx"
 _CLS_IMAGE_SHAPE: tuple[int, int, int] = (3, 80, 160)
 _REC_IMAGE_SHAPE: tuple[int, int, int] = (3, 48, 320)
 
-_CLS_BATCH_SIZE = 12
+_CLS_BATCH_SIZE = 32
 _REC_BATCH_SIZE = 12
 _CLS_THRESH = 0.85
 _TEXT_SCORE_THRESH = 0.45
@@ -86,16 +86,28 @@ def has_bundled_neural_models(
     )
 
 
+def _resolve_cpu_threads() -> int:
+    """Resolve CPU inference thread count (overridable via ``EDITOOL_OCR_THREADS``)."""
+    raw = os.environ.get("EDITOOL_OCR_THREADS", "").strip()
+    if raw:
+        try:
+            return max(1, min(16, int(raw)))
+        except ValueError:
+            pass
+    cpu_count = os.cpu_count() or 4
+    return max(2, min(8, cpu_count))
+
+
 def _has_inference_runtime() -> bool:
-    """Return True if ``onnxruntime`` or ``openvino`` is importable."""
+    """Return True if ``openvino`` or ``onnxruntime`` is importable."""
     try:
-        import onnxruntime  # noqa: F401
+        from openvino import Core  # noqa: F401
 
         return True
     except Exception:
         pass
     try:
-        from openvino import Core  # noqa: F401
+        import onnxruntime  # noqa: F401
 
         return True
     except Exception:
@@ -103,7 +115,7 @@ def _has_inference_runtime() -> bool:
 
 
 class _LocalOnnxSession:
-    """Thread-safe local ONNX session backed by ``onnxruntime`` or ``openvino``."""
+    """Thread-safe local ONNX session backed by ``openvino`` or ``onnxruntime``."""
 
     def __init__(self, model_path: Path) -> None:
         if not model_path.is_file():
@@ -114,52 +126,72 @@ class _LocalOnnxSession:
         self._ort_in_name: str = ""
         self._ort_out_name: str = ""
         self._ov_compiled: Any = None
+        self._ov_infer_request: Any = None
+        self._infer_lock = threading.Lock()
         self._characters: list[str] | None = None
 
+        pref = os.environ.get("EDITOOL_OCR_ENGINE", "auto").strip().lower()
+        order = (
+            ("onnxruntime", "openvino")
+            if pref == "onnxruntime"
+            else ("openvino", "onnxruntime")
+        )
+        ov_err: Exception | None = None
         ort_err: Exception | None = None
-        try:
-            import onnxruntime as ort
 
-            opts = ort.SessionOptions()
-            opts.log_severity_level = 4
-            opts.enable_cpu_mem_arena = False
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            cpu_count = os.cpu_count() or 4
-            opts.intra_op_num_threads = max(2, min(8, cpu_count))
-            opts.inter_op_num_threads = 1
+        for engine_name in order:
+            if engine_name == "openvino":
+                try:
+                    self._init_openvino(model_path)
+                    return
+                except Exception as exc:
+                    ov_err = exc
+            else:
+                try:
+                    self._init_onnxruntime(model_path)
+                    return
+                except Exception as exc:
+                    ort_err = exc
 
-            sess = ort.InferenceSession(
-                str(model_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            self._ort_session = sess
-            self._ort_in_name = sess.get_inputs()[0].name
-            self._ort_out_name = sess.get_outputs()[0].name
-            meta = sess.get_modelmeta().custom_metadata_map
-            if "character" in meta and meta["character"]:
-                self._characters = meta["character"].splitlines()
-            self._engine = "onnxruntime"
-            return
-        except Exception as exc:
-            ort_err = exc
+        raise RuntimeError(
+            f"无法初始化本地推理引擎 (openvino={ov_err}; onnxruntime={ort_err})"
+        )
 
-        try:
-            from openvino import Core
+    def _init_openvino(self, model_path: Path) -> None:
+        core = _get_shared_openvino_core()
+        model = core.read_model(str(model_path))
+        rt_info = model.get_rt_info()
+        if "framework" in rt_info and "character" in rt_info["framework"]:
+            val = getattr(rt_info["framework"]["character"], "value", None)
+            if isinstance(val, str) and val:
+                self._characters = val.splitlines()
+        self._ov_compiled = core.compile_model(model=model, device_name="CPU")
+        self._ov_infer_request = self._ov_compiled.create_infer_request()
+        self._engine = "openvino"
 
-            core = _get_shared_openvino_core()
-            model = core.read_model(str(model_path))
-            rt_info = model.get_rt_info()
-            if "framework" in rt_info and "character" in rt_info["framework"]:
-                val = getattr(rt_info["framework"]["character"], "value", None)
-                if isinstance(val, str) and val:
-                    self._characters = val.splitlines()
-            self._ov_compiled = core.compile_model(model=model, device_name="CPU")
-            self._engine = "openvino"
-        except Exception as ov_exc:
-            raise RuntimeError(
-                f"无法初始化本地推理引擎 (onnxruntime={ort_err}; openvino={ov_exc})"
-            ) from ov_exc
+    def _init_onnxruntime(self, model_path: Path) -> None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 4
+        opts.enable_cpu_mem_arena = True
+        opts.enable_mem_pattern = True
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = _resolve_cpu_threads()
+        opts.inter_op_num_threads = 1
+
+        sess = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=[("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
+        )
+        self._ort_session = sess
+        self._ort_in_name = sess.get_inputs()[0].name
+        self._ort_out_name = sess.get_outputs()[0].name
+        meta = sess.get_modelmeta().custom_metadata_map
+        if "character" in meta and meta["character"]:
+            self._characters = meta["character"].splitlines()
+        self._engine = "onnxruntime"
 
     @property
     def characters(self) -> list[str] | None:
@@ -170,9 +202,9 @@ class _LocalOnnxSession:
         if self._engine == "onnxruntime":
             out = self._ort_session.run([self._ort_out_name], {self._ort_in_name: arr})[0]
             return np.asarray(out)
-        req = self._ov_compiled.create_infer_request()
-        req.infer([arr])
-        return np.array(req.get_output_tensor().data, copy=True)
+        with self._infer_lock:
+            self._ov_infer_request.infer([arr])
+            return np.array(self._ov_infer_request.get_output_tensor().data, copy=True)
 
 
 _OV_CORE_LOCK = threading.Lock()
@@ -186,14 +218,17 @@ def _get_shared_openvino_core() -> Any:
             from openvino import Core
 
             core = Core()
-            cpu_count = os.cpu_count() or 4
-            try:
-                core.set_property(
-                    "CPU",
-                    {"INFERENCE_NUM_THREADS": max(2, min(8, cpu_count))},
-                )
-            except Exception:
-                pass
+            props: dict[str, Any] = {
+                "PERFORMANCE_HINT": "LATENCY",
+                "NUM_STREAMS": "1",
+                "INFERENCE_NUM_THREADS": _resolve_cpu_threads(),
+                "CPU_RUNTIME_CACHE_CAPACITY": 64,
+            }
+            for key, val in props.items():
+                try:
+                    core.set_property("CPU", {key: val})
+                except Exception:
+                    pass
             _OV_CORE_SINGLETON = core
         return _OV_CORE_SINGLETON
 

@@ -12,8 +12,6 @@ import numpy as np
 
 from PIL import Image
 
-from shapely.geometry import Polygon
-
 from inkflow_pdf.engine.cjk_fonts import clean_cjk_fake_spaces, is_cjk_char
 
 from inkflow_pdf.engine.ocr.base import (
@@ -106,7 +104,9 @@ def _order_points_clockwise(pts: np.ndarray) -> np.ndarray:
     return np.array([tl, tr, br, bl], dtype=np.float32)
 
 
-def _get_mini_boxes(contour: np.ndarray) -> tuple[np.ndarray, float]:
+def _min_area_box_and_rect(
+    contour: np.ndarray,
+) -> tuple[np.ndarray, float, tuple[tuple[float, float], tuple[float, float], float]]:
     rect = cv2.minAreaRect(contour)
     points = sorted(list(cv2.boxPoints(rect)), key=lambda x: x[0])
     if points[1][1] > points[0][1]:
@@ -118,7 +118,12 @@ def _get_mini_boxes(contour: np.ndarray) -> tuple[np.ndarray, float]:
     else:
         i2, i3 = 3, 2
     box = np.array([points[i1], points[i2], points[i3], points[i4]], dtype=np.float32)
-    return box, float(min(rect[1]))
+    return box, float(min(rect[1])), rect
+
+
+def _get_mini_boxes(contour: np.ndarray) -> tuple[np.ndarray, float]:
+    box, sside, _rect = _min_area_box_and_rect(contour)
+    return box, sside
 
 
 def _box_score_fast(bitmap: np.ndarray, box: np.ndarray) -> float:
@@ -206,11 +211,14 @@ def _detect_quad_boxes(
     padded_h, padded_w = work.shape[:2]
     min_side = min(padded_h, padded_w)
     det_ratio = (_DET_MIN_SIDE_LEN / float(min_side)) if min_side < _DET_MIN_SIDE_LEN else 1.0
+    max_side = max(padded_h, padded_w)
+    if max_side * det_ratio > float(max_side_len):
+        det_ratio = float(max_side_len) / float(max(1, max_side))
     det_h = max(32, int(round((padded_h * det_ratio) / 32.0) * 32))
     det_w = max(32, int(round((padded_w * det_ratio) / 32.0) * 32))
 
     resized = cv2.resize(work, (det_w, det_h), interpolation=cv2.INTER_LINEAR)
-    norm = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
+    norm = resized.astype(np.float32) * np.float32(1.0 / 127.5) - np.float32(1.0)
     det_input = norm.transpose((2, 0, 1))[np.newaxis, :]
     preds = det_session(det_input)
     prob_map = preds[0, 0]
@@ -222,23 +230,21 @@ def _detect_quad_boxes(
 
     raw_boxes: list[np.ndarray] = []
     for cnt in contours[:_DET_MAX_CANDIDATES]:
-        pts, sside = _get_mini_boxes(cnt)
+        pts, sside, rect = _min_area_box_and_rect(cnt)
         if sside < 3.0:
             continue
         score = _box_score_fast(prob_map, pts)
         if score < _DET_BOX_THRESH:
             continue
-        poly = Polygon(pts)
-        if poly.area <= 0.0 or poly.length <= 0.0:
+        (cx, cy), (rw, rh), angle = rect
+        if rw <= 0.0 or rh <= 0.0:
             continue
-        dist = poly.area * _DET_UNCLIP_RATIO / poly.length
-        expanded = poly.buffer(dist, join_style="round")
-        if expanded.is_empty or not hasattr(expanded, "exterior"):
+        dist = (rw * rh) * _DET_UNCLIP_RATIO / (2.0 * (rw + rh))
+        exp_w = rw + 2.0 * dist
+        exp_h = rh + 2.0 * dist
+        if min(exp_w, exp_h) < 5.0:
             continue
-        exp_coords = np.asarray(expanded.exterior.coords, dtype=np.float32).reshape(-1, 1, 2)
-        box, sside2 = _get_mini_boxes(exp_coords)
-        if sside2 < 5.0:
-            continue
+        box = cv2.boxPoints(((cx, cy), (exp_w, exp_h), angle)).astype(np.float32)
 
         box = _order_points_clockwise(box)
         box[:, 0] = box[:, 0] / float(det_w) * float(padded_w)
@@ -286,18 +292,34 @@ def _crop_quad_box(rgb: np.ndarray, box: np.ndarray) -> tuple[np.ndarray, bool, 
             )
         ),
     )
-    pts_std = np.array(
-        [[0, 0], [crop_w, 0], [crop_w, crop_h], [0, crop_h]],
-        dtype=np.float32,
+    h_img, w_img = rgb.shape[:2]
+    axis_aligned = (
+        max(abs(float(box[0, 1]) - float(box[1, 1])), abs(float(box[3, 1]) - float(box[2, 1]))) <= 1.5
+        and max(abs(float(box[0, 0]) - float(box[3, 0])), abs(float(box[1, 0]) - float(box[2, 0]))) <= 1.5
     )
-    mat = cv2.getPerspectiveTransform(box.astype(np.float32), pts_std)
-    dst = cv2.warpPerspective(
-        rgb,
-        mat,
-        (crop_w, crop_h),
-        borderMode=cv2.BORDER_REPLICATE,
-        flags=cv2.INTER_CUBIC,
-    )
+    if axis_aligned:
+        x0 = max(0, int(round(min(float(box[0, 0]), float(box[3, 0])))))
+        y0 = max(0, int(round(min(float(box[0, 1]), float(box[1, 1])))))
+        x1 = min(w_img, int(round(max(float(box[1, 0]), float(box[2, 0])))))
+        y1 = min(h_img, int(round(max(float(box[2, 1]), float(box[3, 1])))))
+        if x1 > x0 and y1 > y0:
+            dst = np.ascontiguousarray(rgb[y0:y1, x0:x1])
+        else:
+            axis_aligned = False
+
+    if not axis_aligned:
+        pts_std = np.array(
+            [[0, 0], [crop_w, 0], [crop_w, crop_h], [0, crop_h]],
+            dtype=np.float32,
+        )
+        mat = cv2.getPerspectiveTransform(box.astype(np.float32), pts_std)
+        dst = cv2.warpPerspective(
+            rgb,
+            mat,
+            (crop_w, crop_h),
+            borderMode=cv2.BORDER_REPLICATE,
+            flags=cv2.INTER_LINEAR,
+        )
     was_vertical = False
     if dst.shape[0] / float(max(1, dst.shape[1])) >= 1.5:
         dst = np.ascontiguousarray(np.rot90(dst))
@@ -330,7 +352,7 @@ def _run_cls_batch(
             h, w = c.shape[:2]
             rw = min(img_w, max(1, int(math.ceil(img_h * (w / float(max(1, h)))))))
             rs = cv2.resize(c, (rw, img_h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-            rs = (rs.transpose((2, 0, 1)) / 255.0 - 0.5) / 0.5
+            rs = rs.transpose((2, 0, 1)) * np.float32(1.0 / 127.5) - np.float32(1.0)
             batch[bi, :, :, :rw] = rs
 
         probs = cls_session(batch)
@@ -473,13 +495,24 @@ def _run_rec_batch(
     indices = np.argsort(np.asarray(wh_ratios))
     outputs: list[tuple[str, float, list[OCRWord]]] = [("", 0.0, [])] * len(items)
 
-    for beg in range(0, len(items), _REC_BATCH_SIZE):
-        end = min(len(items), beg + _REC_BATCH_SIZE)
+    beg = 0
+    total_items = len(items)
+    while beg < total_items:
+        probe_end = min(total_items, beg + 8)
+        probe_wh = max(
+            base_w / float(img_h),
+            max(wh_ratios[int(indices[p])] for p in range(beg, probe_end)),
+        )
+        est_w = max(base_w, int(math.ceil(img_h * probe_wh)))
+        step_size = 8 if est_w > 960 else 16
+        end = min(total_items, beg + step_size)
         max_wh = max(
             base_w / float(img_h),
             max(wh_ratios[int(indices[p])] for p in range(beg, end)),
         )
-        batch_w = max(base_w, int(math.ceil(img_h * max_wh)))
+        raw_batch_w = max(base_w, int(math.ceil(img_h * max_wh)))
+        align = 32 if raw_batch_w <= 640 else 64
+        batch_w = ((raw_batch_w + align - 1) // align) * align
         batch = np.zeros((end - beg, img_c, img_h, batch_w), dtype=np.float32)
         resized_widths: list[int] = []
 
@@ -489,7 +522,7 @@ def _run_rec_batch(
             rw = min(batch_w, max(1, int(math.ceil(img_h * (cw / float(max(1, ch)))))))
             resized_widths.append(rw)
             rs = cv2.resize(crop, (rw, img_h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-            rs = (rs.transpose((2, 0, 1)) / 255.0 - 0.5) / 0.5
+            rs = rs.transpose((2, 0, 1)) * np.float32(1.0 / 127.5) - np.float32(1.0)
             batch[bi, :, :, :rw] = rs
 
         preds = rec_session(batch)
@@ -512,6 +545,8 @@ def _run_rec_batch(
                 pad_left_frac=float(pad_l) / total_crop_w,
                 pad_right_frac=pad_r / total_crop_w,
             )
+
+        beg = end
 
     return outputs
 

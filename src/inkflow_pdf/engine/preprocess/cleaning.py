@@ -254,11 +254,11 @@ def _detect_and_strip_headers_footers(
     meta: PreprocessMeta,
     hf_mode: HeaderFooterMode,
     cancel_event: threading.Event | None,
-) -> None:
+) -> bool:
     """Detect repeating/incrementing header & footer lines across >=2 pages and strip safely."""
     num_pages = len(doc)
     if hf_mode == HeaderFooterMode.KEEP_BODY or num_pages < 2:
-        return
+        return False
 
     # Collect candidate top-10% and bottom-10% lines per page
     # entry: (page_idx, text, norm_pattern, bbox, page_w, page_h)
@@ -428,6 +428,7 @@ def _detect_and_strip_headers_footers(
     meta.header_footer = spec
 
     # Surgically redact ONLY matched header/footer bboxes without harming body text or graphics
+    applied_any = False
     for pno, bboxes in strip_bboxes_by_page.items():
         _check_cancel(cancel_event)
         page = doc.load_page(pno)
@@ -451,6 +452,9 @@ def _detect_and_strip_headers_footers(
                 graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                 text=pymupdf.PDF_REDACT_TEXT_REMOVE,
             )
+            applied_any = True
+
+    return applied_any
 
 
 # ---------------------------------------------------------------------------

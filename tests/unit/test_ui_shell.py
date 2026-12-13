@@ -20,16 +20,11 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QW
 
 from inkflow_pdf.core.config import AppConfig, ConfigManager
 from inkflow_pdf.core.fs_utils import (
-    PORTABLE_DATA_DIR_NAME,
-    PORTABLE_FLAG_NAME,
     SingleInstanceLock,
-    can_enable_portable_mode,
     drain_ipc_inbox,
     enqueue_ipc_paths,
     get_app_data_dir,
     get_exe_dir,
-    is_portable_mode,
-    set_portable_mode,
 )
 from inkflow_pdf.core.history import HistoryStore
 from inkflow_pdf.core.models import (
@@ -686,10 +681,11 @@ def test_capture_harness_renders_real_pdfs_and_12_pngs(qapp: QApplication, tmp_p
 def test_packaging_and_ci_assets_exist_with_required_guards() -> None:
     spec_path = PROJECT_ROOT / "packaging" / "inkflow.spec"
     build_ps1 = PROJECT_ROOT / "packaging" / "build.ps1"
+    installer_iss = PROJECT_ROOT / "packaging" / "installer.iss"
     ci_yml = PROJECT_ROOT / ".github" / "workflows" / "ci-release.yml"
     readme = PROJECT_ROOT / "README.md"
 
-    for p in (spec_path, build_ps1, ci_yml, readme):
+    for p in (spec_path, build_ps1, installer_iss, ci_yml, readme):
         assert p.is_file(), f"Missing required deliverable: {p}"
 
     spec_text = spec_path.read_text(encoding="utf-8")
@@ -702,13 +698,13 @@ def test_packaging_and_ci_assets_exist_with_required_guards() -> None:
 
     ps1_text = build_ps1.read_text(encoding="utf-8")
     assert "EdiTool.exe" in ps1_text
-    assert (
-        "EdiTool-windows-x64.zip" in ps1_text
-        or "EdiTool-win64-portable.zip" in ps1_text
-    )
+    assert "EdiTool-windows-x64-setup.exe" in ps1_text
     assert "SHA256SUMS.txt" in ps1_text
-    assert "100" in ps1_text or "120" in ps1_text
     assert "opencv_videoio_ffmpeg" in ps1_text
+
+    iss_text = installer_iss.read_text(encoding="utf-8")
+    assert "EdiTool-windows-x64-setup" in iss_text
+    assert "EdiTool.exe" in iss_text
 
     readme_text = readme.read_text(encoding="utf-8")
     assert "EdiTool" in readme_text
@@ -720,16 +716,14 @@ def test_packaging_and_ci_assets_exist_with_required_guards() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. V1.1 Portable Mode (portable.flag), Read-Only Fallback & Settings Toggle
+# 7. Standard Local Data Directory & EDITOOL_DATA_DIR Override
 # ---------------------------------------------------------------------------
 
 
-def test_portable_flag_routing_config_migration_and_readonly_fallback(
+def test_standard_app_data_dir_and_env_override(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from inkflow_pdf.core import fs_utils
-
-    exe_dir = tmp_path / "usb_app"
+    exe_dir = tmp_path / "installed_app"
     exe_dir.mkdir(parents=True)
     fake_exe = exe_dir / "EdiTool.exe"
     fake_exe.write_bytes(b"MZ")
@@ -748,8 +742,7 @@ def test_portable_flag_routing_config_migration_and_readonly_fallback(
     monkeypatch.chdir(other_cwd)
     assert get_exe_dir() == exe_dir.resolve()
 
-    # Priority 1 & 2: explicit override & env vars still supersede portable.flag
-    (exe_dir / PORTABLE_FLAG_NAME).write_text("1", encoding="utf-8")
+    # Priority 1 & 2: explicit override & env vars supersede platform local dir
     env_override = tmp_path / "env_isolated"
     monkeypatch.setenv("EDITOOL_DATA_DIR", str(env_override))
     assert get_app_data_dir() == env_override
@@ -759,11 +752,7 @@ def test_portable_flag_routing_config_migration_and_readonly_fallback(
     if sys.platform == "darwin":
         monkeypatch.setenv("HOME", str(local_appdata))
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: local_appdata))
-    (exe_dir / PORTABLE_FLAG_NAME).unlink()
 
-    # Standard local mode by default
-    assert is_portable_mode() is False
-    assert can_enable_portable_mode() is True
     std_dir = get_app_data_dir()
     expected_std_dir = (
         (local_appdata / "Library" / "Application Support" / "EdiTool")
@@ -772,55 +761,13 @@ def test_portable_flag_routing_config_migration_and_readonly_fallback(
     )
     assert std_dir == expected_std_dir
 
-    # Seed custom config in standard local dir, then switch to portable mode
-    local_cfg_mgr = ConfigManager(std_dir / "config.json")
-    local_cfg_mgr.update(theme="dark", after_convert_action="open_word_single")
-
-    ok, target_dir, msg = set_portable_mode(True)
-    assert ok is True
-    assert target_dir == exe_dir / PORTABLE_DATA_DIR_NAME
-    assert (exe_dir / PORTABLE_FLAG_NAME).is_file()
-    assert is_portable_mode() is True
-    assert get_app_data_dir() == exe_dir / PORTABLE_DATA_DIR_NAME
-    assert "便携" in msg
-
-    # Verify config.json was smoothly migrated to EdiTool_Data
-    migrated_cfg = ConfigManager(target_dir / "config.json").load()
-    assert migrated_cfg.theme == "dark"
-    assert migrated_cfg.after_convert_action == "open_word_single"
-
-    # SettingsPage badge & toggle button sync
     page = SettingsPage(
-        config_manager=ConfigManager(target_dir / "config.json"),
+        config_manager=ConfigManager(std_dir / "config.json"),
         probe_ocr_on_init=False,
     )
-    assert page._portable_badge.text() == "便携模式"
-    assert page._portable_toggle_btn.text() == "切回本地模式"
-
-    # Toggle back to standard local mode via SettingsPage
-    ok_off, back_dir, _ = page.toggle_portable_mode()
-    assert ok_off is True
-    assert back_dir == std_dir
-    assert not (exe_dir / PORTABLE_FLAG_NAME).exists()
-    assert is_portable_mode() is False
-    assert page._portable_badge.text() == "本地模式"
-    assert page._portable_toggle_btn.text() == "开启便携模式"
-
-    # Simulate read-only directory: enabling portable mode fails gracefully & existing flag degrades safely
-    (exe_dir / PORTABLE_FLAG_NAME).write_text("readonly", encoding="utf-8")
-    monkeypatch.setattr(fs_utils, "_probe_dir_writable", lambda _p: False)
-    assert is_portable_mode() is False
-    assert can_enable_portable_mode() is False
-    assert get_app_data_dir() == std_dir  # safe fallback to %LOCALAPPDATA%\EdiTool!
-
-    toasts: list[tuple[str, str]] = []
-    page.toast_requested.connect(lambda m, t: toasts.append((m, t)))
-    ok_ro, ro_dir, ro_msg = page.apply_portable_mode(True)
-    assert ok_ro is False
-    assert ro_dir == std_dir
-    assert "不可写" in ro_msg
-    assert page._portable_banner.isVisibleTo(page) is True
-    assert toasts and toasts[-1][1] == "warn"
+    assert page._data_dir_path == str(std_dir)
+    assert not hasattr(page, "_portable_badge")
+    assert not hasattr(page, "_portable_toggle_btn")
     page.close()
 
 
@@ -1156,11 +1103,6 @@ def test_min_window_960x640_dual_theme_zero_clipping(
             QCoreApplication.processEvents()
             for page_key in ("workbench", "history", "settings"):
                 win.set_current_page(page_key)
-                if page_key == "settings":
-                    win.settings_page._portable_banner.set_banner(
-                        "便携模式提示横幅零裁切校验", tone="info"
-                    )
-                    win.settings_page._portable_banner.setVisible(True)
                 QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
                 issues = audit_layout_clipping(
                     win, scene_label=f"min960x640_{mode.value}_{page_key}"

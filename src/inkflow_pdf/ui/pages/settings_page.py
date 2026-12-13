@@ -30,11 +30,7 @@ from inkflow_pdf.core.config import (
     AppConfig,
     ConfigManager,
 )
-from inkflow_pdf.core.fs_utils import (
-    get_app_data_dir,
-    is_portable_mode,
-    set_portable_mode,
-)
+from inkflow_pdf.core.fs_utils import get_app_data_dir
 from inkflow_pdf.core.models import (
     ConflictPolicy,
     ConvertMode,
@@ -259,7 +255,6 @@ class SettingsPage(QWidget):
     theme_mode_changed = Signal(object)  # ThemeMode
     max_workers_changed = Signal(int)
     after_convert_action_changed = Signal(str)
-    portable_mode_changed = Signal(bool, str)
     toast_requested = Signal(str, str)
     open_data_dir_requested = Signal(str)
 
@@ -280,7 +275,6 @@ class SettingsPage(QWidget):
 
         self._build_ui()
         self.load_from_config(self._config_manager.config)
-        self.refresh_portable_status()
         if probe_ocr_on_init:
             self.refresh_ocr_status()
 
@@ -477,6 +471,7 @@ class SettingsPage(QWidget):
             [
                 ("1", "1"),
                 ("2", "2"),
+                ("4", "4"),
             ],
             current="1",
             theme=self._tokens,
@@ -574,37 +569,6 @@ class SettingsPage(QWidget):
     def _build_storage_about_card(self, parent_layout: QVBoxLayout, parent: QWidget) -> CardFrame:
         card = CardFrame("数据与关于", "", parent=parent)
 
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(10)
-
-        lbl_mode = QLabel("运行模式", card)
-        lbl_mode.setProperty("role", "subtitle")
-        lbl_mode.setMinimumWidth(118)
-        mode_row.addWidget(lbl_mode, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._portable_badge = StatusBadge("本地模式", tone="neutral", parent=card)
-        mode_row.addWidget(self._portable_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        mode_row.addStretch(1)
-
-        self._portable_toggle_btn = QPushButton("开启便携模式", card)
-        self._portable_toggle_btn.setProperty("size", "sm")
-        self._portable_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._portable_toggle_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._portable_toggle_btn.clicked.connect(self._on_portable_toggle_clicked)
-        mode_row.addWidget(self._portable_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        card.add_layout(mode_row)
-
-        self._portable_banner = BannerWidget(
-            "",
-            tone="info",
-            theme=self._tokens,
-            parent=card,
-        )
-        self._portable_banner.setVisible(False)
-        card.add_widget(self._portable_banner)
-
         dir_row = QHBoxLayout()
         dir_row.setContentsMargins(0, 0, 0, 0)
         dir_row.setSpacing(10)
@@ -681,7 +645,8 @@ class SettingsPage(QWidget):
             self._set_combo_by_data(self._preset_combo, cfg.last_preset.value)
             self._set_combo_by_data(self._after_action_combo, cfg.after_convert_action)
 
-            self._workers_segment.set_current_key(str(cfg.max_workers), emit=False)
+            w_str = str(cfg.max_workers) if str(cfg.max_workers) in ("1", "2", "4") else "2"
+            self._workers_segment.set_current_key(w_str, emit=False)
 
             seg_key = _resolve_ocr_segment_key(
                 getattr(cfg, "ocr_provider", OCRProvider.NEURAL),
@@ -704,42 +669,6 @@ class SettingsPage(QWidget):
         self._after_action_combo.blockSignals(True)
         self._set_combo_by_data(self._after_action_combo, norm)
         self._after_action_combo.blockSignals(False)
-
-    def refresh_portable_status(self) -> bool:
-        """Refresh the running mode badge, button text, and effective data path."""
-        portable = is_portable_mode()
-        self._data_dir_path = str(get_app_data_dir())
-        self._data_path_lbl.setText(self._data_dir_path)
-
-        if portable:
-            self._portable_badge.set_badge("便携模式", tone="ok")
-            self._portable_toggle_btn.setText("切回本地模式")
-            self._portable_toggle_btn.setToolTip("切回本地目录")
-        else:
-            self._portable_badge.set_badge("本地模式", tone="neutral")
-            self._portable_toggle_btn.setText("开启便携模式")
-            self._portable_toggle_btn.setToolTip("配置与历史保存到程序目录")
-        return portable
-
-    def apply_portable_mode(self, enabled: bool) -> tuple[bool, Path, str]:
-        """Switch portable mode on/off with write-permission guard and concise feedback."""
-        ok, target_dir, msg = set_portable_mode(
-            enabled,
-            current_config_path=self._config_manager.path,
-        )
-        clean_msg = msg.replace("portable.flag ", "").replace("portable.flag", "便携")
-        self.refresh_portable_status()
-        tone = "ok" if ok else "warn"
-        self._portable_banner.set_banner(clean_msg, tone=tone, action_text="")
-        self._portable_banner.setVisible(True)
-        self.toast_requested.emit(clean_msg, tone)
-        if ok:
-            self.portable_mode_changed.emit(bool(enabled), str(target_dir))
-        return ok, target_dir, clean_msg
-
-    def toggle_portable_mode(self) -> tuple[bool, Path, str]:
-        """Toggle between standard local mode and portable mode."""
-        return self.apply_portable_mode(not is_portable_mode())
 
     def _sync_ocr_controls_for_key(self, seg_key: str) -> None:
         is_local = seg_key == "local"
@@ -816,8 +745,6 @@ class SettingsPage(QWidget):
         self._ocr_provider_segment.apply_theme(self._tokens)
         self._ocr_badge.apply_theme(self._tokens)
         self._ocr_banner.apply_theme(self._tokens)
-        self._portable_badge.apply_theme(self._tokens)
-        self._portable_banner.apply_theme(self._tokens)
         self._browse_dir_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
         self._ocr_recheck_btn.setIcon(get_icon("refresh", 13, theme=self._tokens))
         self._open_data_btn.setIcon(get_icon("folder-open", 14, theme=self._tokens))
@@ -875,11 +802,8 @@ class SettingsPage(QWidget):
         cfg = self._save_from_controls()
         self.after_convert_action_changed.emit(cfg.after_convert_action)
 
-    def _on_portable_toggle_clicked(self, *_args: object) -> None:
-        self.toggle_portable_mode()
-
     def _on_workers_changed(self, key: str) -> None:
-        workers = 2 if key == "2" else 1
+        workers = int(key) if key in ("1", "2", "4") else 1
         if not self._loading:
             self._save_from_controls()
             self.max_workers_changed.emit(workers)
@@ -910,7 +834,8 @@ class SettingsPage(QWidget):
             str(self._preset_combo.currentData() or PresetId.GENERAL.value)
         )
         cfg.after_convert_action = str(self._after_action_combo.currentData() or "none")
-        cfg.max_workers = 2 if self._workers_segment.current_key() == "2" else 1
+        w_key = self._workers_segment.current_key()
+        cfg.max_workers = int(w_key) if w_key in ("1", "2", "4") else 1
         cfg.ocr_lang = str(self._ocr_lang_combo.currentData() or "zh-Hans")
 
         seg_key = self._ocr_provider_segment.current_key()

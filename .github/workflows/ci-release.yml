@@ -73,7 +73,15 @@ jobs:
           .\.venv\Scripts\python.exe -m inkflow_pdf --capture-dir artifacts\captures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build & verify Windows single-file package
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $hasIscc = (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -or (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe") -or (Test-Path "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")
+          if (-not $hasIscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build & verify Windows installer package
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
@@ -90,8 +98,7 @@ jobs:
         with:
           name: editool-windows-x64
           path: |
-            dist/EdiTool-windows-x64.exe
-            dist/EdiTool-windows-x64.zip
+            dist/EdiTool-windows-x64-setup.exe
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
@@ -208,7 +215,7 @@ jobs:
       - name: Generate unified SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum EdiTool-windows-x64.exe EdiTool-windows-x64.zip EdiTool-macos-arm64.dmg > SHA256SUMS.txt
+          sha256sum EdiTool-windows-x64-setup.exe EdiTool-macos-arm64.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -220,19 +227,18 @@ jobs:
           generate_release_notes: true
           body: |
             ### 下载说明
+            - **`EdiTool-windows-x64-setup.exe`**：Windows 10/11 (64-bit) 安装程序，支持免管理员安装、PDF 右键菜单与可选加入 PATH。
             - **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M 系列) 安装镜像，拖入「应用程序」即可使用。
-            - **`EdiTool-windows-x64.exe`**：Windows 10/11 (64-bit) 单文件免安装程序，下载后直接运行。
-            - **`EdiTool-windows-x64.zip`**：Windows 便携包（含 `EdiTool.exe` 与 `便携模式说明.txt`）。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V3.2.1 更新内容
-            - 精简 macOS 构建目标，专注支持 Apple Silicon（M 系列 `arm64`）与 Windows `x64`
-            - 延续 V3.2.0 OCR 页眉页脚智能识别剥离与 Word 原生页眉页脚排版优化
+            ### V4.0.0 更新内容
+            - Windows 离线 OCR 推理切换至 OpenVINO CPU 引擎，并优化文本检测、批处理识别、扫描纠偏与 PDF 预处理链路，大幅降低转换耗时
+            - 提升批量转换并发上限至 4 路，优化高页数与大内存工作进程回收策略
+            - Windows 版改为目录展开安装形态（`--onedir` + Inno Setup 安装包），消除单文件启动解压延迟
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |
-            dist/EdiTool-windows-x64.exe
-            dist/EdiTool-windows-x64.zip
+            dist/EdiTool-windows-x64-setup.exe
             dist/EdiTool-macos-arm64.dmg
             dist/SHA256SUMS.txt
 

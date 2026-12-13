@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "editool"
-version = "3.2.1"
+version = "4.0.0"
 description = "EdiTool — Pure-offline PDF to Word (.docx) converter for Windows & macOS"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,8 +19,9 @@ dependencies = [
     "numpy>=2.0.0",
     "opencv-python-headless>=4.10.0,<5.2",
     "Shapely>=2.0.5",
-    "onnxruntime>=1.23.2; python_version < '3.15'",
-    "openvino>=2025.0; python_version >= '3.15'",
+    "openvino>=2025.0; sys_platform == 'win32'",
+    "onnxruntime>=1.23.2; sys_platform != 'win32' and python_version < '3.15'",
+    "openvino>=2025.0; sys_platform != 'win32' and python_version >= '3.15'",
     "winrt-runtime; sys_platform == 'win32'",
     "winrt-Windows.Media.Ocr; sys_platform == 'win32'",
     "winrt-Windows.Graphics.Imaging; sys_platform == 'win32'",

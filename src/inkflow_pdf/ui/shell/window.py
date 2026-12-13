@@ -439,7 +439,6 @@ class MainWindow(MainWindowThemeMixin, MainWindowWorkerMixin, QMainWindow):
         self.settings_page.after_convert_action_changed.connect(
             self._on_settings_after_action_changed
         )
-        self.settings_page.portable_mode_changed.connect(self._on_portable_mode_changed)
         self.settings_page.toast_requested.connect(self._on_toast_requested)
         self.settings_page.open_data_dir_requested.connect(self._on_open_data_dir)
 
@@ -753,15 +752,6 @@ class MainWindow(MainWindowThemeMixin, MainWindowWorkerMixin, QMainWindow):
             pass
         self.settings_page.sync_after_convert_action(cfg.after_convert_action)
 
-    def _on_portable_mode_changed(self, _enabled: bool, data_dir: str) -> None:
-        if self._owns_config_manager and data_dir:
-            self.config_manager.path = Path(data_dir) / "config.json"
-            try:
-                self.config_manager.save(self.config_manager.config)
-            except OSError:
-                pass
-        self._sync_ipc_watch_dir()
-
     def _on_toast_requested(self, message: str, tone: str) -> None:
         if message:
             self.toast.show_message(message, tone=tone or "info")
@@ -780,7 +770,7 @@ class MainWindow(MainWindowThemeMixin, MainWindowWorkerMixin, QMainWindow):
             self._batch_passwords.clear()
 
     def _on_max_workers_changed(self, max_workers: int) -> None:
-        clamped = max(1, min(2, int(max_workers)))
+        clamped = max(1, min(4, int(max_workers)))
         if self.worker_manager.max_workers == clamped:
             return
         if self._is_converting:
