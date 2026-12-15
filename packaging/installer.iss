@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "4.0.0"
+  #define MyAppVersion "4.0.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\EdiTool"
@@ -16,7 +16,8 @@ AppId={{9A3E5D72-4F61-4C8B-B19E-3E7C2F5D8A01}
 AppName=EdiTool
 AppVersion={#MyAppVersion}
 AppVerName=EdiTool {#MyAppVersion}
-AppPublisher=EdiTool Open Source
+AppPublisher=EdiTool Open Source (yellowdking)
+AppCopyright=Copyright (c) yellowdking. MIT License.
 AppPublisherURL=https://github.com/yellowdking/editool
 AppSupportURL=https://github.com/yellowdking/editool/issues
 DefaultDirName={autopf}\EdiTool
@@ -38,10 +39,14 @@ CloseApplications=yes
 AppMutex=Local\EdiTool_SingleInstance_Mutex
 ChangesEnvironment=yes
 VersionInfoVersion={#MyAppVersion}.0
+VersionInfoTextVersion={#MyAppVersion}.0
 VersionInfoProductName=EdiTool
-VersionInfoProductVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}.0
+VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoDescription=EdiTool Setup
-VersionInfoCompany=EdiTool Open Source
+VersionInfoCompany=EdiTool Open Source (yellowdking)
+VersionInfoCopyright=Copyright (c) yellowdking. MIT License.
+VersionInfoOriginalFileName=EdiTool-windows-x64-setup.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

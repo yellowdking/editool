@@ -231,10 +231,9 @@ jobs:
             - **`EdiTool-macos-arm64.dmg`**：macOS 14.0+ (Apple Silicon M 系列) 安装镜像，拖入「应用程序」即可使用。
             - **`SHA256SUMS.txt`**：SHA-256 校验值清单。
 
-            ### V4.0.0 更新内容
-            - Windows 离线 OCR 推理切换至 OpenVINO CPU 引擎，并优化文本检测、批处理识别、扫描纠偏与 PDF 预处理链路，大幅降低转换耗时
-            - 提升批量转换并发上限至 4 路，优化高页数与大内存工作进程回收策略
-            - Windows 版改为目录展开安装形态（`--onedir` + Inno Setup 安装包），消除单文件启动解压延迟
+            ### V4.0.1 更新内容
+            - Windows 构建改为源码现场通过 MSVC 编译 PyInstaller 启动器，并彻底禁用 UPX 与执行零 UPX 二进制校验，降低杀毒软件启发式误报率
+            - 补全主程序独立标准 Windows `RT_MANIFEST`（`assemblyIdentity`、`asInvoker`、`PerMonitorV2`、`longPathAware`）与安装包完整 PE 版本元数据
 
             > Windows 首次运行若遇 SmartScreen 提示，点击「更多信息」->「仍要运行」；macOS 首次打开若遇拦截，可在「隐私与安全性」中点击「仍要打开」，或在终端执行：`xattr -cr /Applications/EdiTool.app`
           files: |

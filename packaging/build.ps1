@@ -15,7 +15,8 @@
 param(
     [string]$PyInstallerPath = "",
     [string]$IsccPath = "",
-    [int]$MaxInstallerMB = 2048
+    [int]$MaxInstallerMB = 2048,
+    [switch]$SkipBootloaderRebuild = $false
 )
 
 Set-StrictMode -Version Latest
@@ -28,6 +29,7 @@ $IconScript = Join-Path $RepoRoot "packaging\icon_gen.py"
 $VerScript = Join-Path $RepoRoot "packaging\version_info.py"
 $IconFile = Join-Path $RepoRoot "packaging\assets\app.ico"
 $VerInfoFile = Join-Path $RepoRoot "build\version_info.txt"
+$ManifestFile = Join-Path $RepoRoot "build\app.manifest"
 
 $DistDir = Join-Path $RepoRoot "dist"
 $OnedirDir = Join-Path $DistDir "EdiTool"
@@ -104,19 +106,74 @@ foreach ($stale in @(
 
 Push-Location $RepoRoot
 try {
-    # 1. Generate multi-resolution app.ico and UTF-8 version_info.txt
+    # 0. Ensure PyInstaller bootloader is compiled from C source via MSVC (avoid stock wheel signature)
+    if (-not $SkipBootloaderRebuild) {
+        $StockRunwSha256_6_22_3 = "2291f269c3a3804fde1079462239e09a8b32fffbeeaa8f628a531faf5be77d41"
+        $BootInfo = (& $PythonExe -c 'import pathlib, PyInstaller; p = pathlib.Path(PyInstaller.__file__).resolve().parent / "bootloader" / "Windows-64bit-intel" / "runw.exe"; print(f"{PyInstaller.__version__}|{p}")').Trim()
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($BootInfo) -or -not $BootInfo.Contains("|")) {
+            throw "Failed to inspect installed PyInstaller version and bootloader path"
+        }
+        $BootParts = $BootInfo.Split("|", 2)
+        $PyiVer = $BootParts[0].Trim()
+        $RunwPath = $BootParts[1].Trim()
+        $MarkerPath = Join-Path (Split-Path -Parent $RunwPath) ".editool_msvc_bootloader_sha256"
+
+        $CurrentRunwHash = ""
+        if (Test-Path -LiteralPath $RunwPath) {
+            $CurrentRunwHash = (Get-FileHash -LiteralPath $RunwPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        $MarkerHash = ""
+        if (Test-Path -LiteralPath $MarkerPath) {
+            $MarkerHash = (Get-Content -LiteralPath $MarkerPath -Raw -Encoding UTF8).Trim().ToLowerInvariant()
+        }
+
+        $NeedsRebuild = (
+            [string]::IsNullOrWhiteSpace($CurrentRunwHash) -or
+            [string]::IsNullOrWhiteSpace($MarkerHash) -or
+            ($MarkerHash -ne $CurrentRunwHash) -or
+            ($CurrentRunwHash -eq $StockRunwSha256_6_22_3)
+        )
+
+        if ($NeedsRebuild) {
+            Write-Host "[EdiTool Build] Compiling PyInstaller $PyiVer bootloader from source via MSVC..."
+            $prevCompileFlag = $env:PYINSTALLER_COMPILE_BOOTLOADER
+            try {
+                $env:PYINSTALLER_COMPILE_BOOTLOADER = "1"
+                & $PythonExe -m pip install --no-cache-dir --no-binary=pyinstaller --force-reinstall --no-deps "pyinstaller==$PyiVer"
+                if ($LASTEXITCODE -ne 0) {
+                    throw "MSVC source build of PyInstaller bootloader failed (exit code $LASTEXITCODE)"
+                }
+            }
+            finally {
+                $env:PYINSTALLER_COMPILE_BOOTLOADER = $prevCompileFlag
+            }
+            if (-not (Test-Path -LiteralPath $RunwPath)) {
+                throw "Compiled bootloader runw.exe not found at: $RunwPath"
+            }
+            $CurrentRunwHash = (Get-FileHash -LiteralPath $RunwPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($PyiVer -eq "6.22.3" -and $CurrentRunwHash -eq $StockRunwSha256_6_22_3) {
+                throw "Bootloader runw.exe still matches stock wheel SHA-256 ($CurrentRunwHash)!"
+            }
+            [System.IO.File]::WriteAllText($MarkerPath, $CurrentRunwHash + "`n", (New-Object System.Text.UTF8Encoding($false)))
+        }
+        Write-Host "[EdiTool Build] Custom MSVC bootloader    : $CurrentRunwHash"
+    }
+
+    # 1. Generate multi-resolution app.ico, UTF-8 version_info.txt, and app.manifest
     & $PythonExe $IconScript
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $IconFile)) {
         throw "icon_gen.py failed to produce $IconFile"
     }
 
     & $PythonExe $VerScript
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VerInfoFile)) {
-        throw "version_info.py failed to produce $VerInfoFile"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VerInfoFile) -or -not (Test-Path -LiteralPath $ManifestFile)) {
+        throw "version_info.py failed to produce $VerInfoFile or $ManifestFile"
     }
 
-    # 2. Build --onedir dist\EdiTool\EdiTool.exe
-    & $PyInstallerPath --clean --noconfirm $SpecFile
+    # 2. Build --onedir dist\EdiTool\EdiTool.exe (explicitly disable UPX discovery via empty --upx-dir)
+    $NoUpxDir = Join-Path $RepoRoot "build\no_upx"
+    New-Item -ItemType Directory -Path $NoUpxDir -Force | Out-Null
+    & $PyInstallerPath --clean --noconfirm --upx-dir $NoUpxDir $SpecFile
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE"
     }
@@ -143,6 +200,7 @@ from pathlib import Path
 import sys
 import tomllib
 from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
+from PyInstaller.utils.win32 import winmanifest
 
 exe_path = Path(sys.argv[1])
 onedir_root = exe_path.parent
@@ -166,6 +224,12 @@ decoded_utf16 = buf.raw.decode("utf-16le", errors="ignore")
 if "EdiTool" not in decoded_utf16 or expected_ver not in decoded_utf16:
     raise SystemExit(f"PE VSVersionInfo missing 'EdiTool' or '{expected_ver}'")
 print(f"[EdiTool Build] Verified PE VSVersionInfo : EdiTool v{expected_ver} ({vsize} bytes)")
+
+mf_txt = winmanifest.read_manifest_from_executable(str(exe_path)).decode("utf-8", errors="replace")
+for req_mf in ("io.github.yellowdking.EdiTool", f"{expected_ver}.0", 'level="asInvoker"', "PerMonitorV2", "longPathAware"):
+    if req_mf not in mf_txt:
+        raise SystemExit(f"RT_MANIFEST missing required token {req_mf!r} on {exe_path}")
+print("[EdiTool Build] Verified PE RT_MANIFEST   : io.github.yellowdking.EdiTool (PerMonitorV2, asInvoker)")
 
 # 3b. Onedir tree + embedded PYZ audit
 all_files = [p for p in onedir_root.rglob("*") if p.is_file()]
@@ -229,7 +293,17 @@ for pyz_name in [n for n in pkg.toc.keys() if n.lower().endswith(".pyz") or n ==
 
 if violations:
     raise SystemExit("Forbidden bloated modules/binaries in onedir bundle:\n" + "\n".join(violations))
-print(f"[EdiTool Build] Verified onedir bundle    : {len(all_files)} files, 5 ONNX + OpenVINO CPU, zero bloat")
+
+upx_hits = []
+for fpath in all_files:
+    if fpath.suffix.lower() in (".exe", ".dll", ".pyd"):
+        head = fpath.read_bytes()[:65536]
+        if any(sig in head for sig in (b"UPX0", b"UPX1", b"UPX!")):
+            upx_hits.append(str(fpath.relative_to(onedir_root)))
+if upx_hits:
+    raise SystemExit("UPX-packed binaries detected (forbidden):\n" + "\n".join(upx_hits))
+
+print(f"[EdiTool Build] Verified onedir bundle    : {len(all_files)} files, 5 ONNX + OpenVINO CPU, zero UPX/bloat")
 '@ | & $PythonExe - $RawExePath
 if ($LASTEXITCODE -ne 0) {
     throw "PE / onedir verification failed!"
@@ -291,6 +365,16 @@ $IsccArgs += $IssFile
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $SetupExePath)) {
     throw "ISCC.exe failed to produce installer: $SetupExePath (exit code $LASTEXITCODE)"
 }
+
+$SetupVi = (Get-Item -LiteralPath $SetupExePath).VersionInfo
+$SetupProductName = "$($SetupVi.ProductName)".Trim()
+$SetupProductVer = "$($SetupVi.ProductVersion)".Trim()
+$SetupOrigName = "$($SetupVi.OriginalFilename)".Trim()
+$SetupCopyright = "$($SetupVi.LegalCopyright)".Trim()
+if ($SetupProductName -ne "EdiTool" -or $SetupOrigName -ne "EdiTool-windows-x64-setup.exe" -or $SetupCopyright -notmatch "yellowdking") {
+    throw "Setup EXE VersionInfo incomplete: ProductName=$SetupProductName OriginalFilename=$SetupOrigName LegalCopyright=$SetupCopyright"
+}
+Write-Host "[EdiTool Build] Verified Setup PE Info    : $SetupProductName $SetupProductVer ($SetupOrigName)"
 
 # 6. Write UTF-8 (no BOM) lowercase dist\SHA256SUMS.txt
 $SetupHash = (Get-FileHash -LiteralPath $SetupExePath -Algorithm SHA256).Hash.ToLowerInvariant()

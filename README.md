@@ -1,6 +1,6 @@
 # EdiTool
 
-面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v4.0.0`）。
+面向 Windows 与 macOS 的纯本地离线 PDF 转 Word (`.docx`) 桌面应用与命令行工具（`v4.0.1`）。
 
 ---
 

@@ -19,11 +19,14 @@ from pathlib import Path
 import runpy
 import sys as _sys
 import tomllib
+from PyInstaller.config import CONF
 from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
 )
+
+CONF["upx_available"] = False
 
 IS_WIN = _sys.platform == "win32"
 IS_MACOS = _sys.platform == "darwin"
@@ -37,6 +40,7 @@ ENTRY_SCRIPT = SRC_DIR / "inkflow_pdf" / "main.py"
 RTHOOK_CRYPTO = REPO_ROOT / "packaging" / "rthook_stub_crypto.py"
 ICON_PATH = REPO_ROOT / "packaging" / "assets" / ("app.icns" if IS_MACOS else "app.ico")
 VERSION_INFO_PATH = REPO_ROOT / "build" / "version_info.txt"
+MANIFEST_PATH = REPO_ROOT / "build" / "app.manifest"
 OCR_MODELS_DIR = SRC_DIR / "inkflow_pdf" / "engine" / "ocr" / "models"
 REQUIRED_ONNX_MODELS = (
     "cls.onnx",
@@ -741,6 +745,9 @@ else:
         entitlements_file=None,
         icon=str(ICON_PATH),
         version=str(VERSION_INFO_PATH),
+        manifest=str(MANIFEST_PATH),
+        uac_admin=False,
+        uac_uiaccess=False,
     )
     coll = COLLECT(
         exe,

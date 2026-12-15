@@ -51,8 +51,8 @@ WINDOWS_EXE = WINDOWS_ONEDIR / "EdiTool.exe"
 MACOS_APP_BUNDLE = DIST_DIR / "EdiTool.app"
 SHA256_FILE = DIST_DIR / "SHA256SUMS.txt"
 
-EXPECTED_VERSION = "4.0.0"
-EXPECTED_VERSION_QUAD = (4, 0, 0, 0)
+EXPECTED_VERSION = "4.0.1"
+EXPECTED_VERSION_QUAD = (4, 0, 1, 0)
 MAX_RELEASE_ASSET_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound
 MAX_MACOS_DMG_BYTES = 2048 * 1024 * 1024  # 2 GiB sanity bound
 MIN_RELEASE_ASSET_BYTES = 80 * 1024 * 1024  # bundled neural OCR models lower bound
@@ -375,11 +375,36 @@ def test_windows_installer_and_sha256_verified() -> None:
         f"SHA256SUMS.txt missing exact hash for EdiTool-windows-x64-setup.exe ({setup_hash}):\n{sha_lines}"
     )
 
+    installer_head = RELEASE_INSTALLER.read_bytes()[:65536]
+    assert not any(sig in installer_head for sig in (b"UPX0", b"UPX1", b"UPX!")), (
+        f"UPX signature found in {RELEASE_INSTALLER}"
+    )
+
+    ver_dll = ctypes.WinDLL("version", use_last_error=True)
+    ver_dll.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    ver_dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    ver_dll.GetFileVersionInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    ver_dll.GetFileVersionInfoW.restype = wintypes.BOOL
+    dummy = wintypes.DWORD(0)
+    vsize = ver_dll.GetFileVersionInfoSizeW(str(RELEASE_INSTALLER), ctypes.byref(dummy))
+    assert vsize > 0, f"No PE VSVersionInfo found on {RELEASE_INSTALLER}"
+    buf = ctypes.create_string_buffer(vsize)
+    assert ver_dll.GetFileVersionInfoW(str(RELEASE_INSTALLER), 0, vsize, buf)
+    setup_ver_text = buf.raw.decode("utf-16le", errors="ignore")
+    for token in ("EdiTool", "Copyright (c) yellowdking", "EdiTool-windows-x64-setup.exe"):
+        assert token in setup_ver_text, f"Installer VersionInfo missing {token!r}"
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows onedir PE & bundle check")
 def test_windows_onedir_pe_version_info_icon_and_contents() -> None:
     """Verify onedir EdiTool.exe PE VSVersionInfo, RT_GROUP_ICON, and _internal/ compliance."""
     from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
+    from PyInstaller.utils.win32 import winmanifest
 
     assert WINDOWS_EXE.is_file(), f"Missing onedir EXE: {WINDOWS_EXE}"
 
@@ -442,6 +467,16 @@ def test_windows_onedir_pe_version_info_icon_and_contents() -> None:
     assert EXPECTED_VERSION in utf16_text
     assert f"{EXPECTED_VERSION}.0" in utf16_text
     assert "EdiTool.exe" in utf16_text
+
+    mf_text = winmanifest.read_manifest_from_executable(str(WINDOWS_EXE)).decode("utf-8", errors="replace")
+    for req_mf in (
+        "io.github.yellowdking.EdiTool",
+        f"{EXPECTED_VERSION}.0",
+        "PerMonitorV2",
+        "longPathAware",
+        'level="asInvoker"',
+    ):
+        assert req_mf in mf_text, f"RT_MANIFEST missing {req_mf!r} on {WINDOWS_EXE}"
 
     # Check RT_GROUP_ICON (14) resource is embedded in PE
     LOAD_LIBRARY_AS_DATAFILE = 0x00000002
@@ -528,6 +563,14 @@ def test_windows_onedir_pe_version_info_icon_and_contents() -> None:
                     violations.append(f"PYZ:{mod_name}")
 
     assert not violations, f"Forbidden bloat found in Windows onedir bundle: {violations}"
+
+    upx_hits = []
+    for p in all_files:
+        if p.suffix.lower() in (".exe", ".dll", ".pyd"):
+            head = p.read_bytes()[:65536]
+            if any(sig in head for sig in (b"UPX0", b"UPX1", b"UPX!")):
+                upx_hits.append(str(p.relative_to(WINDOWS_ONEDIR)))
+    assert not upx_hits, f"UPX-packed binaries found in Windows onedir bundle: {upx_hits}"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows installer E2E check")
